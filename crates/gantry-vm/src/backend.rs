@@ -48,7 +48,7 @@ pub enum GuestOs {
 
 /// OS-specific boot and disk template specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BootSpec {
     /// Direct Linux kernel boot with raw ext4 rootfs (Cloud Hypervisor default).
     LinuxDirect {
@@ -76,6 +76,7 @@ pub enum BootSpec {
 
 /// Parameters for a host-filtered TAP device attached to a VM in `NetworkSpec::Filtered` mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilteredTapConfig {
     pub tap_device: String,
     pub guest_ip: Ipv4Addr,
@@ -88,7 +89,7 @@ pub struct FilteredTapConfig {
 ///
 /// `None` and `Mediated` attach **no guest NIC at all** (`eth0` absent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NetworkSpec {
     /// Fully air-gapped: no guest NIC, only host `vsock`/serial control & bounded artifact export.
     #[default]
@@ -104,7 +105,7 @@ pub enum NetworkSpec {
 
 /// Virtual display configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum DisplaySpec {
     #[default]
     None,
