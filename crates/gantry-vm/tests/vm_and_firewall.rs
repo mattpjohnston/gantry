@@ -8,7 +8,8 @@ use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, CreateLeaseRequest,
     DisplaySpec, EgressPolicy, FilteredTapConfig, FirewallSpec, GantryExitCode, GantryReceipt,
     GuestOs, GuestWorkload, LeaseState, LeaseStore, NetworkSpec, QemuLeasePaths, VmBackend, VmSpec,
-    build_qemu_argv, build_vm_config, qmp_screendump, render_nftables_ruleset,
+    build_qemu_argv, build_vm_config, build_vmm_launch_argv, qmp_screendump,
+    render_nftables_ruleset, unix_http_put,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -213,7 +214,8 @@ async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestRes
     let argv = build_qemu_argv(&spec, &paths)?;
     let joined = argv.join(" ");
     for expected in [
-        "q35,accel=kvm",
+        "q35,accel=kvm,smm=on",
+        "driver=cfi.pflash01,property=secure,value=on",
         "hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
         "tpm-crb,tpmdev=tpm0",
         "virtio-vga,xres=1280,yres=720",
@@ -225,6 +227,16 @@ async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestRes
             "missing `{expected}` in:\n{joined}"
         );
     }
+
+    let (cede_bin, cede_args) = build_vmm_launch_argv(
+        std::path::Path::new("cede"),
+        spec.admission,
+        std::path::Path::new("qemu-system-x86_64"),
+        &["-version".to_owned()],
+    );
+    assert_eq!(cede_bin, PathBuf::from("cede"));
+    assert!(cede_args.contains(&"--stop-on-disconnect".to_owned()));
+    assert!(cede_args.contains(&"9216".to_owned()));
 
     let listener = UnixListener::bind(&qmp_sock)?;
     let server = tokio::spawn(async move {
@@ -281,6 +293,7 @@ fn lease_store_enforces_idempotency_ttl_reconciliation_and_receipts() -> TestRes
     let expired = store.mark_expired_for_reconciliation(2_200)?;
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].state, LeaseState::Destroying);
+    assert!(store.touch(&first.lease_id, 2_201).is_err());
 
     let receipt = GantryReceipt::from_lease(
         &expired[0],
@@ -293,5 +306,89 @@ fn lease_store_enforces_idempotency_ttl_reconciliation_and_receipts() -> TestRes
     assert_eq!(receipt.exit_code, 1);
     assert_eq!(receipt.guest_exit_code, Some(101));
     assert!(!receipt.retryable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unix_http_put_handles_keep_alive_without_waiting_for_eof() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let sock = tmp.path().join("ch-keepalive.sock");
+    let listener = UnixListener::bind(&sock)?;
+
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let _ = writer
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        unix_http_put(&sock, "/api/v1/vm.boot", b""),
+    )
+    .await?;
+    res?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn backend_wait_reports_real_nonzero_exit_code_from_child() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let fake_vmm = tmp.path().join("fake-ch.py");
+    tokio::fs::write(
+        &fake_vmm,
+        r#"#!/usr/bin/env python3
+import socket
+import sys
+
+sock_path = sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+for _ in range(3):
+    conn, _ = s.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    if data:
+        conn.sendall(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+    conn.close()
+sys.exit(42)
+"#,
+    )
+    .await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&fake_vmm, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+
+    let spec = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
+    if let BootSpec::LinuxDirect {
+        base_rootfs_path, ..
+    } = &spec.boot
+    {
+        tokio::fs::write(base_rootfs_path, b"img").await?;
+    }
+    let backend = CloudHypervisorBackend::new(&fake_vmm);
+    let mut handle = backend.prepare(&spec).await?;
+    backend.boot(&mut handle, &spec).await?;
+    let status = backend.wait(&handle).await?;
+    assert_eq!(status.code, 42);
+    assert!(!status.clean_shutdown);
+    backend.destroy(&handle).await?;
     Ok(())
 }

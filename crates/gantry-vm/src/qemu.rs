@@ -1,19 +1,25 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 use crate::backend::{
     BootSpec, DisplaySpec, GuestOs, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle,
     VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    build_vmm_command, is_linux_pid_running, terminate_pid, wait_for_unix_socket,
+    build_vmm_launch_argv, is_linux_pid_running, kill_and_reap_child, socket_wait_timeout,
+    terminate_pid, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
+
+const QMP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Prepared per-lease paths for a QEMU `q35` + OVMF + `swtpm` desktop VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +34,8 @@ pub struct QemuLeasePaths {
 
 /// Builds deterministic `qemu-system-x86_64` arguments for a Windows 11 Pro or Linux desktop GUI VM.
 ///
-/// Runs QEMU directly as a foreground process (optionally inside a Cede scope) rather than
-/// delegating to `libvirtd`, guaranteeing Cede accounts for the real VM memory footprint.
+/// Enforces real SMM + `cfi.pflash01` Secure Boot when `secure_boot` is true, and runs QEMU
+/// directly as a foreground process (optionally inside Cede with `--stop-on-disconnect`).
 pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<String>, VmError> {
     if !matches!(spec.os, GuestOs::Windows | GuestOs::Linux) {
         return Err(VmError::InvalidSpec(format!(
@@ -40,6 +46,7 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
 
     let BootSpec::QemuUefi {
         ovmf_code_path,
+        secure_boot,
         hyperv_enlightenments,
         ..
     } = &spec.boot
@@ -49,6 +56,11 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
         ));
     };
 
+    let machine_arg = if *secure_boot {
+        "q35,accel=kvm,smm=on"
+    } else {
+        "q35,accel=kvm"
+    };
     let cpu_arg = if *hyperv_enlightenments {
         "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"
     } else {
@@ -61,7 +73,7 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
         "-name".to_owned(),
         spec.vm_id.clone(),
         "-machine".to_owned(),
-        "q35,accel=kvm".to_owned(),
+        machine_arg.to_owned(),
         "-cpu".to_owned(),
         cpu_arg.to_owned(),
         "-smp".to_owned(),
@@ -69,6 +81,16 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
         "-m".to_owned(),
         spec.memory_mib.get().to_string(),
         "-nodefaults".to_owned(),
+    ];
+
+    if *secure_boot {
+        args.extend([
+            "-global".to_owned(),
+            "driver=cfi.pflash01,property=secure,value=on".to_owned(),
+        ]);
+    }
+
+    args.extend([
         "-drive".to_owned(),
         format!(
             "if=pflash,format={ovmf_fmt},readonly=on,file={}",
@@ -97,7 +119,7 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
         "virtserialport,chardev=gantry_agent,name=org.gantry.agent.0".to_owned(),
         "-qmp".to_owned(),
         format!("unix:{},server=on,wait=off", paths.qmp_socket.display()),
-    ];
+    ]);
 
     append_qemu_devices(&mut args, spec, paths);
     Ok(args)
@@ -147,8 +169,19 @@ fn append_qemu_devices(args: &mut Vec<String>, spec: &VmSpec, paths: &QemuLeaseP
     }
 }
 
-/// Sends a single QMP JSON command over a QEMU monitor Unix socket after capability negotiation.
+/// Sends a single QMP JSON command over a QEMU monitor Unix socket with a bounded timeout.
 pub async fn qmp_execute(qmp_socket: &Path, command_json: &str) -> Result<String, VmError> {
+    tokio::time::timeout(QMP_TIMEOUT, qmp_execute_inner(qmp_socket, command_json))
+        .await
+        .map_err(|_| {
+            VmError::ControlProtocol(format!(
+                "QMP command timed out after {}s",
+                QMP_TIMEOUT.as_secs()
+            ))
+        })?
+}
+
+async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<String, VmError> {
     let stream = UnixStream::connect(qmp_socket)
         .await
         .map_err(|source| VmError::Io {
@@ -244,6 +277,8 @@ pub struct QemuDesktopBackend {
     qemu_img: PathBuf,
     swtpm: PathBuf,
     cede: PathBuf,
+    children: Arc<Mutex<HashMap<String, Child>>>,
+    aux_children: Arc<Mutex<HashMap<String, Child>>>,
 }
 
 impl Default for QemuDesktopBackend {
@@ -253,6 +288,8 @@ impl Default for QemuDesktopBackend {
             qemu_img: PathBuf::from("qemu-img"),
             swtpm: PathBuf::from("swtpm"),
             cede: PathBuf::from("cede"),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            aux_children: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -269,6 +306,8 @@ impl QemuDesktopBackend {
             qemu_img: qemu_img.into(),
             swtpm: swtpm.into(),
             cede: PathBuf::from("cede"),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            aux_children: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -388,13 +427,14 @@ impl VmBackend for QemuDesktopBackend {
         let argv: Vec<String> = serde_json::from_slice(&argv_raw)
             .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
 
+        let mut started_swtpm: Option<Child> = None;
         let tpm_dir = handle.runtime_dir.join("tpm");
         if tpm_dir.is_dir() {
             let swtpm_sock = handle.runtime_dir.join("swtpm.sock");
             if swtpm_sock.exists() {
                 let _ = tokio::fs::remove_file(&swtpm_sock).await;
             }
-            let swtpm_child = Command::new(&self.swtpm)
+            let mut swtpm_child = Command::new(&self.swtpm)
                 .arg("socket")
                 .arg("--tpm2")
                 .arg("--tpmstate")
@@ -412,23 +452,82 @@ impl VmBackend for QemuDesktopBackend {
                     ))
                 })?;
             handle.aux_pid = swtpm_child.id();
-            wait_for_unix_socket(&swtpm_sock, Duration::from_secs(5)).await?;
+            if let Err(err) =
+                wait_for_unix_socket_or_exit(&swtpm_sock, &mut swtpm_child, Duration::from_secs(5))
+                    .await
+            {
+                let _ = swtpm_child.kill().await;
+                let _ = swtpm_child.wait().await;
+                return Err(err);
+            }
+            started_swtpm = Some(swtpm_child);
         }
 
-        let mut cmd = build_vmm_command(&self.cede, spec.admission, &self.qemu, &argv);
-        cmd.stdin(std::process::Stdio::null())
+        let (program, full_args) =
+            build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
+        let mut cmd = Command::new(&program);
+        cmd.args(&full_args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
 
-        let child = cmd.spawn().map_err(|err| {
-            VmError::MissingCapability(format!("failed to spawn `{}`: {err}", self.qemu.display()))
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(mut swtpm_child) = started_swtpm {
+                    let _ = swtpm_child.kill().await;
+                    let _ = swtpm_child.wait().await;
+                }
+                return Err(VmError::MissingCapability(format!(
+                    "failed to spawn `{}`: {err}",
+                    program.display()
+                )));
+            }
+        };
         handle.pid = child.id();
-        wait_for_unix_socket(&handle.control_socket_path, Duration::from_secs(10)).await?;
+
+        let timeout = socket_wait_timeout(spec.admission);
+        if let Err(err) =
+            wait_for_unix_socket_or_exit(&handle.control_socket_path, &mut child, timeout).await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(mut swtpm_child) = started_swtpm {
+                let _ = swtpm_child.kill().await;
+                let _ = swtpm_child.wait().await;
+            }
+            return Err(err);
+        }
+
+        self.children
+            .lock()
+            .await
+            .insert(handle.vm_id.clone(), child);
+        if let Some(swtpm_child) = started_swtpm {
+            self.aux_children
+                .lock()
+                .await
+                .insert(handle.vm_id.clone(), swtpm_child);
+        }
         Ok(())
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
+        let mut guard = self.children.lock().await;
+        if let Some(child) = guard.get_mut(&handle.vm_id) {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(VmRuntimeState::Stopped),
+                Ok(None) => return Ok(VmRuntimeState::Running),
+                Err(source) => {
+                    return Err(VmError::Io {
+                        op: "try_wait qemu child",
+                        source,
+                    });
+                }
+            }
+        }
+        drop(guard);
+
         match handle.pid {
             None => Ok(VmRuntimeState::Prepared),
             Some(pid) if is_linux_pid_running(pid) => Ok(VmRuntimeState::Running),
@@ -437,17 +536,20 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
-        let Some(pid) = handle.pid else {
-            return Err(VmError::InvalidSpec(
-                "cannot wait on a QEMU VM that was never booted".to_owned(),
-            ));
+        let owned = self.children.lock().await.remove(&handle.vm_id);
+        let Some(mut child) = owned else {
+            return Err(VmError::MissingCapability(format!(
+                "cannot observe real exit status for unowned QEMU VM `{}` (handle not booted by this process)",
+                handle.vm_id
+            )));
         };
-        while is_linux_pid_running(pid) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let status = child.wait().await.map_err(|source| VmError::Io {
+            op: "wait qemu child",
+            source,
+        })?;
         Ok(VmExitStatus {
-            code: 0,
-            clean_shutdown: true,
+            code: status.code().unwrap_or(-1),
+            clean_shutdown: status.success(),
         })
     }
 
@@ -459,10 +561,16 @@ impl VmBackend for QemuDesktopBackend {
         if handle.control_socket_path.exists() {
             let _ = qmp_execute(&handle.control_socket_path, "{\"execute\":\"quit\"}").await;
         }
-        if let Some(pid) = handle.pid {
+        let owned = self.children.lock().await.remove(&handle.vm_id);
+        if let Some(mut child) = owned {
+            kill_and_reap_child(&mut child).await;
+        } else if let Some(pid) = handle.pid {
             terminate_pid(pid).await;
         }
-        if let Some(aux_pid) = handle.aux_pid {
+        let aux = self.aux_children.lock().await.remove(&handle.vm_id);
+        if let Some(mut aux_child) = aux {
+            kill_and_reap_child(&mut aux_child).await;
+        } else if let Some(aux_pid) = handle.aux_pid {
             terminate_pid(aux_pid).await;
         }
         for file in [

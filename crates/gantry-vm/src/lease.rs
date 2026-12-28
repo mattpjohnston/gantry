@@ -1,5 +1,6 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -175,7 +176,7 @@ impl GantryReceipt {
     }
 }
 
-/// Filesystem-backed durable lease ledger with atomic write-and-rename persistence.
+/// Filesystem-backed durable lease ledger with atomic lockfile and write-and-rename persistence.
 #[derive(Debug, Clone)]
 pub struct LeaseStore {
     root_dir: PathBuf,
@@ -209,9 +210,13 @@ impl LeaseStore {
             ));
         }
 
+        let _guard = StoreLockGuard::acquire(&self.root_dir)?;
+
         if let Some(key) = req.idempotency_key.as_deref() {
-            for existing in self.list(Some(&req.owner))? {
-                if !existing.state.is_terminal() && existing.idempotency_key.as_deref() == Some(key)
+            for existing in self.list_unlocked(Some(&req.owner))? {
+                if !existing.state.is_terminal()
+                    && existing.state != LeaseState::Destroying
+                    && existing.idempotency_key.as_deref() == Some(key)
                 {
                     return Ok((existing, false));
                 }
@@ -238,7 +243,7 @@ impl LeaseStore {
             pid: None,
             aux_pid: None,
         };
-        self.save(&record)?;
+        self.save_unlocked(&record)?;
         Ok((record, true))
     }
 
@@ -259,8 +264,13 @@ impl LeaseStore {
         Ok(Some(parsed))
     }
 
-    /// Persists a lease record atomically via temporary file + rename.
+    /// Persists a lease record atomically via temporary file + rename under the store lock.
     pub fn save(&self, record: &LeaseRecord) -> Result<(), VmError> {
+        let _guard = StoreLockGuard::acquire(&self.root_dir)?;
+        self.save_unlocked(record)
+    }
+
+    fn save_unlocked(&self, record: &LeaseRecord) -> Result<(), VmError> {
         validate_lease_id(&record.lease_id)?;
         let path = self.lease_path(&record.lease_id);
         let tmp = self.root_dir.join("leases").join(format!(
@@ -283,6 +293,10 @@ impl LeaseStore {
 
     /// Lists all leases, optionally filtered by `owner`.
     pub fn list(&self, owner: Option<&str>) -> Result<Vec<LeaseRecord>, VmError> {
+        self.list_unlocked(owner)
+    }
+
+    fn list_unlocked(&self, owner: Option<&str>) -> Result<Vec<LeaseRecord>, VmError> {
         let dir = self.root_dir.join("leases");
         let mut records = Vec::new();
         for entry in fs::read_dir(&dir).map_err(|source| VmError::Io {
@@ -324,18 +338,21 @@ impl LeaseStore {
     }
 
     /// Renews a lease's idle timer without extending past its hard TTL.
+    ///
+    /// Rejects leases that are terminal or already transitioning through `Destroying`.
     pub fn touch(&self, lease_id: &str, now_epoch_s: u64) -> Result<LeaseRecord, VmError> {
+        let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let mut lease = self
             .get(lease_id)?
             .ok_or_else(|| VmError::InvalidSpec(format!("lease `{lease_id}` not found")))?;
-        if lease.state.is_terminal() {
+        if lease.state.is_terminal() || lease.state == LeaseState::Destroying {
             return Err(VmError::InvalidSpec(format!(
-                "lease `{lease_id}` is already terminal ({:?})",
+                "lease `{lease_id}` cannot be renewed in state {:?}",
                 lease.state
             )));
         }
         lease.last_active_epoch_s = now_epoch_s.min(lease.hard_deadline_epoch_s);
-        self.save(&lease)?;
+        self.save_unlocked(&lease)?;
         Ok(lease)
     }
 
@@ -345,11 +362,12 @@ impl LeaseStore {
         &self,
         now_epoch_s: u64,
     ) -> Result<Vec<LeaseRecord>, VmError> {
+        let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let mut expired = Vec::new();
-        for mut lease in self.list(None)? {
-            if lease.is_expired_at(now_epoch_s) {
+        for mut lease in self.list_unlocked(None)? {
+            if lease.state != LeaseState::Destroying && lease.is_expired_at(now_epoch_s) {
                 lease.state = LeaseState::Destroying;
-                self.save(&lease)?;
+                self.save_unlocked(&lease)?;
                 expired.push(lease);
             }
         }
@@ -360,6 +378,52 @@ impl LeaseStore {
         self.root_dir
             .join("leases")
             .join(format!("{lease_id}.json"))
+    }
+}
+
+struct StoreLockGuard {
+    path: PathBuf,
+}
+
+impl StoreLockGuard {
+    fn acquire(root_dir: &Path) -> Result<Self, VmError> {
+        let path = root_dir.join(".leases.lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&path)
+                        && let Ok(modified) = meta.modified()
+                        && modified
+                            .elapsed()
+                            .is_ok_and(|age| age > Duration::from_secs(60))
+                    {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(VmError::ControlProtocol(format!(
+                            "timed out acquiring lease store lock {}",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(source) => {
+                    return Err(VmError::Io {
+                        op: "acquire lease store lock",
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

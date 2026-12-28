@@ -1,18 +1,24 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 use crate::backend::{
     AdmissionWrapper, BootSpec, ClonePolicy, GuestOs, NetworkSpec, VmBackend, VmError,
     VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
+
+const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Cloud Hypervisor REST `vm.create` JSON configuration payload (v54+ compatible).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -297,11 +303,160 @@ pub async fn clone_rootfs_cow(
     }
 }
 
+/// Sends an HTTP/1.1 `PUT` over a Unix socket without waiting for server EOF (safe against
+/// persistent `Connection: keep-alive` servers such as Cloud Hypervisor's `micro_http`).
+pub async fn unix_http_put(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
+    tokio::time::timeout(
+        HTTP_CONTROL_TIMEOUT,
+        unix_http_put_inner(socket, path, body),
+    )
+    .await
+    .map_err(|_| {
+        VmError::ControlProtocol(format!(
+            "PUT {path} timed out after {}s",
+            HTTP_CONTROL_TIMEOUT.as_secs()
+        ))
+    })?
+}
+
+async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .map_err(|source| VmError::Io {
+            op: "connect cloud-hypervisor api socket",
+            source,
+        })?;
+    let (reader, mut writer) = stream.into_split();
+    let header = format!(
+        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    writer
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|source| VmError::Io {
+            op: "write cloud-hypervisor HTTP header",
+            source,
+        })?;
+    if !body.is_empty() {
+        writer.write_all(body).await.map_err(|source| VmError::Io {
+            op: "write cloud-hypervisor HTTP body",
+            source,
+        })?;
+    }
+    writer.flush().await.map_err(|source| VmError::Io {
+        op: "flush cloud-hypervisor HTTP request",
+        source,
+    })?;
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut status_line = String::new();
+    let n = buf_reader
+        .read_line(&mut status_line)
+        .await
+        .map_err(|source| VmError::Io {
+            op: "read cloud-hypervisor HTTP status",
+            source,
+        })?;
+    if n == 0 {
+        return Err(VmError::ControlProtocol(format!(
+            "PUT {path} closed without HTTP status"
+        )));
+    }
+
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        let read = buf_reader
+            .read_line(&mut line)
+            .await
+            .map_err(|source| VmError::Io {
+                op: "read cloud-hypervisor HTTP header",
+                source,
+            })?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(parsed) = val.trim().parse::<usize>()
+        {
+            content_length = parsed;
+        }
+    }
+
+    let trimmed_status = status_line.trim_end();
+    let status_code = trimmed_status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let mut resp_body = Vec::new();
+    if status_code != 204 && content_length > 0 {
+        let to_read = content_length.min(MAX_HTTP_BODY_BYTES);
+        resp_body.resize(to_read, 0);
+        buf_reader
+            .read_exact(&mut resp_body)
+            .await
+            .map_err(|source| VmError::Io {
+                op: "read cloud-hypervisor HTTP body",
+                source,
+            })?;
+    }
+
+    if (200..300).contains(&status_code) {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&resp_body);
+    Err(VmError::ControlProtocol(format!(
+        "PUT {path} failed: {trimmed_status} {}",
+        detail.trim()
+    )))
+}
+
+/// Builds the full executable and argument list for launching a VMM (optionally wrapped in Cede).
+///
+/// Always passes `--stop-on-disconnect` when wrapping with Cede so terminating the supervisor
+/// client guarantees Cede stops the underlying VMM scope.
+pub fn build_vmm_launch_argv(
+    cede_binary: &Path,
+    admission: AdmissionWrapper,
+    vmm_binary: &Path,
+    vmm_args: &[String],
+) -> (PathBuf, Vec<String>) {
+    match admission {
+        AdmissionWrapper::Direct => (vmm_binary.to_path_buf(), vmm_args.to_vec()),
+        AdmissionWrapper::Cede {
+            need_mib,
+            limit_mib,
+            wait_secs,
+        } => {
+            let mut args = vec![
+                "run".to_owned(),
+                "--service".to_owned(),
+                "--stop-on-disconnect".to_owned(),
+                "--need-mib".to_owned(),
+                need_mib.to_string(),
+                "--limit-mib".to_owned(),
+                limit_mib.to_string(),
+                "--wait".to_owned(),
+                format!("{wait_secs}s"),
+                "--".to_owned(),
+                vmm_binary.display().to_string(),
+            ];
+            args.extend_from_slice(vmm_args);
+            (cede_binary.to_path_buf(), args)
+        }
+    }
+}
+
 /// Linux KVM microVM backend powered by Cloud Hypervisor.
 #[derive(Debug, Clone)]
 pub struct CloudHypervisorBackend {
     binary: PathBuf,
     cede_binary: PathBuf,
+    children: Arc<Mutex<HashMap<String, Child>>>,
 }
 
 impl Default for CloudHypervisorBackend {
@@ -316,6 +471,7 @@ impl CloudHypervisorBackend {
         Self {
             binary: binary.into(),
             cede_binary: PathBuf::from("cede"),
+            children: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -402,7 +558,7 @@ impl VmBackend for CloudHypervisorBackend {
             let _ = tokio::fs::remove_file(&handle.control_socket_path).await;
         }
 
-        let mut cmd = build_vmm_command(
+        let (program, args) = build_vmm_launch_argv(
             &self.cede_binary,
             spec.admission,
             &self.binary,
@@ -411,30 +567,66 @@ impl VmBackend for CloudHypervisorBackend {
                 handle.control_socket_path.display().to_string(),
             ],
         );
-        cmd.stdin(std::process::Stdio::null())
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
 
-        let child = cmd.spawn().map_err(|err| {
-            VmError::MissingCapability(format!(
-                "failed to spawn `{}`: {err}",
-                self.binary.display()
-            ))
+        let mut child = cmd.spawn().map_err(|err| {
+            VmError::MissingCapability(format!("failed to spawn `{}`: {err}", program.display()))
         })?;
         handle.pid = child.id();
 
-        wait_for_unix_socket(&handle.control_socket_path, Duration::from_secs(5)).await?;
-        unix_http_put(
-            &handle.control_socket_path,
-            "/api/v1/vm.create",
-            &config_bytes,
-        )
-        .await?;
-        unix_http_put(&handle.control_socket_path, "/api/v1/vm.boot", b"").await?;
+        let socket_timeout = socket_wait_timeout(spec.admission);
+        if let Err(err) =
+            wait_for_unix_socket_or_exit(&handle.control_socket_path, &mut child, socket_timeout)
+                .await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+
+        if let Err(err) = async {
+            unix_http_put(
+                &handle.control_socket_path,
+                "/api/v1/vm.create",
+                &config_bytes,
+            )
+            .await?;
+            unix_http_put(&handle.control_socket_path, "/api/v1/vm.boot", b"").await
+        }
+        .await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+
+        self.children
+            .lock()
+            .await
+            .insert(handle.vm_id.clone(), child);
         Ok(())
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
+        let mut guard = self.children.lock().await;
+        if let Some(child) = guard.get_mut(&handle.vm_id) {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(VmRuntimeState::Stopped),
+                Ok(None) => return Ok(VmRuntimeState::Running),
+                Err(source) => {
+                    return Err(VmError::Io {
+                        op: "try_wait cloud-hypervisor child",
+                        source,
+                    });
+                }
+            }
+        }
+        drop(guard);
+
         match handle.pid {
             None => Ok(VmRuntimeState::Prepared),
             Some(pid) if is_linux_pid_running(pid) => Ok(VmRuntimeState::Running),
@@ -443,17 +635,20 @@ impl VmBackend for CloudHypervisorBackend {
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
-        let Some(pid) = handle.pid else {
-            return Err(VmError::InvalidSpec(
-                "cannot wait on a VM that was never booted".to_owned(),
-            ));
+        let owned = self.children.lock().await.remove(&handle.vm_id);
+        let Some(mut child) = owned else {
+            return Err(VmError::MissingCapability(format!(
+                "cannot observe real exit status for unowned VM `{}` (handle not booted by this process)",
+                handle.vm_id
+            )));
         };
-        while is_linux_pid_running(pid) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let status = child.wait().await.map_err(|source| VmError::Io {
+            op: "wait cloud-hypervisor child",
+            source,
+        })?;
         Ok(VmExitStatus {
-            code: 0,
-            clean_shutdown: true,
+            code: status.code().unwrap_or(-1),
+            clean_shutdown: status.success(),
         })
     }
 
@@ -468,7 +663,10 @@ impl VmBackend for CloudHypervisorBackend {
         if handle.control_socket_path.exists() {
             let _ = unix_http_put(&handle.control_socket_path, "/api/v1/vm.shutdown", b"").await;
         }
-        if let Some(pid) = handle.pid {
+        let owned = self.children.lock().await.remove(&handle.vm_id);
+        if let Some(mut child) = owned {
+            kill_and_reap_child(&mut child).await;
+        } else if let Some(pid) = handle.pid {
             terminate_pid(pid).await;
         }
         if handle.primary_disk_path.exists() {
@@ -479,64 +677,52 @@ impl VmBackend for CloudHypervisorBackend {
                     source,
                 })?;
         }
-        if handle.control_socket_path.exists() {
-            let _ = tokio::fs::remove_file(&handle.control_socket_path).await;
-        }
-        let cfg = handle.runtime_dir.join("vm-config.json");
-        if cfg.exists() {
-            let _ = tokio::fs::remove_file(cfg).await;
-        }
-        let vsock = handle.runtime_dir.join("vsock.sock");
-        if vsock.exists() {
-            let _ = tokio::fs::remove_file(vsock).await;
+        for file in [
+            &handle.control_socket_path,
+            &handle.runtime_dir.join("vm-config.json"),
+            &handle.runtime_dir.join("vsock.sock"),
+        ] {
+            if file.exists() {
+                let _ = tokio::fs::remove_file(file).await;
+            }
         }
         Ok(())
     }
 }
 
-pub(crate) fn build_vmm_command(
-    cede_binary: &Path,
-    admission: AdmissionWrapper,
-    vmm_binary: &Path,
-    vmm_args: &[String],
-) -> Command {
+pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {
     match admission {
-        AdmissionWrapper::Direct => {
-            let mut cmd = Command::new(vmm_binary);
-            cmd.args(vmm_args);
-            cmd
-        }
-        AdmissionWrapper::Cede {
-            need_mib,
-            limit_mib,
-            wait_secs,
-        } => {
-            let mut cmd = Command::new(cede_binary);
-            cmd.arg("run")
-                .arg("--service")
-                .arg("--need-mib")
-                .arg(need_mib.to_string())
-                .arg("--limit-mib")
-                .arg(limit_mib.to_string())
-                .arg("--wait")
-                .arg(format!("{wait_secs}s"))
-                .arg("--")
-                .arg(vmm_binary)
-                .args(vmm_args);
-            cmd
+        AdmissionWrapper::Direct => Duration::from_secs(10),
+        AdmissionWrapper::Cede { wait_secs, .. } => {
+            Duration::from_secs(u64::from(wait_secs).saturating_add(15))
         }
     }
 }
 
-pub(crate) async fn wait_for_unix_socket(path: &Path, timeout: Duration) -> Result<(), VmError> {
+pub(crate) async fn wait_for_unix_socket_or_exit(
+    path: &Path,
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<(), VmError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if path.exists() && UnixStream::connect(path).await.is_ok() {
             return Ok(());
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(VmError::CommandFailed {
+                cmd: "vmm/admission launcher".to_owned(),
+                code: status.code().unwrap_or(-1),
+                stderr: format!(
+                    "process exited before control socket {} became ready",
+                    path.display()
+                ),
+            });
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(VmError::ControlProtocol(format!(
-                "timed out waiting for control socket {}",
+                "timed out after {}s waiting for control socket {}",
+                timeout.as_secs(),
                 path.display()
             )));
         }
@@ -544,49 +730,22 @@ pub(crate) async fn wait_for_unix_socket(path: &Path, timeout: Duration) -> Resu
     }
 }
 
-async fn unix_http_put(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
-    let mut stream = UnixStream::connect(socket)
-        .await
-        .map_err(|source| VmError::Io {
-            op: "connect cloud-hypervisor api socket",
-            source,
-        })?;
-    let header = format!(
-        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|source| VmError::Io {
-            op: "write cloud-hypervisor HTTP header",
-            source,
-        })?;
-    if !body.is_empty() {
-        stream.write_all(body).await.map_err(|source| VmError::Io {
-            op: "write cloud-hypervisor HTTP body",
-            source,
-        })?;
+pub(crate) async fn kill_and_reap_child(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
     }
-    let mut resp = Vec::new();
-    stream
-        .read_to_end(&mut resp)
-        .await
-        .map_err(|source| VmError::Io {
-            op: "read cloud-hypervisor HTTP response",
-            source,
-        })?;
-    let status_line = String::from_utf8_lossy(&resp)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    if status_line.contains(" 200 ") || status_line.contains(" 204 ") {
-        return Ok(());
+    if let Some(pid) = child.id() {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .await;
     }
-    Err(VmError::ControlProtocol(format!(
-        "PUT {path} failed: {status_line}"
-    )))
+    let grace = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    if grace.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
 }
 
 pub(crate) fn is_linux_pid_running(pid: u32) -> bool {
