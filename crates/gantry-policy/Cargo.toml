@@ -1,0 +1,17 @@
+[package]
+name = "gantry-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Host pressure admission, configuration validation, and pre-acquisition trust-tier policy for Gantry"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

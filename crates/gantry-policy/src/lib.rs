@@ -1,0 +1,15 @@
+//! Configuration schema, Linux PSI / memory pressure admission policy,
+//! and pre-acquisition workflow trust-tier guardrails.
+
+mod config;
+mod guard;
+mod pressure;
+
+pub use config::{
+    ConfigError, GantryConfig, HostConfig, PolitenessConfig, RepoPoolConfig, TrustTier,
+};
+pub use guard::{JobDescriptor, TrustDecision, evaluate_job_trust};
+pub use pressure::{
+    CapacityDecision, HoldReason, HostPressureSample, PsiMetric, evaluate_capacity,
+    parse_meminfo_available_mib, parse_psi_file, sample_linux_pressure,
+};
