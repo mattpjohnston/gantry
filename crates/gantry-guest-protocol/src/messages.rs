@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, num::NonZeroU16};
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -62,6 +62,7 @@ pub enum AgentRequest {
         session: ExecSession,
         max_output_bytes: u64,
     },
+    /// Cancels an exec, copy, screenshot or TCP forward stream.
     ExecCancel {
         stream_id: u32,
     },
@@ -89,7 +90,7 @@ pub enum AgentRequest {
     },
     /// The guest connects only to 127.0.0.1 on this port.
     TcpForwardStart {
-        port: u16,
+        port: NonZeroU16,
     },
     ShutdownRequest {
         force: bool,

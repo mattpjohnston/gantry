@@ -189,7 +189,9 @@ async fn copy_stalls_until_credit_then_sends_and_finishes() -> Result {
 #[tokio::test]
 async fn eof_releases_calls_and_both_tcp_halves() -> Result {
     let (client, mut peer, _, mut handle) = open(
-        Request::TcpForwardStart { port: 22 },
+        Request::TcpForwardStart {
+            port: 22.try_into()?,
+        },
         Response::TcpForwardStarted {
             stream_id: 1,
             initial_window: 0,
@@ -288,7 +290,7 @@ async fn screenshot_uses_binary_frames_and_enforces_receive_window() -> Result {
                 StreamEvent::Closed
             ));
         } else {
-            assert!(matches!(event, Err(ProtocolError::Disconnected)));
+            assert!(matches!(event, Err(ProtocolError::Credit)));
         }
     }
     Ok(())
@@ -323,7 +325,9 @@ async fn input_only_copy_still_receives_credit() -> Result {
 async fn full_stream_table_refuses_before_transmitting() -> Result {
     let (io, mut peer) = duplex(1024);
     let client = GuestClient::new(io);
-    let body = Request::TcpForwardStart { port: 22 };
+    let body = Request::TcpForwardStart {
+        port: 22.try_into()?,
+    };
     let mut handles = Vec::new();
     for stream_id in 1..=16 {
         let server = async {
@@ -362,7 +366,14 @@ async fn write_failure_preserves_in_flight_reply() -> Result {
         drop(from_host);
         // Force a broken pipe on a concurrent RPC before delivering the first reply.
         let other = client.call(Request::Ping, Duration::from_millis(10)).await;
-        assert!(other.is_err());
+        assert!(matches!(
+            other,
+            Err(ProtocolError::Timeout | ProtocolError::Io(_))
+        ));
+        assert!(matches!(
+            client.call(Request::Ping, LIMIT).await,
+            Err(ProtocolError::Io(_))
+        ));
         reply(&mut to_host, id, Response::ShutdownReply { accepted: true }).await
     };
     let (done, result) = timeout(LIMIT, async {
@@ -374,5 +385,144 @@ async fn write_failure_preserves_in_flight_reply() -> Result {
     .await?;
     done?;
     assert_eq!(result?.body, Response::ShutdownReply { accepted: true });
+    Ok(())
+}
+
+fn copy_out() -> Request {
+    Request::CopyOutStart {
+        src_path: "/out".into(),
+        max_bytes: 2,
+    }
+}
+
+fn accepted() -> Response {
+    Response::CopyAccepted {
+        stream_id: 5,
+        initial_window: 0,
+    }
+}
+
+#[tokio::test]
+async fn copy_error_after_data_finishes_output_and_wakes_input() -> Result {
+    let (_, mut peer, id, mut handle) = open(copy_out(), accepted()).await?;
+    let chunk = Frame::new(FrameKind::CopyData, 5, vec![1]);
+    write_frame(&mut peer, &chunk).await?;
+    assert!(matches!(
+        timeout(LIMIT, handle.output.recv()).await??,
+        StreamEvent::Data(data) if data == chunk
+    ));
+    let error = Response::ErrorReply {
+        code: gantry_guest_protocol::ProtocolErrorCode::Internal,
+        message: "read failed".into(),
+    };
+    let send = handle.input.send(b"x");
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        _ = &mut send => return Err("sent without credit".into()),
+        () = std::future::ready(()) => reply(&mut peer, id, error.clone()).await?,
+    }
+    assert!(matches!(
+        timeout(LIMIT, handle.output.recv()).await??,
+        StreamEvent::Finished(body) if body == error
+    ));
+    assert!(matches!(
+        timeout(LIMIT, send).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_start_cancels_before_and_after_waiter_pruning() -> Result {
+    for prune in [false, true] {
+        let (io, mut peer) = duplex(1024);
+        let client = GuestClient::new(io);
+        assert!(matches!(
+            client.call(copy_out(), Duration::from_millis(20)).await,
+            Err(ProtocolError::Timeout)
+        ));
+        let old = timeout(LIMIT, request(&mut peer)).await??;
+        if prune {
+            assert!(matches!(
+                client.call(Request::Ping, Duration::from_millis(20)).await,
+                Err(ProtocolError::Timeout)
+            ));
+            assert_eq!(
+                timeout(LIMIT, request(&mut peer)).await??.body,
+                Request::Ping
+            );
+        }
+        reply(&mut peer, old.id, accepted()).await?;
+        let cancel = timeout(LIMIT, request(&mut peer)).await??;
+        assert_ne!(cancel.id, old.id);
+        assert_eq!(cancel.body, Request::ExecCancel { stream_id: 5 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_half_drop_prioritizes_cancel_even_at_capacity() -> Result {
+    let (client, mut peer, _, handle) = open(copy_out(), accepted()).await?;
+    drop(handle.input);
+    // Leave 16 calls pending. Drain the first eight, then fill the writer
+    // queue without yielding to its task on this single-threaded runtime.
+    let mut calls = Vec::new();
+    for i in 0..16 {
+        let mut ping = Box::pin(client.call(Request::Ping, LIMIT));
+        tokio::select! {
+            biased;
+            _ = &mut ping => return Err("ping completed before reply".into()),
+            () = std::future::ready(()) => calls.push(ping),
+        }
+        if i < 8 {
+            assert_eq!(
+                timeout(LIMIT, request(&mut peer)).await??.body,
+                Request::Ping
+            );
+        }
+    }
+    drop(handle.output);
+    assert_eq!(
+        timeout(LIMIT, request(&mut peer)).await??.body,
+        Request::ExecCancel { stream_id: 5 }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spurious_close_preserves_fatal_error_for_pending_and_future_calls() -> Result {
+    let (client, mut peer, _, mut handle) = open(copy_out(), accepted()).await?;
+    let server = async {
+        request(&mut peer).await?;
+        write_frame(&mut peer, &Frame::new(FrameKind::StreamClose, 5, vec![])).await?;
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(server, client.call(Request::Ping, LIMIT))
+    })
+    .await?;
+    done?;
+    assert!(matches!(result, Err(ProtocolError::Invalid)));
+    assert!(matches!(
+        timeout(LIMIT, handle.output.recv()).await?,
+        Err(ProtocolError::Invalid)
+    ));
+    assert!(matches!(
+        client.call(Request::Ping, LIMIT).await,
+        Err(ProtocolError::Invalid)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_handle_flushes_cancel_with_guest_data_in_flight() -> Result {
+    let (_, mut peer, _, handle) = open(copy_out(), accepted()).await?;
+    write_frame(&mut peer, &Frame::new(FrameKind::CopyData, 5, vec![1])).await?;
+    drop(handle);
+    assert_eq!(
+        timeout(LIMIT, request(&mut peer)).await??.body,
+        Request::ExecCancel { stream_id: 5 }
+    );
     Ok(())
 }

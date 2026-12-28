@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::{fmt, io, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
@@ -7,7 +7,7 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ProtocolError>;
 const MAGIC: &[u8; 4] = b"GNTR";
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ProtocolError {
     #[error("invalid frame magic")]
     BadMagic,
@@ -32,7 +32,13 @@ pub enum ProtocolError {
     #[error("invalid vsock handshake")]
     Handshake,
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(Arc<io::Error>),
+}
+
+impl From<io::Error> for ProtocolError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +139,11 @@ async fn fill(
 
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<Frame> {
     let mut header = [0; 16];
-    fill(reader, &mut header, "header").await?;
+    let n = reader.read(&mut header).await?;
+    if n == 0 {
+        return Err(ProtocolError::Disconnected);
+    }
+    fill(reader, &mut header[n..], "header").await?;
     if &header[..4] != MAGIC {
         return Err(ProtocolError::BadMagic);
     }
@@ -141,12 +151,13 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin + ?Sized)) -> Resul
         return Err(ProtocolError::Version(header[4]));
     }
     let kind = FrameKind::try_from(header[5])?;
-    let flags = u16::from_be_bytes([header[6], header[7]]);
+    if header[6..8] != [0, 0] {
+        return Err(ProtocolError::Invalid);
+    }
     let stream_id = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
     let size = u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
     length(size)?;
     let mut frame = Frame::new(kind, stream_id, vec![0; size]);
-    frame.flags = flags;
     fill(reader, &mut frame.payload, "payload").await?;
     Ok(frame)
 }
@@ -155,11 +166,13 @@ pub async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin + ?Sized),
     frame: &Frame,
 ) -> Result<()> {
+    if frame.flags != 0 {
+        return Err(ProtocolError::Invalid);
+    }
     let mut header = [0; 16];
     header[..4].copy_from_slice(MAGIC);
     header[4] = PROTOCOL_VERSION;
     header[5] = frame.kind as u8;
-    header[6..8].copy_from_slice(&frame.flags.to_be_bytes());
     header[8..12].copy_from_slice(&frame.stream_id.to_be_bytes());
     header[12..].copy_from_slice(&frame.payload_len()?.to_be_bytes());
     writer.write_all(&header).await?;
@@ -209,8 +222,9 @@ impl WindowTracker {
         credit.ok_or(ProtocolError::Disconnected)
     }
 
-    pub(crate) fn is_shared(&self) -> bool {
-        self.0.sender_count() > 1
+    pub(crate) async fn closed(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(Option::is_none).await;
     }
 
     pub fn close(&self) {

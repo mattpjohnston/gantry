@@ -9,10 +9,9 @@ type Result = std::result::Result<(), Box<dyn Error>>;
 #[tokio::test]
 async fn big_endian_wire_layout_and_limits() -> Result {
     let mut frame = Frame::new(FrameKind::CopyData, 0x1234_5678, vec![0, 255]);
-    frame.flags = 0xabcd;
     let mut buf = Vec::new();
     write_frame(&mut buf, &frame).await?;
-    assert_eq!(buf, b"GNTR\x01\x05\xab\xcd\x12\x34\x56\x78\0\0\0\x02\0\xff");
+    assert_eq!(buf, b"GNTR\x01\x05\0\0\x12\x34\x56\x78\0\0\0\x02\0\xff");
     assert_eq!(read_frame(&mut buf.as_slice()).await?, frame);
     frame.payload.resize(MAX_FRAME_BYTES, 0);
     buf.clear();
@@ -110,4 +109,26 @@ fn secret_values_travel_only_on_the_wire() -> Result {
         .is_err()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn v1_rejects_reserved_flags_on_read_and_write() {
+    let header = b"GNTR\x01\x01\xab\xcd\0\0\0\0\0\0\0\0";
+    assert!(matches!(
+        read_frame(&mut header.as_slice()).await,
+        Err(ProtocolError::Invalid)
+    ));
+    let mut frame = Frame::new(FrameKind::Control, 0, vec![]);
+    frame.flags = 0xabcd;
+    assert!(matches!(
+        write_frame(&mut Vec::new(), &frame).await,
+        Err(ProtocolError::Invalid)
+    ));
+}
+
+#[test]
+fn tcp_forward_requires_nonzero_port() {
+    assert!(
+        serde_json::from_str::<AgentRequest>(r#"{"type":"tcp_forward_start","port":0}"#).is_err()
+    );
 }

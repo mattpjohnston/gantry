@@ -63,7 +63,9 @@ pub use unix::{CloudHypervisorVsockTransport, UnixSocketTransport, VirtioSerialH
 #[cfg(unix)]
 mod unix {
     use std::{
-        io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, NotFound, UnexpectedEof},
+        io::ErrorKind::{
+            BrokenPipe, ConnectionRefused, ConnectionReset, NotFound, UnexpectedEof, WouldBlock,
+        },
         path::{Path, PathBuf},
         time::Duration,
     };
@@ -117,6 +119,7 @@ mod unix {
             ConnectionReset,
             BrokenPipe,
             UnexpectedEof,
+            WouldBlock,
         ];
         timeout(limit, async {
             let mut delay = Duration::from_millis(10);
