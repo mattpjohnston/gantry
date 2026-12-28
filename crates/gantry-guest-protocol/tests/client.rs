@@ -1,0 +1,378 @@
+use gantry_guest_protocol::{
+    AgentRequest as Request, AgentResponse as Response, DesktopState, ExecHandle, ExecSession,
+    Frame, FrameKind, GuestClient, ProtocolError, RECEIVE_WINDOW, RpcRequest, RpcResponse,
+    ScreenshotFormat, SecretEnv, StreamEvent, read_frame, write_frame,
+};
+use std::{collections::BTreeMap, error::Error, time::Duration};
+use tokio::{
+    io::{DuplexStream, duplex},
+    time::timeout,
+};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+const LIMIT: Duration = Duration::from_secs(2);
+
+async fn request(peer: &mut DuplexStream) -> Result<RpcRequest> {
+    let frame = read_frame(peer).await?;
+    assert_eq!(frame.kind, FrameKind::Control);
+    Ok(serde_json::from_slice(&frame.payload)?)
+}
+
+async fn reply(peer: &mut DuplexStream, id: u64, body: Response) -> Result {
+    write_frame(peer, &Frame::control(&RpcResponse { id, body })?).await?;
+    Ok(())
+}
+
+async fn open(
+    body: Request,
+    start: Response,
+) -> Result<(GuestClient, DuplexStream, u64, ExecHandle)> {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let server = async {
+        let id = request(&mut peer).await?.id;
+        reply(&mut peer, id, start).await?;
+        Ok::<_, Box<dyn Error>>(id)
+    };
+    let (id, result) = timeout(LIMIT, async {
+        tokio::join!(server, client.call(body, LIMIT))
+    })
+    .await?;
+    Ok((client, peer, id?, result?.stream.ok_or("missing stream")?))
+}
+
+#[tokio::test]
+async fn reversed_replies_match_their_callers() -> Result {
+    let (io, mut peer) = duplex(64);
+    let client = GuestClient::new(io);
+    let server = async {
+        let first = request(&mut peer).await?;
+        let second = request(&mut peer).await?;
+        assert_ne!(first.id, second.id);
+        for call in [second, first] {
+            let Request::ShutdownRequest { force } = call.body else {
+                return Err("wrong request".into());
+            };
+            reply(
+                &mut peer,
+                call.id,
+                Response::ShutdownReply { accepted: force },
+            )
+            .await?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (done, a, b) = timeout(LIMIT, async {
+        tokio::join!(
+            server,
+            client.call(Request::ShutdownRequest { force: false }, LIMIT),
+            client.call(Request::ShutdownRequest { force: true }, LIMIT)
+        )
+    })
+    .await?;
+    done?;
+    assert_eq!(a?.body, Response::ShutdownReply { accepted: false });
+    assert_eq!(b?.body, Response::ShutdownReply { accepted: true });
+    Ok(())
+}
+
+#[tokio::test]
+async fn exec_immediate_output_cancel_and_terminal_status() -> Result {
+    let (io, mut peer) = duplex(4096);
+    let client = GuestClient::new(io);
+    let exit = Response::ExecExit {
+        stream_id: 7,
+        code: None,
+        signal: Some(15),
+        timed_out: false,
+        truncated: false,
+    };
+    let server = async {
+        let id = request(&mut peer).await?.id;
+        reply(
+            &mut peer,
+            id,
+            Response::ExecStarted {
+                stream_id: 7,
+                initial_window: 1,
+            },
+        )
+        .await?;
+        for kind in [FrameKind::ExecStdout, FrameKind::ExecStderr] {
+            write_frame(&mut peer, &Frame::new(kind, 7, vec![42])).await?;
+        }
+        assert_eq!(
+            read_frame(&mut peer).await?,
+            Frame::new(FrameKind::ExecStdin, 7, vec![1])
+        );
+        assert_eq!(read_frame(&mut peer).await?, Frame::window_update(7, 1));
+        let cancel = request(&mut peer).await?;
+        assert_eq!(cancel.body, Request::ExecCancel { stream_id: 7 });
+        reply(&mut peer, cancel.id, exit.clone()).await?;
+        reply(&mut peer, id, exit.clone()).await
+    };
+    let host = async {
+        let body = Request::ExecStart {
+            argv: vec!["cat".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            secret_env: SecretEnv::default(),
+            timeout_ms: 100,
+            session: ExecSession::Headless,
+            max_output_bytes: 100,
+        };
+        let mut handle = client
+            .call(body, LIMIT)
+            .await?
+            .stream
+            .ok_or("missing exec")?;
+        assert_eq!(handle.input.send(&[1, 2]).await?, 1);
+        for kind in [FrameKind::ExecStdout, FrameKind::ExecStderr] {
+            assert!(
+                matches!(handle.output.recv().await?, StreamEvent::Data(f) if f == Frame::new(kind, 7, vec![42]))
+            );
+        }
+        assert_eq!(handle.input.cancel(LIMIT).await?.body, exit);
+        assert!(
+            matches!(handle.output.recv().await?, StreamEvent::Finished(status) if status == exit)
+        );
+        Ok::<_, Box<dyn Error>>(())
+    };
+    timeout(LIMIT, async { tokio::try_join!(host, server) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_stalls_until_credit_then_sends_and_finishes() -> Result {
+    let (_, mut peer, id, mut handle) = open(
+        Request::CopyInStart {
+            dest_path: "/out".into(),
+            max_bytes: 2,
+        },
+        Response::CopyAccepted {
+            stream_id: 5,
+            initial_window: 0,
+        },
+    )
+    .await?;
+    let send = handle.input.send(b"ab");
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        _ = &mut send => return Err("sent without credit".into()),
+        () = std::future::ready(()) => write_frame(&mut peer, &Frame::window_update(5, 2)).await?,
+    }
+    assert_eq!(timeout(LIMIT, send).await??, 2);
+    assert_eq!(
+        timeout(LIMIT, read_frame(&mut peer)).await??,
+        Frame::new(FrameKind::CopyData, 5, b"ab".to_vec())
+    );
+    reply(
+        &mut peer,
+        id,
+        Response::CopyDone {
+            stream_id: 5,
+            bytes_transferred: 2,
+        },
+    )
+    .await?;
+    assert!(matches!(
+        timeout(LIMIT, handle.output.recv()).await??,
+        StreamEvent::Finished(Response::CopyDone {
+            bytes_transferred: 2,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn eof_releases_calls_and_both_tcp_halves() -> Result {
+    let (client, mut peer, _, mut handle) = open(
+        Request::TcpForwardStart { port: 22 },
+        Response::TcpForwardStarted {
+            stream_id: 1,
+            initial_window: 0,
+        },
+    )
+    .await?;
+    let close = async {
+        request(&mut peer).await?;
+        request(&mut peer).await?;
+        drop(peer);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (done, a, b, send, recv) = timeout(LIMIT, async {
+        tokio::join!(
+            close,
+            client.call(Request::Ping, LIMIT),
+            client.call(Request::DesktopStateQuery, LIMIT),
+            handle.input.send(b"x"),
+            handle.output.recv()
+        )
+    })
+    .await?;
+    done?;
+    for result in [a, b] {
+        assert!(matches!(result, Err(ProtocolError::Disconnected)));
+    }
+    assert!(matches!(send, Err(ProtocolError::Disconnected)));
+    assert!(matches!(recv, Err(ProtocolError::Disconnected)));
+    assert!(matches!(
+        client.call(Request::Ping, LIMIT).await,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_reply_after_timeout_does_not_steal_next_call() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    assert!(matches!(
+        client.call(Request::Ping, Duration::from_millis(20)).await,
+        Err(ProtocolError::Timeout)
+    ));
+    let server = async {
+        let old = request(&mut peer).await?;
+        let new = request(&mut peer).await?;
+        reply(
+            &mut peer,
+            old.id,
+            Response::ShutdownReply { accepted: false },
+        )
+        .await?;
+        reply(
+            &mut peer,
+            new.id,
+            Response::ShutdownReply { accepted: true },
+        )
+        .await
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(
+            server,
+            client.call(Request::ShutdownRequest { force: true }, LIMIT)
+        )
+    })
+    .await?;
+    done?;
+    assert_eq!(result?.body, Response::ShutdownReply { accepted: true });
+    Ok(())
+}
+
+#[tokio::test]
+async fn screenshot_uses_binary_frames_and_enforces_receive_window() -> Result {
+    for size in [8, RECEIVE_WINDOW as usize + 1] {
+        let (_, mut peer, _, mut handle) = open(
+            Request::ScreenshotRequest {
+                format: ScreenshotFormat::Png,
+            },
+            Response::ScreenshotReply {
+                stream_id: 2,
+                width: 1,
+                height: 2,
+                backend: "dxgi".into(),
+                desktop_state: DesktopState::DesktopReady,
+            },
+        )
+        .await?;
+        let frame = Frame::new(FrameKind::CopyData, 2, vec![255; size]);
+        timeout(LIMIT, write_frame(&mut peer, &frame)).await??;
+        let event = timeout(LIMIT, handle.output.recv()).await?;
+        if size == 8 {
+            assert!(matches!(event?, StreamEvent::Data(data) if data == frame));
+            write_frame(&mut peer, &Frame::new(FrameKind::StreamClose, 2, vec![])).await?;
+            assert!(matches!(
+                timeout(LIMIT, handle.output.recv()).await??,
+                StreamEvent::Closed
+            ));
+        } else {
+            assert!(matches!(event, Err(ProtocolError::Disconnected)));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn input_only_copy_still_receives_credit() -> Result {
+    let (_, mut peer, _, mut handle) = open(
+        Request::CopyInStart {
+            dest_path: "/x".into(),
+            max_bytes: 1,
+        },
+        Response::CopyAccepted {
+            stream_id: 3,
+            initial_window: 0,
+        },
+    )
+    .await?;
+    drop(handle.output);
+    write_frame(&mut peer, &Frame::window_update(3, 1)).await?;
+    assert_eq!(timeout(LIMIT, handle.input.send(b"x")).await??, 1);
+    handle.input.close().await?;
+    assert_eq!(timeout(LIMIT, read_frame(&mut peer)).await??.payload, b"x");
+    assert_eq!(
+        timeout(LIMIT, read_frame(&mut peer)).await??.kind,
+        FrameKind::StreamClose
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_stream_table_refuses_before_transmitting() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let body = Request::TcpForwardStart { port: 22 };
+    let mut handles = Vec::new();
+    for stream_id in 1..=16 {
+        let server = async {
+            let id = request(&mut peer).await?.id;
+            reply(
+                &mut peer,
+                id,
+                Response::TcpForwardStarted {
+                    stream_id,
+                    initial_window: 1,
+                },
+            )
+            .await
+        };
+        let (done, result) = timeout(LIMIT, async {
+            tokio::join!(server, client.call(body.clone(), LIMIT))
+        })
+        .await?;
+        done?;
+        handles.push(result?.stream.ok_or("missing stream")?);
+    }
+    tokio::select! {
+        result = client.call(body, LIMIT) => assert!(matches!(result, Err(ProtocolError::Busy))),
+        _ = request(&mut peer) => return Err("transmitted a start despite capacity limit".into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_failure_preserves_in_flight_reply() -> Result {
+    let (read, mut to_host) = duplex(1024);
+    let (write, mut from_host) = duplex(1024);
+    let client = GuestClient::new(tokio::io::join(read, write));
+    let server = async {
+        let id = request(&mut from_host).await?.id;
+        drop(from_host);
+        // Force a broken pipe on a concurrent RPC before delivering the first reply.
+        let other = client.call(Request::Ping, Duration::from_millis(10)).await;
+        assert!(other.is_err());
+        reply(&mut to_host, id, Response::ShutdownReply { accepted: true }).await
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(
+            server,
+            client.call(Request::ShutdownRequest { force: false }, LIMIT)
+        )
+    })
+    .await?;
+    done?;
+    assert_eq!(result?.body, Response::ShutdownReply { accepted: true });
+    Ok(())
+}
