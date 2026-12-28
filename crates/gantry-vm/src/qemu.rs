@@ -13,7 +13,7 @@ use crate::backend::{
 };
 use crate::cloud_hypervisor::{
     OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
-    socket_wait_timeout, stop_recorded_pid, wait_for_unix_socket_or_exit,
+    run_to_completion, socket_wait_timeout, stop_recorded_pid, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -308,23 +308,8 @@ impl QemuDesktopBackend {
             aux_children: OwnedChildren::default(),
         }
     }
-}
 
-#[async_trait]
-impl VmBackend for QemuDesktopBackend {
-    fn name(&self) -> &'static str {
-        "qemu-desktop"
-    }
-
-    fn supported_os(&self) -> GuestOs {
-        GuestOs::Windows
-    }
-
-    fn probe(&self, data_dir: &Path) -> HostReadiness {
-        probe_host_readiness(data_dir)
-    }
-
-    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+    async fn prepare_locked(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
         let BootSpec::QemuUefi {
             base_disk_path,
             base_nvram_path,
@@ -343,6 +328,8 @@ impl VmBackend for QemuDesktopBackend {
                 op: "create_dir_all(qemu runtime_dir)",
                 source,
             })?;
+
+        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir).await?;
 
         let disk_overlay = spec.runtime_dir.join("disk.qcow2");
         let overlay_out = Command::new(&self.qemu_img)
@@ -403,7 +390,7 @@ impl VmBackend for QemuDesktopBackend {
                 source,
             })?;
 
-        Ok(VmHandle {
+        let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             backend: self.name().to_owned(),
             os: spec.os,
@@ -414,7 +401,29 @@ impl VmBackend for QemuDesktopBackend {
             aux_pid: None,
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
-        })
+        };
+        lock.write_marker(&handle)?;
+        Ok(handle)
+    }
+}
+
+#[async_trait]
+impl VmBackend for QemuDesktopBackend {
+    fn name(&self) -> &'static str {
+        "qemu-desktop"
+    }
+
+    fn supported_os(&self) -> GuestOs {
+        GuestOs::Windows
+    }
+
+    fn probe(&self, data_dir: &Path) -> HostReadiness {
+        probe_host_readiness(data_dir)
+    }
+
+    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+        let (backend, spec) = (self.clone(), spec.clone());
+        run_to_completion(async move { backend.prepare_locked(&spec).await }).await
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
@@ -427,9 +436,9 @@ impl VmBackend for QemuDesktopBackend {
         let argv: Vec<String> = serde_json::from_slice(&argv_raw)
             .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
 
-        let mut started = Vec::new();
+        let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
-            let lock = RuntimeDirLock::for_boot(handle).await?;
+            let lock = held.insert(RuntimeDirLock::acquire_vacant(&handle.runtime_dir).await?);
             // Check before starting swtpm, which has its own entry.
             self.children.ensure_vacant(&handle.vm_id).await?;
             let tpm_dir = handle.runtime_dir.join("tpm");
@@ -463,7 +472,8 @@ impl VmBackend for QemuDesktopBackend {
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_marker(handle)?;
-            drop(lock);
+            // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
+            held = None;
 
             let timeout = socket_wait_timeout(spec.admission);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
@@ -471,7 +481,7 @@ impl VmBackend for QemuDesktopBackend {
         .await;
         match booted {
             Ok(()) => Ok(()),
-            Err(err) => Err(abort_boot(handle, &started, err).await),
+            Err(err) => Err(abort_boot(handle, held, &started, err).await),
         }
     }
 
@@ -488,12 +498,13 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
+        let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
         let owned = self
             .children
             .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
             .await;
         let vmm_stopped = if let Some(vmm) = owned {
-            if handle.control_socket_path.exists() {
+            if vmm.serves_control_socket(lock.as_ref(), handle).await {
                 let _ = qmp_execute(&handle.control_socket_path, "{\"execute\":\"quit\"}").await;
             }
             self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await
@@ -520,27 +531,20 @@ impl VmBackend for QemuDesktopBackend {
                 return Err(VmError::ControlProtocol(format!("{vmm}; swtpm: {aux}")));
             }
         }
-        let owners = [&self.children, &self.aux_children];
-        let Some(lock) = RuntimeDirLock::for_deletion(handle, &owners).await? else {
+        let Some(lock) = lock else {
             return Ok(());
         };
-        for file in [
-            &handle.primary_disk_path,
-            &handle.control_socket_path,
-            &handle.runtime_dir.join("nvram.qcow2"),
-            &handle.runtime_dir.join("swtpm.sock"),
-            &handle.runtime_dir.join("agent.sock"),
-            &handle.runtime_dir.join("qemu-argv.json"),
-        ] {
-            if file.exists() {
-                let _ = tokio::fs::remove_file(file).await;
-            }
-        }
-        let tpm_dir = handle.runtime_dir.join("tpm");
-        if tpm_dir.exists() {
-            let _ = tokio::fs::remove_dir_all(tpm_dir).await;
-        }
-        lock.remove_marker()
+        let files = vec![
+            handle.primary_disk_path.clone(),
+            handle.control_socket_path.clone(),
+            handle.runtime_dir.join("nvram.qcow2"),
+            handle.runtime_dir.join("swtpm.sock"),
+            handle.runtime_dir.join("agent.sock"),
+            handle.runtime_dir.join("qemu-argv.json"),
+            handle.runtime_dir.join("tpm"),
+        ];
+        let owners = [&self.children, &self.aux_children];
+        lock.delete_files(handle, &owners, files).await
     }
 }
 

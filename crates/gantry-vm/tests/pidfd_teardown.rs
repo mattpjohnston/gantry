@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
-    GuestWorkload, NetworkSpec, PidCheck, QemuDesktopBackend, TerminateOutcome, VmBackend,
+    GuestWorkload, NetworkSpec, PidCheck, QemuDesktopBackend, TerminateOutcome, VmBackend, VmError,
     VmHandle, VmRuntimeState, VmSpec, check_pid, parse_proc_stat_start_ticks,
     read_linux_pid_start_ticks, terminate_verified_pid,
 };
@@ -286,8 +286,8 @@ async fn backends_stop_the_recorded_vmm_and_helper() -> TestResult {
     Ok(())
 }
 
-/// Stands in for Cloud Hypervisor, QEMU and swtpm. Logs its `/proc` stat line and the first line
-/// of each API request to `<binary>.log`, and answers API requests with `FAKE_STATUS`.
+/// Stands in for Cloud Hypervisor, QEMU and swtpm. Logs its `/proc` stat line, the first line of
+/// each API request and each QMP command to `<binary>.log`, and answers API requests with `FAKE_STATUS`.
 const FAKE_DAEMON: &str = r#"#!/usr/bin/env python3
 import re, signal, socket, sys
 signal.alarm(60)  # do not outlive a failed test
@@ -300,6 +300,14 @@ s.listen(4)
 while True:
     conn, _ = s.accept()
     stream = conn.makefile("rb")
+    if "qmp" in path:
+        try:
+            conn.sendall(b'{"QMP": {}}\r\n')
+            for command in stream:
+                log.write(command.decode())
+                conn.sendall(b'{"return": {}}\r\n')
+        except OSError:
+            pass  # a readiness probe disconnects at once
     request = stream.readline().decode() if "ch-api" in path else ""
     if request:
         log.write(request)
@@ -396,6 +404,12 @@ impl FakeHost {
         }
     }
 
+    /// Whether a VMM was asked to stop through its control socket.
+    fn was_asked_to_stop(&self) -> TestResult<bool> {
+        let log = self.log()?;
+        Ok(log.contains("vm.shutdown") || log.contains("\"quit\""))
+    }
+
     fn log(&self) -> TestResult<String> {
         Ok(fs::read_to_string(self.vmm.with_extension("log"))?)
     }
@@ -456,7 +470,7 @@ async fn boot_records_a_start_time_that_another_backend_can_verify() -> TestResu
         assert_eq!(restarted.inspect(&saved).await?, VmRuntimeState::Running);
         restarted.destroy(&saved).await?;
         assert_eq!(restarted.inspect(&saved).await?, VmRuntimeState::Stopped);
-        assert!(!host.log()?.contains("vm.shutdown"));
+        assert!(!host.was_asked_to_stop()?);
         assert!(!host.backend.wait(&handle).await?.clean_shutdown);
         host.backend.destroy(&handle).await?;
     }
@@ -544,6 +558,7 @@ async fn stale_handle_cannot_delete_files_of_a_vm_booted_by_another_backend() ->
             Ok(names)
         };
         let before = files()?;
+        fs::write(&new.primary_disk_path, b"live")?;
         assert!(new.primary_disk_path.exists() && new.control_socket_path.exists());
 
         first.backend.destroy(&old).await?;
@@ -552,7 +567,9 @@ async fn stale_handle_cannot_delete_files_of_a_vm_booted_by_another_backend() ->
         let mut again = new.clone();
         assert!(first.backend.boot(&mut again, &first.spec).await.is_err());
         assert_eq!(again, new);
+        assert!(first.backend.prepare(&first.spec).await.is_err());
         assert_eq!(files()?, before);
+        assert_eq!(fs::read(&new.primary_disk_path)?, b"live");
         assert_eq!(second.backend.inspect(&new).await?, VmRuntimeState::Running);
 
         second.backend.destroy(&new).await?;
@@ -562,7 +579,79 @@ async fn stale_handle_cannot_delete_files_of_a_vm_booted_by_another_backend() ->
 }
 
 #[tokio::test]
-async fn destroy_deletes_nothing_until_it_holds_the_runtime_lock() -> TestResult {
+async fn exited_vm_is_destroyed_without_contacting_its_replacement() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for first in [
+        FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+        FakeHost::qemu(qemu_dir.path())?,
+    ] {
+        let second = first.other_instance();
+        let old = first.boot().await?;
+        // The first backend still owns these children, and has not noticed that they exited.
+        for (pid, ticks) in [
+            (old.pid, old.pid_start_ticks),
+            (old.aux_pid, old.aux_pid_start_ticks),
+        ] {
+            if let Some(pid) = pid {
+                let outcome = terminate_verified_pid(pid, ticks).await;
+                assert_eq!(outcome, TerminateOutcome::Terminated);
+            }
+        }
+        let new = second.boot().await?;
+
+        first.backend.destroy(&old).await?;
+        assert!(!first.was_asked_to_stop()?);
+        assert_eq!(second.backend.inspect(&new).await?, VmRuntimeState::Running);
+        assert!(new.primary_disk_path.exists() && new.control_socket_path.exists());
+
+        // A backend does ask its own running VMM to stop.
+        second.backend.destroy(&new).await?;
+        assert!(second.was_asked_to_stop()?);
+        assert!(!new.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_handle_cannot_delete_files_between_prepare_and_boot() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for first in [
+        FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+        FakeHost::qemu(qemu_dir.path())?,
+    ] {
+        let second = first.other_instance();
+        let old = first.boot().await?;
+        first.backend.destroy(&old).await?;
+
+        let mut new = second.backend.prepare(&second.spec).await?;
+        first.backend.destroy(&old).await?;
+        assert!(new.primary_disk_path.exists());
+        second.backend.boot(&mut new, &second.spec).await?;
+        second.backend.destroy(&new).await?;
+
+        // A VM that never booted can still be cleaned up.
+        let never_booted = second.backend.prepare(&second.spec).await?;
+        second.backend.destroy(&never_booted).await?;
+        assert!(!never_booted.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_rejects_a_directory_with_an_unverifiable_process() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let host = FakeHost::cloud_hypervisor(tmp.path(), "204 No Content")?;
+    let disk = host.backend.prepare(&host.spec).await?.primary_disk_path;
+    fs::write(&disk, b"live")?;
+    let marker = host.spec.runtime_dir.join(".instance.json");
+    fs::write(marker, format!("{{\"pid\":{}}}", std::process::id()))?;
+    assert!(host.backend.prepare(&host.spec).await.is_err());
+    assert_eq!(fs::read(&disk)?, b"live");
+    Ok(())
+}
+
+#[tokio::test]
+async fn destroy_stops_nothing_until_it_holds_the_runtime_lock() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let host = FakeHost::cloud_hypervisor(tmp.path(), "204 No Content")?;
     let handle = host.boot().await?;
@@ -572,17 +661,73 @@ async fn destroy_deletes_nothing_until_it_holds_the_runtime_lock() -> TestResult
         let (backend, handle) = (Arc::clone(&host.backend), handle.clone());
         async move { backend.destroy(&handle).await }
     });
-    let pid = handle.pid.ok_or("no pid")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while check(pid, handle.pid_start_ticks) != PidCheck::Dead {
-        assert!(Instant::now() < deadline, "the VMM never stopped");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!host.was_asked_to_stop()?);
+    assert_eq!(
+        host.backend.inspect(&handle).await?,
+        VmRuntimeState::Running
+    );
     assert!(handle.primary_disk_path.exists());
     lock.unlock()?;
     destroying.await??;
     assert!(!handle.primary_disk_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_destroy_keeps_the_runtime_lock_until_deletion_ends() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let host = FakeHost::qemu(tmp.path())?;
+    let handle = host.boot().await?;
+    // Enough files for the deletion to still be running when it is cancelled.
+    let tpm_dir = handle.runtime_dir.join("tpm");
+    for number in 0..20_000 {
+        fs::write(tpm_dir.join(number.to_string()), b"")?;
+    }
+    let destroying = tokio::spawn({
+        let (backend, handle) = (Arc::clone(&host.backend), handle.clone());
+        async move { backend.destroy(&handle).await }
+    });
+    // The TPM directory goes last, after this file.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handle.runtime_dir.join("qemu-argv.json").exists() {
+        assert!(Instant::now() < deadline, "deletion never started");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    destroying.abort();
+    let _ = destroying.await;
+
+    fs::File::open(handle.runtime_dir.join(".runtime.lock"))?.lock()?;
+    assert!(!tpm_dir.exists());
+    assert!(!handle.runtime_dir.join(".instance.json").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_marker_write_reaps_the_children() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for host in [
+        FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+        FakeHost::qemu(qemu_dir.path())?,
+    ] {
+        let mut handle = host.backend.prepare(&host.spec).await?;
+        // A directory in place of the temporary file makes the write fail.
+        fs::create_dir(handle.runtime_dir.join(".instance.json.tmp"))?;
+        let error = host.backend.boot(&mut handle, &host.spec).await;
+        assert!(
+            matches!(error, Err(VmError::Io { op, .. }) if op.contains(".instance.json")),
+            "{error:?}"
+        );
+        assert_eq!(handle, unbooted(&handle));
+        let run_dir = handle.runtime_dir.display().to_string();
+        for entry in fs::read_dir("/proc")? {
+            let cmdline = fs::read(entry?.path().join("cmdline")).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&cmdline).contains(&run_dir));
+        }
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists());
+    }
     Ok(())
 }
 

@@ -491,23 +491,8 @@ impl CloudHypervisorBackend {
     pub fn binary(&self) -> &Path {
         &self.binary
     }
-}
 
-#[async_trait]
-impl VmBackend for CloudHypervisorBackend {
-    fn name(&self) -> &'static str {
-        "cloud-hypervisor"
-    }
-
-    fn supported_os(&self) -> GuestOs {
-        GuestOs::Linux
-    }
-
-    fn probe(&self, data_dir: &Path) -> HostReadiness {
-        probe_host_readiness(data_dir)
-    }
-
-    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+    async fn prepare_locked(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
         let BootSpec::LinuxDirect {
             base_rootfs_path, ..
         } = &spec.boot
@@ -529,6 +514,8 @@ impl VmBackend for CloudHypervisorBackend {
                 source,
             })?;
 
+        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir).await?;
+
         let _used_cow =
             clone_rootfs_cow(base_rootfs_path, &rootfs_clone_path, spec.clone_policy).await?;
 
@@ -539,7 +526,7 @@ impl VmBackend for CloudHypervisorBackend {
                 source,
             })?;
 
-        Ok(VmHandle {
+        let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             backend: self.name().to_owned(),
             os: GuestOs::Linux,
@@ -550,7 +537,29 @@ impl VmBackend for CloudHypervisorBackend {
             aux_pid: None,
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
-        })
+        };
+        lock.write_marker(&handle)?;
+        Ok(handle)
+    }
+}
+
+#[async_trait]
+impl VmBackend for CloudHypervisorBackend {
+    fn name(&self) -> &'static str {
+        "cloud-hypervisor"
+    }
+
+    fn supported_os(&self) -> GuestOs {
+        GuestOs::Linux
+    }
+
+    fn probe(&self, data_dir: &Path) -> HostReadiness {
+        probe_host_readiness(data_dir)
+    }
+
+    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+        let (backend, spec) = (self.clone(), spec.clone());
+        run_to_completion(async move { backend.prepare_locked(&spec).await }).await
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
@@ -570,9 +579,9 @@ impl VmBackend for CloudHypervisorBackend {
                 handle.control_socket_path.display().to_string(),
             ],
         );
-        let mut started = Vec::new();
+        let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
-            let lock = RuntimeDirLock::for_boot(handle).await?;
+            let lock = held.insert(RuntimeDirLock::acquire_vacant(&handle.runtime_dir).await?);
             let vmm = self
                 .children
                 .spawn(handle, &handle.control_socket_path, &program, &args)
@@ -580,7 +589,8 @@ impl VmBackend for CloudHypervisorBackend {
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_marker(handle)?;
-            drop(lock);
+            // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
+            held = None;
 
             let timeout = socket_wait_timeout(spec.admission);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
@@ -595,7 +605,7 @@ impl VmBackend for CloudHypervisorBackend {
         .await;
         match booted {
             Ok(()) => Ok(()),
-            Err(err) => Err(abort_boot(handle, &started, err).await),
+            Err(err) => Err(abort_boot(handle, held, &started, err).await),
         }
     }
 
@@ -615,13 +625,14 @@ impl VmBackend for CloudHypervisorBackend {
     }
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
+        let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
         let owned = self
             .children
             .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
             .await;
         // Keep the disk if the VMM may still be using it.
         if let Some(vmm) = owned {
-            if handle.control_socket_path.exists() {
+            if vmm.serves_control_socket(lock.as_ref(), handle).await {
                 let _ =
                     unix_http_put(&handle.control_socket_path, "/api/v1/vm.shutdown", b"").await;
             }
@@ -630,28 +641,27 @@ impl VmBackend for CloudHypervisorBackend {
             // Send nothing to the socket: another VMM may be listening on it.
             stop_recorded_pid(handle.pid, handle.pid_start_ticks).await?;
         }
-        let Some(lock) = RuntimeDirLock::for_deletion(handle, &[&self.children]).await? else {
+        let Some(lock) = lock else {
             return Ok(());
         };
-        if handle.primary_disk_path.exists() {
-            tokio::fs::remove_file(&handle.primary_disk_path)
-                .await
-                .map_err(|source| VmError::Io {
-                    op: "remove rootfs clone",
-                    source,
-                })?;
-        }
-        for file in [
-            &handle.control_socket_path,
-            &handle.runtime_dir.join("vm-config.json"),
-            &handle.runtime_dir.join("vsock.sock"),
-        ] {
-            if file.exists() {
-                let _ = tokio::fs::remove_file(file).await;
-            }
-        }
-        lock.remove_marker()
+        let files = vec![
+            handle.primary_disk_path.clone(),
+            handle.control_socket_path.clone(),
+            handle.runtime_dir.join("vm-config.json"),
+            handle.runtime_dir.join("vsock.sock"),
+        ];
+        lock.delete_files(handle, &[&self.children], files).await
     }
+}
+
+/// Runs `work` as its own task, so that it finishes even if the caller is cancelled. Otherwise a
+/// cancelled `prepare` would release its lock while a copy was still being written.
+pub(crate) async fn run_to_completion<T: Send + 'static>(
+    work: impl Future<Output = Result<T, VmError>> + Send + 'static,
+) -> Result<T, VmError> {
+    tokio::spawn(work)
+        .await
+        .map_err(|err| VmError::ControlProtocol(format!("background task: {err}")))?
 }
 
 pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {
@@ -710,6 +720,24 @@ pub(crate) struct OwnedChild {
     child: Mutex<Child>,
 }
 
+impl OwnedChild {
+    /// Returns `true` if this child is what listens on the control socket of `handle`. It is not
+    /// if it has exited, or if the locked directory records another VM.
+    ///
+    /// A failed check returns `false`. `OwnedChildren::stop` and `delete_files` repeat the checks
+    /// and report the error.
+    pub(crate) async fn serves_control_socket(
+        &self,
+        lock: Option<&RuntimeDirLock>,
+        handle: &VmHandle,
+    ) -> bool {
+        let recorded = lock.and_then(|lock| lock.read_marker().ok().flatten());
+        recorded == Some(InstanceMarker::of(handle))
+            && matches!(self.child.lock().await.try_wait(), Ok(None))
+            && handle.control_socket_path.exists()
+    }
+}
+
 /// Children started by one backend, by VM ID. A child stays here until it is reaped, so a
 /// cancelled or failed teardown can be retried.
 #[derive(Debug, Clone, Default)]
@@ -731,9 +759,8 @@ impl OwnedChildren {
     ) -> Result<Arc<OwnedChild>, VmError> {
         let mut children = self.0.lock().await;
         check_vacant(&children, &handle.vm_id)?;
-        if socket.exists() {
-            let _ = tokio::fs::remove_file(socket).await;
-        }
+        // Not `tokio::fs`, which could still remove a later VM's socket after cancellation.
+        let _ = std::fs::remove_file(socket);
         let child = Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -846,7 +873,8 @@ impl OwnedChildren {
     }
 }
 
-/// The processes using a runtime directory, stored in it as `.instance.json`.
+/// The processes using a runtime directory, stored in it as `.instance.json`. It names none between
+/// `prepare` and `boot`.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct InstanceMarker {
     pid: Option<u32>,
@@ -883,7 +911,9 @@ impl InstanceMarker {
 }
 
 /// Exclusive lock on a runtime directory, which separate backends and daemons can share. Held
-/// while a boot claims the directory and while a teardown deletes its files.
+/// while a VM is prepared, while a boot claims the directory, and for a whole teardown.
+///
+/// Never wait for this lock while holding an `OwnedChildren` or `OwnedChild` mutex.
 ///
 /// The lock file is never deleted. Otherwise two holders could each lock a different file.
 #[derive(Debug)]
@@ -894,8 +924,9 @@ pub(crate) struct RuntimeDirLock {
 
 impl RuntimeDirLock {
     async fn acquire(runtime_dir: &Path) -> Result<Self, VmError> {
-        // Longer than a boot holds the lock, which includes waiting 5 seconds for swtpm.
-        const TIMEOUT: Duration = Duration::from_secs(15);
+        // Longer than a teardown holds the lock: 10 seconds for the control socket, then up to 6
+        // for each of two processes.
+        const TIMEOUT: Duration = Duration::from_secs(30);
         let path = runtime_dir.join(".runtime.lock");
         let lock = tokio::task::spawn_blocking(move || FileLock::acquire(&path, TIMEOUT))
             .await
@@ -906,47 +937,71 @@ impl RuntimeDirLock {
         })
     }
 
-    /// Locks the directory to boot `handle`. Fails if another VM may be running in it.
-    pub(crate) async fn for_boot(handle: &VmHandle) -> Result<Self, VmError> {
-        let lock = Self::acquire(&handle.runtime_dir).await?;
+    /// Locks the directory, or returns `None` if it does not exist.
+    pub(crate) async fn acquire_existing(runtime_dir: &Path) -> Result<Option<Self>, VmError> {
+        if !runtime_dir.exists() {
+            return Ok(None);
+        }
+        Self::acquire(runtime_dir).await.map(Some)
+    }
+
+    /// Locks the directory for a new VM. Fails if another VM may be running in it.
+    pub(crate) async fn acquire_vacant(runtime_dir: &Path) -> Result<Self, VmError> {
+        let lock = Self::acquire(runtime_dir).await?;
         if lock
             .read_marker()?
             .is_some_and(|marker| marker.may_be_running(&InstanceMarker::default()))
         {
             return Err(VmError::InvalidSpec(format!(
                 "a VM may still be running in {}; destroy it first",
-                handle.runtime_dir.display()
+                runtime_dir.display()
             )));
         }
         Ok(lock)
     }
 
-    /// Locks the directory to delete its files, after the processes of `handle` have stopped.
+    /// Deletes `paths` and the marker, after the processes of `handle` have stopped. Deletes
+    /// nothing if another VM uses the directory.
     ///
-    /// Returns `None` if the directory is gone or a newer VM uses it, so nothing may be deleted.
     /// Fails if it is in use and `handle` was copied before boot, because its own VM may be the
     /// one running.
-    pub(crate) async fn for_deletion(
+    pub(crate) async fn delete_files(
+        self,
         handle: &VmHandle,
         owners: &[&OwnedChildren],
-    ) -> Result<Option<Self>, VmError> {
-        if !handle.runtime_dir.exists() {
-            return Ok(None);
-        }
-        let lock = Self::acquire(&handle.runtime_dir).await?;
-        let mut in_use = lock
-            .read_marker()?
-            .is_some_and(|marker| marker.may_be_running(&InstanceMarker::of(handle)));
+        paths: Vec<PathBuf>,
+    ) -> Result<(), VmError> {
+        let mut in_use = false;
         for children in owners {
             in_use |= children.uses_dir(&handle.runtime_dir).await;
         }
-        if in_use && handle.pid.is_none() {
-            return Err(VmError::InvalidSpec(format!(
-                "VM `{}` may be running but this handle has no pid; use the booted handle",
-                handle.vm_id
-            )));
-        }
-        Ok((!in_use).then_some(lock))
+        let (own, vm_id) = (InstanceMarker::of(handle), handle.vm_id.clone());
+        // The blocking task owns the lock, so cancelling the caller cannot release it halfway.
+        tokio::task::spawn_blocking(move || {
+            if in_use || self.names_other_vm(&own)? {
+                if own.pid.is_some() {
+                    return Ok(());
+                }
+                return Err(VmError::InvalidSpec(format!(
+                    "VM `{vm_id}` may be running but this handle has no pid; use the booted handle"
+                )));
+            }
+            // Try every path. If one fails, keep the marker so that `destroy` can be repeated.
+            let results: Vec<_> = paths.iter().map(|path| remove_path(path)).collect();
+            results.into_iter().collect::<Result<(), _>>()?;
+            self.remove_marker()
+        })
+        .await
+        .map_err(|err| VmError::ControlProtocol(format!("runtime file removal: {err}")))?
+    }
+
+    /// Returns `true` if the marker is for a VM other than `own` that is prepared or may be
+    /// running.
+    fn names_other_vm(&self, own: &InstanceMarker) -> Result<bool, VmError> {
+        let prepared = InstanceMarker::default();
+        Ok(self.read_marker()?.is_some_and(|marker| {
+            marker != *own && (marker == prepared || marker.may_be_running(own))
+        }))
     }
 
     fn read_marker(&self) -> Result<Option<InstanceMarker>, VmError> {
@@ -976,14 +1031,24 @@ impl RuntimeDirLock {
             })
     }
 
-    pub(crate) fn remove_marker(&self) -> Result<(), VmError> {
-        match std::fs::remove_file(&self.marker_path) {
-            Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(VmError::Io {
-                op: "remove .instance.json",
-                source,
-            }),
-            _ => Ok(()),
-        }
+    fn remove_marker(&self) -> Result<(), VmError> {
+        remove_path(&self.marker_path)
+    }
+}
+
+/// Removes a file or a directory tree. Succeeds if there is none.
+fn remove_path(path: &Path) -> Result<(), VmError> {
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(err) => Err(err),
+    };
+    match removed {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(VmError::Io {
+            op: "remove runtime file",
+            source,
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -999,15 +1064,22 @@ fn check_vacant(children: &HashMap<String, Arc<OwnedChild>>, vm_id: &str) -> Res
 /// Kills the children started by a failed boot, newest first, and returns the error to report.
 ///
 /// If a child cannot be reaped, the handle and the marker keep its PID so that `destroy` can try
-/// again. The caller must not hold the runtime directory lock.
+/// again. Takes the runtime directory lock if the caller no longer holds it.
 pub(crate) async fn abort_boot(
     handle: &mut VmHandle,
+    held: Option<RuntimeDirLock>,
     started: &[(&OwnedChildren, Arc<OwnedChild>)],
     mut err: VmError,
 ) -> VmError {
     if started.is_empty() {
         return err;
     }
+    // Still kill the children if the lock is unavailable. That only leaves the marker behind, which
+    // is harmless because it then names dead processes.
+    let lock = match held {
+        Some(lock) => Some(lock),
+        None => RuntimeDirLock::acquire(&handle.runtime_dir).await.ok(),
+    };
     let mut reaped = true;
     for (children, owned) in started.iter().rev() {
         if let Err(stop_err) = children.stop(&handle.vm_id, owned, Duration::ZERO).await {
@@ -1016,9 +1088,8 @@ pub(crate) async fn abort_boot(
         }
     }
     if reaped {
-        // A marker left behind here is harmless, because it names only dead processes. Another
-        // boot may have replaced it already.
-        if let Ok(lock) = RuntimeDirLock::acquire(&handle.runtime_dir).await
+        // Another VM may have replaced the marker already.
+        if let Some(lock) = lock
             && let Ok(Some(marker)) = lock.read_marker()
             && marker == InstanceMarker::of(handle)
         {
