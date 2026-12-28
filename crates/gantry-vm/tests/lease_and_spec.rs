@@ -227,15 +227,17 @@ fn pid_match_requires_a_live_process_with_the_same_start_time() -> TestResult {
     Ok(())
 }
 
-/// Builds a procfs with a live process 10 (start time 987), a zombie 11, a malformed 12, and a
-/// process 13 whose stat file cannot be read.
+/// Builds a procfs with a live process 10 (start time 987), a zombie 11, a malformed 12, a
+/// process 13 whose stat file cannot be read, and a process 14 whose main thread has exited while
+/// another thread runs.
 fn fake_proc(root: &Path) -> TestResult {
-    let tail = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987 20";
+    let tail = |threads| format!("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 {threads} 18 987 20");
     for (pid, stat) in [
         ("self", String::new()),
-        ("10", format!("10 (qemu) S {tail}")),
-        ("11", format!("11 (qemu) Z {tail}")),
+        ("10", format!("10 (qemu) S {}", tail(1))),
+        ("11", format!("11 (qemu) Z {}", tail(1))),
         ("12", "12 (qemu) S".to_owned()),
+        ("14", format!("14 (qemu) Z {}", tail(2))),
     ] {
         fs::create_dir_all(root.join(pid))?;
         fs::write(root.join(pid).join("stat"), stat)?;
@@ -255,6 +257,8 @@ fn pid_check_separates_absence_mismatch_and_read_errors() -> TestResult {
         (10, None, PidCheck::Unverifiable),
         (11, Some(987), PidCheck::Dead),
         (12, Some(987), PidCheck::Mismatch),
+        (14, Some(987), PidCheck::Match),
+        (14, Some(1), PidCheck::Mismatch),
         (99, Some(987), PidCheck::Dead),
     ] {
         assert_eq!(check_pid(tmp.path(), pid, ticks), expected, "{pid}");

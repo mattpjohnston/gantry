@@ -4,17 +4,21 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::{Child, Command};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
-    GuestWorkload, NetworkSpec, QemuDesktopBackend, TerminateOutcome, VmBackend, VmError, VmHandle,
-    VmRuntimeState, VmSpec, read_linux_pid_start_ticks, terminate_verified_pid,
+    GuestWorkload, NetworkSpec, QemuDesktopBackend, TerminateOutcome, VmBackend, VmHandle,
+    VmRuntimeState, VmSpec, parse_proc_stat_start_ticks, read_linux_pid_start_ticks,
+    terminate_verified_pid,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -73,6 +77,19 @@ fn unowned_handle(dir: &Path, pid: u32, pid_start_ticks: Option<u64>) -> TestRes
     })
 }
 
+/// Listens where the handle's VMM would. Only a connection attempt makes `accept` succeed, even
+/// after the socket file is gone.
+fn listen(handle: &VmHandle) -> TestResult<UnixListener> {
+    let listener = UnixListener::bind(&handle.control_socket_path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn assert_never_contacted(listener: &UnixListener) {
+    let contact = listener.accept().map_err(|err| err.kind());
+    assert!(matches!(contact, Err(ErrorKind::WouldBlock)), "{contact:?}");
+}
+
 fn backends() -> [Box<dyn VmBackend>; 2] {
     [
         Box::new(CloudHypervisorBackend::default()),
@@ -109,6 +126,53 @@ async fn process_that_ignores_sigterm_is_killed() -> TestResult {
     Ok(())
 }
 
+/// Keeps a worker thread running after the main thread exits, either at once or on `SIGTERM`.
+const LEADERLESS: &str = r#"
+import ctypes, signal, sys, threading, time
+threading.Thread(target=time.sleep, args=(60,)).start()
+leave = lambda *_: ctypes.CDLL(None).pthread_exit(None)
+on_term = sys.argv[1] == "on-term"
+signal.signal(signal.SIGTERM, leave if on_term else signal.SIG_IGN)
+print("ready", flush=True)
+signal.pause() if on_term else leave()
+"#;
+
+fn main_thread_is_zombie(pid: u32) -> TestResult<bool> {
+    Ok(fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") Z "))
+}
+
+#[tokio::test]
+async fn process_with_an_exited_main_thread_is_still_running() -> TestResult {
+    for mode in ["at-once", "on-term"] {
+        let tmp = tempfile::tempdir()?;
+        let mut process = Sleeper::from_command(
+            Command::new("python3")
+                .args(["-c", LEADERLESS, mode])
+                .stdout(Stdio::piped()),
+        )?;
+        let stdout = process.child.stdout.take().ok_or("no stdout")?;
+        BufReader::new(stdout).read_line(&mut String::new())?;
+        if mode == "at-once" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !main_thread_is_zombie(process.pid())? {
+                assert!(Instant::now() < deadline, "main thread never exited");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let handle = unowned_handle(tmp.path(), process.pid(), Some(process.ticks))?;
+        for backend in backends() {
+            assert_eq!(backend.inspect(&handle).await?, VmRuntimeState::Running);
+        }
+
+        let outcome = terminate_verified_pid(process.pid(), Some(process.ticks)).await;
+        assert_eq!(outcome, TerminateOutcome::Terminated, "{mode}");
+        // Already reapable, so every thread had exited when the call returned.
+        let status = process.child.try_wait()?.ok_or("still running")?;
+        assert_eq!(status.signal(), Some(SIGKILL), "{mode}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn unproven_process_is_never_signalled() -> TestResult {
     let mut sleeper = Sleeper::spawn()?;
@@ -137,11 +201,13 @@ async fn backends_leave_a_process_that_reused_the_pid_alone() -> TestResult {
         let mut handle = unowned_handle(tmp.path(), sleeper.pid(), wrong_ticks)?;
         handle.aux_pid = handle.pid;
         handle.aux_pid_start_ticks = wrong_ticks;
+        let listener = listen(&handle)?;
 
         assert_eq!(backend.inspect(&handle).await?, VmRuntimeState::Stopped);
         backend.destroy(&handle).await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(sleeper.is_alive()?, "{}", backend.name());
+        assert_never_contacted(&listener);
         assert!(!handle.primary_disk_path.exists());
     }
     Ok(())
@@ -153,11 +219,13 @@ async fn backends_fail_and_keep_the_disk_without_a_start_time() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let mut sleeper = Sleeper::spawn()?;
         let handle = unowned_handle(tmp.path(), sleeper.pid(), None)?;
+        let listener = listen(&handle)?;
 
         assert!(backend.inspect(&handle).await.is_err());
         assert!(backend.destroy(&handle).await.is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(sleeper.is_alive()?, "{}", backend.name());
+        assert_never_contacted(&listener);
         assert!(handle.primary_disk_path.exists());
     }
     Ok(())
@@ -182,40 +250,110 @@ async fn backends_stop_the_recorded_vmm_and_helper() -> TestResult {
     Ok(())
 }
 
-/// Accepts API requests on `--api-socket` and answers each with the status in `FAKE_STATUS`.
-const FAKE_VMM: &str = r#"#!/usr/bin/env python3
-import socket, sys
+/// Stands in for Cloud Hypervisor, QEMU and swtpm. Logs its `/proc` stat line and the first line
+/// of each API request to `<binary>.log`, and answers API requests with `FAKE_STATUS`.
+const FAKE_DAEMON: &str = r#"#!/usr/bin/env python3
+import re, signal, socket, sys
+signal.alarm(60)  # do not outlive a failed test
+path = re.search(r"/[^,= ]*/(ch-api|qmp|swtpm)\.sock", " ".join(sys.argv[1:])).group()
+log = open(sys.argv[0] + ".log", "a", buffering=1)
+log.write(open("/proc/self/stat").read())
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sys.argv[2])
+s.bind(path)
 s.listen(4)
 while True:
     conn, _ = s.accept()
-    if conn.recv(65536):
+    stream = conn.makefile("rb")
+    request = stream.readline().decode() if "ch-api" in path else ""
+    if request:
+        log.write(request)
+        # Read the whole request, or the client can fail while still sending it.
+        size = 0
+        while (header := stream.readline().strip().lower()):
+            if header.startswith(b"content-length:"):
+                size = int(header.split(b":")[1])
+        stream.read(size)
         conn.sendall(b"HTTP/1.1 FAKE_STATUS\r\nContent-Length: 0\r\n\r\n")
+    stream.close()
     conn.close()
 "#;
 
-/// Boots a fake VMM that answers every request with `status`.
-async fn boot_fake_vmm(
-    dir: &Path,
-    status: &str,
-) -> TestResult<(CloudHypervisorBackend, VmHandle, Result<(), VmError>)> {
-    let binary = dir.join("fake-ch.py");
-    fs::write(&binary, FAKE_VMM.replace("FAKE_STATUS", status))?;
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
-    fs::write(dir.join("base.raw"), b"img")?;
-    let spec = VmSpec {
+/// A backend that runs fake daemons, and the VM it boots.
+struct FakeHost {
+    backend: Arc<dyn VmBackend>,
+    spec: VmSpec,
+    vmm: PathBuf,
+}
+
+impl FakeHost {
+    fn cloud_hypervisor(dir: &Path, status: &str) -> TestResult<Self> {
+        let vmm = install(dir, "fake-ch", &FAKE_DAEMON.replace("FAKE_STATUS", status))?;
+        fs::write(dir.join("base.raw"), b"img")?;
+        let boot = BootSpec::LinuxDirect {
+            kernel_path: dir.join("vmlinux"),
+            initramfs_path: None,
+            base_rootfs_path: dir.join("base.raw"),
+            extra_cmdline: String::new(),
+        };
+        Ok(Self {
+            backend: Arc::new(CloudHypervisorBackend::new(&vmm)),
+            spec: spec(dir, boot)?,
+            vmm,
+        })
+    }
+
+    fn qemu(dir: &Path) -> TestResult<Self> {
+        let vmm = install(dir, "fake-qemu", FAKE_DAEMON)?;
+        let swtpm = install(dir, "fake-swtpm", FAKE_DAEMON)?;
+        let create_last_arg = "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n";
+        let qemu_img = install(dir, "fake-qemu-img", create_last_arg)?;
+        fs::write(dir.join("nvram.fd"), b"nvram")?;
+        fs::create_dir_all(dir.join("base-tpm"))?;
+        let boot = BootSpec::QemuUefi {
+            base_disk_path: dir.join("base.qcow2"),
+            ovmf_code_path: dir.join("ovmf.fd"),
+            base_nvram_path: dir.join("nvram.fd"),
+            base_tpm_dir: Some(dir.join("base-tpm")),
+            secure_boot: false,
+            hyperv_enlightenments: false,
+        };
+        Ok(Self {
+            backend: Arc::new(QemuDesktopBackend::new(&vmm, qemu_img, swtpm)),
+            spec: spec(dir, boot)?,
+            vmm,
+        })
+    }
+
+    async fn boot(&self) -> TestResult<VmHandle> {
+        let mut handle = self.backend.prepare(&self.spec).await?;
+        self.backend.boot(&mut handle, &self.spec).await?;
+        Ok(handle)
+    }
+
+    fn log(&self) -> TestResult<String> {
+        Ok(fs::read_to_string(self.vmm.with_extension("log"))?)
+    }
+}
+
+fn install(dir: &Path, name: &str, script: &str) -> TestResult<PathBuf> {
+    let (source, path) = (dir.join("script"), dir.join(name));
+    fs::write(&source, script)?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755))?;
+    // Let `cp` create the file. If this process wrote it, a child forked by another test could
+    // hold it open for writing, and running it would fail with "Text file busy".
+    let copied = Command::new("cp").arg(&source).arg(&path).status()?;
+    assert!(copied.success());
+    Ok(path)
+}
+
+fn spec(dir: &Path, boot: BootSpec) -> TestResult<VmSpec> {
+    Ok(VmSpec {
         vm_id: "vm-1".to_owned(),
         os: GuestOs::Linux,
         vcpus: NonZeroU32::MIN,
         memory_mib: NonZeroU32::new(512).ok_or("zero memory")?,
         runtime_dir: dir.join("run"),
-        boot: BootSpec::LinuxDirect {
-            kernel_path: dir.join("vmlinux"),
-            initramfs_path: None,
-            base_rootfs_path: dir.join("base.raw"),
-            extra_cmdline: String::new(),
-        },
+        boot,
         network: NetworkSpec::None,
         display: DisplaySpec::None,
         clone_policy: ClonePolicy::AllowFullCopy,
@@ -226,43 +364,116 @@ async fn boot_fake_vmm(
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
         },
-    };
-    let backend = CloudHypervisorBackend::new(&binary);
-    let mut handle = backend.prepare(&spec).await?;
-    let booted = backend.boot(&mut handle, &spec).await;
-    Ok((backend, handle, booted))
+    })
 }
 
 #[tokio::test]
 async fn boot_records_a_start_time_that_another_backend_can_verify() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let (owner, handle, booted) = boot_fake_vmm(tmp.path(), "204 No Content").await?;
-    booted?;
-    let pid = handle.pid.ok_or("no pid")?;
-    assert!(handle.pid_start_ticks.is_some());
-    assert_eq!(handle.pid_start_ticks, read_linux_pid_start_ticks(pid));
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for host in [
+        FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+        FakeHost::qemu(qemu_dir.path())?,
+    ] {
+        let handle = host.boot().await?;
+        let pid = handle.pid.ok_or("no pid")?;
+        assert!(handle.pid_start_ticks.is_some());
+        assert_eq!(handle.pid_start_ticks, read_linux_pid_start_ticks(pid));
+        let aux_ticks = handle.aux_pid.and_then(read_linux_pid_start_ticks);
+        assert_eq!(handle.aux_pid_start_ticks, aux_ticks);
 
-    // A restarted daemon has the saved handle but not the child process.
-    let restarted = CloudHypervisorBackend::default();
-    let saved: VmHandle = serde_json::from_slice(&serde_json::to_vec(&handle)?)?;
-    assert_eq!(restarted.inspect(&saved).await?, VmRuntimeState::Running);
-    restarted.destroy(&saved).await?;
-    assert_eq!(restarted.inspect(&saved).await?, VmRuntimeState::Stopped);
-    assert!(!owner.wait(&handle).await?.clean_shutdown);
+        // A restarted daemon has the saved handle but not the child process.
+        let restarted: Box<dyn VmBackend> = match host.backend.name() {
+            "qemu-desktop" => Box::new(QemuDesktopBackend::default()),
+            _ => Box::new(CloudHypervisorBackend::default()),
+        };
+        let saved: VmHandle = serde_json::from_slice(&serde_json::to_vec(&handle)?)?;
+        assert_eq!(restarted.inspect(&saved).await?, VmRuntimeState::Running);
+        restarted.destroy(&saved).await?;
+        assert_eq!(restarted.inspect(&saved).await?, VmRuntimeState::Stopped);
+        assert!(!host.log()?.contains("vm.shutdown"));
+        assert!(!host.backend.wait(&handle).await?.clean_shutdown);
+        host.backend.destroy(&handle).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_handle_cannot_affect_a_newer_vm_with_the_same_id() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for host in [
+        FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+        FakeHost::qemu(qemu_dir.path())?,
+    ] {
+        let backend = Arc::clone(&host.backend);
+        let old = host.boot().await?;
+        backend.destroy(&old).await?;
+        let new = host.boot().await?;
+        assert_ne!(old.pid_start_ticks, None);
+        assert_ne!(
+            (old.pid, old.pid_start_ticks),
+            (new.pid, new.pid_start_ticks)
+        );
+        let log = host.log()?;
+
+        assert_eq!(backend.inspect(&old).await?, VmRuntimeState::Stopped);
+        backend.destroy(&old).await?;
+        assert_eq!(backend.inspect(&new).await?, VmRuntimeState::Running);
+        assert!(new.primary_disk_path.exists() && new.control_socket_path.exists());
+
+        // The same, while the daemon waits on the new VM.
+        let waiter = tokio::spawn({
+            let (backend, new) = (Arc::clone(&backend), new.clone());
+            async move { backend.wait(&new).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(backend.inspect(&old).await?, VmRuntimeState::Stopped);
+        assert!(backend.wait(&old).await.is_err());
+        backend.destroy(&old).await?;
+        // A handle copied before boot has no PID, so it cannot claim to have stopped the VM.
+        let mut unbooted = new.clone();
+        (unbooted.pid, unbooted.pid_start_ticks) = (None, None);
+        (unbooted.aux_pid, unbooted.aux_pid_start_ticks) = (None, None);
+        assert!(backend.destroy(&unbooted).await.is_err());
+        // Booting the same VM again fails and leaves its handle usable.
+        let mut again = new.clone();
+        assert!(backend.boot(&mut again, &host.spec).await.is_err());
+        assert_eq!(again, new);
+
+        assert_eq!(backend.inspect(&new).await?, VmRuntimeState::Running);
+        assert_eq!(host.log()?, log, "the new VMM got a request or restarted");
+        assert!(new.primary_disk_path.exists() && new.control_socket_path.exists());
+        if let Some(aux_pid) = new.aux_pid {
+            assert_eq!(read_linux_pid_start_ticks(aux_pid), new.aux_pid_start_ticks);
+        }
+
+        backend.destroy(&new).await?;
+        assert!(!waiter.await??.clean_shutdown);
+        assert_eq!(backend.inspect(&new).await?, VmRuntimeState::Stopped);
+        assert!(!new.primary_disk_path.exists());
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn failed_boot_reaps_the_vmm_and_clears_its_pid() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let (_, handle, booted) = boot_fake_vmm(tmp.path(), "500 Internal Server Error").await?;
-    assert!(booted.is_err());
+    let host = FakeHost::cloud_hypervisor(tmp.path(), "500 Internal Server Error")?;
+    let mut handle = host.backend.prepare(&host.spec).await?;
+    assert!(host.backend.boot(&mut handle, &host.spec).await.is_err());
     assert_eq!((handle.pid, handle.pid_start_ticks), (None, None));
-    // No process still has the fake VMM's path on its command line.
-    let binary = tmp.path().join("fake-ch.py").display().to_string();
-    for entry in fs::read_dir("/proc")? {
-        let cmdline = fs::read(entry?.path().join("cmdline")).unwrap_or_default();
-        assert!(!String::from_utf8_lossy(&cmdline).contains(&binary));
-    }
+
+    // An unreaped child would still have its stat file, with the same start time.
+    let log = host.log()?;
+    let stat = log.lines().next().ok_or("the fake VMM never ran")?;
+    let pid = stat.split(' ').next().ok_or("no pid")?.parse()?;
+    let ticks = parse_proc_stat_start_ticks(stat);
+    assert!(ticks.is_some());
+    assert_ne!(read_linux_pid_start_ticks(pid), ticks);
+
+    // The VM ID is free again.
+    let mut retry = host.backend.prepare(&host.spec).await?;
+    let error = host.backend.boot(&mut retry, &host.spec).await;
+    assert!(format!("{error:?}").contains("500"), "{error:?}");
     Ok(())
 }

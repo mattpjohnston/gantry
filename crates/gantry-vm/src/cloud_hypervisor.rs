@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,9 @@ use crate::backend::{
     AdmissionWrapper, BootSpec, ClonePolicy, GuestOs, NetworkSpec, VmBackend, VmError,
     VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
 };
-use crate::lease::{PidCheck, check_pid, read_linux_pid_start_ticks};
+use crate::lease::read_linux_pid_start_ticks;
+#[cfg(target_os = "linux")]
+use crate::lease::{PidCheck, check_pid};
 use crate::probe::{HostReadiness, probe_host_readiness};
 
 const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -457,7 +460,7 @@ pub fn build_vmm_launch_argv(
 pub struct CloudHypervisorBackend {
     binary: PathBuf,
     cede_binary: PathBuf,
-    children: Arc<Mutex<HashMap<String, Child>>>,
+    children: OwnedChildren,
 }
 
 impl Default for CloudHypervisorBackend {
@@ -472,7 +475,7 @@ impl CloudHypervisorBackend {
         Self {
             binary: binary.into(),
             cede_binary: PathBuf::from("cede"),
-            children: Arc::new(Mutex::new(HashMap::new())),
+            children: OwnedChildren::default(),
         }
     }
 
@@ -557,10 +560,6 @@ impl VmBackend for CloudHypervisorBackend {
                 source,
             })?;
 
-        if handle.control_socket_path.exists() {
-            let _ = tokio::fs::remove_file(&handle.control_socket_path).await;
-        }
-
         let (program, args) = build_vmm_launch_argv(
             &self.cede_binary,
             spec.admission,
@@ -570,30 +569,15 @@ impl VmBackend for CloudHypervisorBackend {
                 handle.control_socket_path.display().to_string(),
             ],
         );
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        let vmm = self
+            .children
+            .spawn(handle, &handle.control_socket_path, &program, &args)
+            .await?;
+        (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
 
-        let mut child = cmd.spawn().map_err(|err| {
-            VmError::MissingCapability(format!("failed to spawn `{}`: {err}", program.display()))
-        })?;
-        handle.pid = child.id();
-        handle.pid_start_ticks = handle.pid.and_then(read_linux_pid_start_ticks);
-
-        let socket_timeout = socket_wait_timeout(spec.admission);
-        if let Err(err) =
-            wait_for_unix_socket_or_exit(&handle.control_socket_path, &mut child, socket_timeout)
-                .await
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            handle.clear_pids();
-            return Err(err);
-        }
-
-        if let Err(err) = async {
+        let booted = async {
+            let timeout = socket_wait_timeout(spec.admission);
+            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
             unix_http_put(
                 &handle.control_socket_path,
                 "/api/v1/vm.create",
@@ -602,56 +586,19 @@ impl VmBackend for CloudHypervisorBackend {
             .await?;
             unix_http_put(&handle.control_socket_path, "/api/v1/vm.boot", b"").await
         }
-        .await
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            handle.clear_pids();
-            return Err(err);
+        .await;
+        match booted {
+            Ok(()) => Ok(()),
+            Err(err) => Err(abort_boot(handle, &[(&self.children, &vmm)], err).await),
         }
-
-        self.children
-            .lock()
-            .await
-            .insert(handle.vm_id.clone(), child);
-        Ok(())
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
-        let mut guard = self.children.lock().await;
-        if let Some(child) = guard.get_mut(&handle.vm_id) {
-            match child.try_wait() {
-                Ok(Some(_)) => return Ok(VmRuntimeState::Stopped),
-                Ok(None) => return Ok(VmRuntimeState::Running),
-                Err(source) => {
-                    return Err(VmError::Io {
-                        op: "try_wait cloud-hypervisor child",
-                        source,
-                    });
-                }
-            }
-        }
-        drop(guard);
-
-        inspect_recorded_pid(handle)
+        self.children.inspect(handle).await
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
-        let owned = self.children.lock().await.remove(&handle.vm_id);
-        let Some(mut child) = owned else {
-            return Err(VmError::MissingCapability(format!(
-                "cannot observe real exit status for unowned VM `{}` (handle not booted by this process)",
-                handle.vm_id
-            )));
-        };
-        let status = child.wait().await.map_err(|source| VmError::Io {
-            op: "wait cloud-hypervisor child",
-            source,
-        })?;
-        Ok(VmExitStatus {
-            code: status.code().unwrap_or(-1),
-            clean_shutdown: status.success(),
-        })
+        self.children.wait(handle).await
     }
 
     async fn screenshot(&self, _handle: &VmHandle, _output_path: &Path) -> Result<(), VmError> {
@@ -662,15 +609,23 @@ impl VmBackend for CloudHypervisorBackend {
     }
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
-        if handle.control_socket_path.exists() {
-            let _ = unix_http_put(&handle.control_socket_path, "/api/v1/vm.shutdown", b"").await;
-        }
-        let owned = self.children.lock().await.remove(&handle.vm_id);
-        if let Some(mut child) = owned {
-            kill_and_reap_child(&mut child).await;
+        let owned = self
+            .children
+            .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
+            .await;
+        // Keep the disk if the VMM may still be using it.
+        if let Some(vmm) = owned {
+            if handle.control_socket_path.exists() {
+                let _ =
+                    unix_http_put(&handle.control_socket_path, "/api/v1/vm.shutdown", b"").await;
+            }
+            self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await?;
         } else {
-            // Keep the disk if the VMM may still be using it.
+            // Send nothing to the socket: another VMM may be listening on it.
             stop_recorded_pid(handle.pid, handle.pid_start_ticks).await?;
+        }
+        if self.children.has_replaced(handle).await? {
+            return Ok(());
         }
         if handle.primary_disk_path.exists() {
             tokio::fs::remove_file(&handle.primary_disk_path)
@@ -704,7 +659,7 @@ pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {
 
 pub(crate) async fn wait_for_unix_socket_or_exit(
     path: &Path,
-    child: &mut Child,
+    owned: &OwnedChild,
     timeout: Duration,
 ) -> Result<(), VmError> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -712,7 +667,7 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
         if path.exists() && UnixStream::connect(path).await.is_ok() {
             return Ok(());
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = owned.child.lock().await.try_wait() {
             return Err(VmError::CommandFailed {
                 cmd: "vmm/admission launcher".to_owned(),
                 code: status.code().unwrap_or(-1),
@@ -733,45 +688,236 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
     }
 }
 
-pub(crate) async fn kill_and_reap_child(child: &mut Child) {
-    if let Ok(Some(_)) = child.try_wait() {
-        return;
+/// How long a process has to exit after each signal.
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// A child process and the identity that a [`VmHandle`] must have to control it.
+#[derive(Debug)]
+pub(crate) struct OwnedChild {
+    pub(crate) pid: Option<u32>,
+    pub(crate) start_ticks: Option<u64>,
+    runtime_dir: PathBuf,
+    child: Mutex<Child>,
+}
+
+/// Children started by one backend, by VM ID. A child stays here until it is reaped, so a
+/// cancelled or failed teardown can be retried.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OwnedChildren(Arc<Mutex<HashMap<String, Arc<OwnedChild>>>>);
+
+impl OwnedChildren {
+    /// Fails if `vm_id` still has a child that was not waited for or destroyed.
+    pub(crate) async fn ensure_vacant(&self, vm_id: &str) -> Result<(), VmError> {
+        check_vacant(&*self.0.lock().await, vm_id)
     }
-    if let Some(pid) = child.id() {
+
+    /// Starts `program` for `handle`, after removing a stale file at `socket`.
+    pub(crate) async fn spawn(
+        &self,
+        handle: &VmHandle,
+        socket: &Path,
+        program: &Path,
+        args: &[String],
+    ) -> Result<Arc<OwnedChild>, VmError> {
+        let mut children = self.0.lock().await;
+        check_vacant(&children, &handle.vm_id)?;
+        if socket.exists() {
+            let _ = tokio::fs::remove_file(socket).await;
+        }
+        let child = Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                VmError::MissingCapability(format!(
+                    "failed to spawn `{}`: {err}",
+                    program.display()
+                ))
+            })?;
+        let pid = child.id();
+        let owned = Arc::new(OwnedChild {
+            pid,
+            start_ticks: pid.and_then(read_linux_pid_start_ticks),
+            runtime_dir: handle.runtime_dir.clone(),
+            child: Mutex::new(child),
+        });
+        children.insert(handle.vm_id.clone(), Arc::clone(&owned));
+        Ok(owned)
+    }
+
+    /// Returns the child of `vm_id` only if it is the process recorded in the handle. An older
+    /// handle can have the same VM ID.
+    pub(crate) async fn find(
+        &self,
+        vm_id: &str,
+        pid: Option<u32>,
+        start_ticks: Option<u64>,
+    ) -> Option<Arc<OwnedChild>> {
+        let children = self.0.lock().await;
+        let owned = children.get(vm_id)?;
+        (owned.pid == pid && owned.start_ticks == start_ticks).then(|| Arc::clone(owned))
+    }
+
+    /// Stops and reaps `owned`: `SIGTERM`, then `SIGKILL` after `grace`. Skips `SIGTERM` if
+    /// `grace` is zero. Fails if the child may still be running.
+    pub(crate) async fn stop(
+        &self,
+        vm_id: &str,
+        owned: &Arc<OwnedChild>,
+        grace: Duration,
+    ) -> Result<(), VmError> {
+        kill_and_reap_child(&mut *owned.child.lock().await, grace)
+            .await
+            .map_err(|source| VmError::Io {
+                op: "stop and reap child process",
+                source,
+            })?;
+        self.forget(vm_id, owned).await;
+        Ok(())
+    }
+
+    async fn forget(&self, vm_id: &str, owned: &Arc<OwnedChild>) {
+        let mut children = self.0.lock().await;
+        if children.get(vm_id).is_some_and(|c| Arc::ptr_eq(c, owned)) {
+            children.remove(vm_id);
+        }
+    }
+
+    pub(crate) async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
+        let owned = self
+            .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
+            .await;
+        let Some(owned) = owned else {
+            return inspect_recorded_pid(handle);
+        };
+        match owned.child.lock().await.try_wait() {
+            Ok(Some(_)) => Ok(VmRuntimeState::Stopped),
+            Ok(None) => Ok(VmRuntimeState::Running),
+            Err(source) => Err(VmError::Io {
+                op: "try_wait vmm child",
+                source,
+            }),
+        }
+    }
+
+    pub(crate) async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
+        let owned = if handle.pid.is_some() {
+            self.find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
+                .await
+        } else {
+            self.0.lock().await.get(&handle.vm_id).cloned()
+        };
+        let Some(owned) = owned else {
+            return Err(VmError::MissingCapability(format!(
+                "cannot observe real exit status for unowned VM `{}` (handle not booted by this process)",
+                handle.vm_id
+            )));
+        };
+        // Poll, so that inspect and destroy can use the child while this waits.
+        loop {
+            let exited = owned.child.lock().await.try_wait();
+            if let Some(status) = exited.map_err(|source| VmError::Io {
+                op: "wait vmm child",
+                source,
+            })? {
+                self.forget(&handle.vm_id, &owned).await;
+                return Ok(VmExitStatus {
+                    code: status.code().unwrap_or(-1),
+                    clean_shutdown: status.success(),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Returns `true` if a newer VM uses the runtime directory of `handle`, so its files must
+    /// stay. Call this after stopping the processes of `handle`.
+    ///
+    /// Fails if `handle` was copied before boot, because its own VM may be the one running.
+    pub(crate) async fn has_replaced(&self, handle: &VmHandle) -> Result<bool, VmError> {
+        let children = self.0.lock().await;
+        let in_use = children
+            .values()
+            .any(|owned| owned.runtime_dir == handle.runtime_dir);
+        if in_use && handle.pid.is_none() {
+            return Err(VmError::InvalidSpec(format!(
+                "VM `{}` is running but this handle has no pid; use the booted handle",
+                handle.vm_id
+            )));
+        }
+        Ok(in_use)
+    }
+}
+
+fn check_vacant(children: &HashMap<String, Arc<OwnedChild>>, vm_id: &str) -> Result<(), VmError> {
+    if children.contains_key(vm_id) {
+        return Err(VmError::InvalidSpec(format!(
+            "VM `{vm_id}` is already booted; destroy it first"
+        )));
+    }
+    Ok(())
+}
+
+/// Kills the children started by a failed boot and returns the error to report.
+///
+/// If a child cannot be reaped, the handle keeps its PIDs so that `destroy` can try again.
+pub(crate) async fn abort_boot(
+    handle: &mut VmHandle,
+    started: &[(&OwnedChildren, &Arc<OwnedChild>)],
+    mut err: VmError,
+) -> VmError {
+    let mut reaped = true;
+    for (children, owned) in started {
+        if let Err(stop_err) = children.stop(&handle.vm_id, owned, Duration::ZERO).await {
+            err = VmError::ControlProtocol(format!("{err}; cleanup failed: {stop_err}"));
+            reaped = false;
+        }
+    }
+    if reaped {
+        handle.clear_pids();
+    }
+    err
+}
+
+async fn kill_and_reap_child(child: &mut Child, grace: Duration) -> std::io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    if let Some(pid) = child.id().filter(|_| !grace.is_zero()) {
         let _ = Command::new("kill")
             .arg("-TERM")
             .arg(pid.to_string())
             .status()
             .await;
+        if let Ok(exited) = tokio::time::timeout(grace, child.wait()).await {
+            return exited.map(drop);
+        }
     }
-    let grace = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-    if grace.is_err() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
+    child.start_kill()?;
+    tokio::time::timeout(STOP_GRACE, child.wait())
+        .await?
+        .map(drop)
 }
 
 /// Reports the state of a VM this process did not boot, from the PID recorded in its handle.
 ///
 /// Fails if the PID cannot be proven to belong to the VM, so that an unrelated process is never
 /// reported as a running VM.
-pub(crate) fn inspect_recorded_pid(handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
+fn inspect_recorded_pid(handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
     let Some(pid) = handle.pid else {
         return Ok(VmRuntimeState::Prepared);
     };
-    let reason = match check_pid(Path::new("/proc"), pid, handle.pid_start_ticks) {
-        PidCheck::Match => return Ok(VmRuntimeState::Running),
-        PidCheck::Dead | PidCheck::Mismatch => return Ok(VmRuntimeState::Stopped),
-        PidCheck::Unverifiable => NO_START_TIME.to_owned(),
-        PidCheck::ProbeError(reason) => reason,
-    };
-    Err(VmError::MissingCapability(format!(
-        "cannot check pid {pid} of VM `{}`: {reason}",
-        handle.vm_id
-    )))
+    match open_recorded_process(pid, handle.pid_start_ticks) {
+        Ok(Some(_)) => Ok(VmRuntimeState::Running),
+        Ok(None) => Ok(VmRuntimeState::Stopped),
+        Err(reason) => Err(VmError::MissingCapability(format!(
+            "cannot check pid {pid} of VM `{}`: {reason}",
+            handle.vm_id
+        ))),
+    }
 }
-
-const NO_START_TIME: &str = "no process start time was recorded";
 
 /// Result of [`terminate_verified_pid`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,56 +943,96 @@ pub async fn terminate_verified_pid(
     pid: u32,
     expected_start_ticks: Option<u64>,
 ) -> TerminateOutcome {
-    #[cfg(target_os = "linux")]
-    return terminate_by_pidfd(pid, expected_start_ticks).await;
-    #[cfg(not(target_os = "linux"))]
-    return std::future::ready(TerminateOutcome::Refused(format!(
-        "cannot verify pid {pid} (start time {expected_start_ticks:?}) on this host"
-    )))
-    .await;
+    match open_recorded_process(pid, expected_start_ticks) {
+        Ok(Some(pidfd)) => stop_by_pidfd(&pidfd).await,
+        Ok(None) => TerminateOutcome::AlreadyGone,
+        Err(reason) => TerminateOutcome::Refused(reason),
+    }
+}
+
+/// Opens a pidfd for the process that had `pid` when `expected_start_ticks` was recorded.
+///
+/// Returns `None` if that process has exited, and an error if this cannot be determined.
+#[cfg(target_os = "linux")]
+fn open_recorded_process(
+    pid: u32,
+    expected_start_ticks: Option<u64>,
+) -> Result<Option<OwnedFd>, String> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    let Some(raw_pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return Err(format!("{pid} is not a valid pid"));
+    };
+    // Open the pidfd before checking the start time. It stays bound to one process, so once the
+    // check passes, signals sent through it cannot reach a later process that reuses the PID.
+    let pidfd = match pidfd_open(raw_pid, PidfdFlags::empty()) {
+        Ok(pidfd) => pidfd,
+        Err(Errno::SRCH) => return Ok(None),
+        Err(err) => return Err(format!("pidfd_open: {err}")),
+    };
+    if has_exited(&pidfd) {
+        return Ok(None);
+    }
+    match check_pid(Path::new("/proc"), pid, expected_start_ticks) {
+        PidCheck::Match => Ok(Some(pidfd)),
+        PidCheck::Mismatch => Ok(None),
+        PidCheck::Dead if has_exited(&pidfd) => Ok(None),
+        PidCheck::Dead => Err("the process is running but /proc does not show it".to_owned()),
+        PidCheck::Unverifiable => Err("no process start time was recorded".to_owned()),
+        PidCheck::ProbeError(reason) => Err(reason),
+    }
+}
+
+/// Returns `true` once every thread of the process has exited. The state in `/proc/<pid>/stat`
+/// covers only the main thread, which can be a zombie while other threads still run.
+#[cfg(target_os = "linux")]
+fn has_exited(pidfd: &OwnedFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    poll(&mut fds, Some(&Timespec::default())).is_ok() && fds[0].revents().contains(PollFlags::IN)
 }
 
 #[cfg(target_os = "linux")]
-async fn terminate_by_pidfd(pid: u32, expected_start_ticks: Option<u64>) -> TerminateOutcome {
+async fn stop_by_pidfd(pidfd: &OwnedFd) -> TerminateOutcome {
     use rustix::io::Errno;
-    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-
-    let Some(raw_pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return TerminateOutcome::Refused(format!("{pid} is not a valid pid"));
-    };
-    // Open the pidfd before checking the start time. It stays bound to one process, so once the
-    // check passes, no signal below can reach a later process that reuses the PID.
-    let pidfd = match pidfd_open(raw_pid, PidfdFlags::empty()) {
-        Ok(pidfd) => pidfd,
-        Err(Errno::SRCH) => return TerminateOutcome::AlreadyGone,
-        Err(err) => return TerminateOutcome::Refused(format!("pidfd_open: {err}")),
-    };
-    let check = || check_pid(Path::new("/proc"), pid, expected_start_ticks);
-    match check() {
-        PidCheck::Match => {}
-        PidCheck::Dead | PidCheck::Mismatch => return TerminateOutcome::AlreadyGone,
-        PidCheck::Unverifiable => return TerminateOutcome::Refused(NO_START_TIME.to_owned()),
-        PidCheck::ProbeError(reason) => return TerminateOutcome::Refused(reason),
-    }
+    use rustix::process::{Signal, pidfd_send_signal};
 
     for signal in [Signal::TERM, Signal::KILL] {
-        match pidfd_send_signal(&pidfd, signal) {
+        match pidfd_send_signal(pidfd, signal) {
             Ok(()) => {}
-            // It exited before this signal.
+            Err(Errno::SRCH) if signal == Signal::TERM => return TerminateOutcome::AlreadyGone,
             Err(Errno::SRCH) => return TerminateOutcome::Terminated,
             Err(err) => {
                 return TerminateOutcome::StillRunning(format!("pidfd_send_signal: {err}"));
             }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + STOP_GRACE;
         while tokio::time::Instant::now() < deadline {
-            if matches!(check(), PidCheck::Dead | PidCheck::Mismatch) {
+            if has_exited(pidfd) {
                 return TerminateOutcome::Terminated;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     TerminateOutcome::StillRunning("did not exit after SIGKILL".to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_recorded_process(
+    _pid: u32,
+    _expected_start_ticks: Option<u64>,
+) -> Result<Option<OwnedFd>, String> {
+    Err("process identity can only be verified on Linux".to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn stop_by_pidfd(_pidfd: &OwnedFd) -> TerminateOutcome {
+    std::future::ready(TerminateOutcome::StillRunning(
+        "cannot signal through a pidfd on this host".to_owned(),
+    ))
+    .await
 }
 
 /// Stops a process recorded in a [`VmHandle`]. Fails if it may still be running.

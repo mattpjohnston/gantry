@@ -806,7 +806,8 @@ pub fn check_owner_permission(lease: &LeaseRecord, caller_owner: &str) -> Result
 pub enum PidCheck {
     /// The process is running and started at the recorded time. Only this result permits a signal.
     Match,
-    /// No such process, or it has exited and is a zombie.
+    /// No such process, or it has fully exited and is a zombie. A process whose main thread has
+    /// exited while other threads run is not dead.
     Dead,
     /// Another process has the PID, or its stat line is malformed.
     Mismatch,
@@ -837,8 +838,9 @@ pub fn check_pid(proc_root: &Path, pid: u32, expected_start_ticks: Option<u64>) 
         Err(err) => return PidCheck::ProbeError(err.to_string()),
     };
     match parse_proc_stat(&stat_line) {
-        Some(("Z" | "X" | "x", _)) => PidCheck::Dead,
-        Some((_, start_ticks)) if start_ticks == expected => PidCheck::Match,
+        Some(("Z", threads, _)) if threads <= 1 => PidCheck::Dead,
+        Some(("X" | "x", ..)) => PidCheck::Dead,
+        Some((_, _, start_ticks)) if start_ticks == expected => PidCheck::Match,
         _ => PidCheck::Mismatch,
     }
 }
@@ -857,7 +859,7 @@ pub fn read_linux_pid_start_ticks(pid: u32) -> Option<u64> {
 
 /// Parses `starttime` (field 22) from a `/proc/<pid>/stat` line.
 pub fn parse_proc_stat_start_ticks(stat_line: &str) -> Option<u64> {
-    parse_proc_stat(stat_line).map(|(_, start_ticks)| start_ticks)
+    parse_proc_stat(stat_line).map(|(_, _, start_ticks)| start_ticks)
 }
 
 fn read_proc_stat(proc_root: &Path, pid: u32) -> io::Result<String> {
@@ -866,14 +868,16 @@ fn read_proc_stat(proc_root: &Path, pid: u32) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
-/// Returns the state (field 3) and start time (field 22).
-fn parse_proc_stat(stat_line: &str) -> Option<(&str, u64)> {
+/// Returns the main thread's state (field 3), the thread count (field 20) and the start time
+/// (field 22).
+fn parse_proc_stat(stat_line: &str) -> Option<(&str, u64, u64)> {
     // The process name in field 2 can contain spaces and parentheses. No later field can.
     let (_, after_name) = stat_line.rsplit_once(')')?;
     let mut fields = after_name.split_ascii_whitespace();
     let state = fields.next()?;
-    let start_ticks = fields.nth(18)?.parse().ok()?;
-    Some((state, start_ticks))
+    let threads = fields.nth(16)?.parse().ok()?;
+    let start_ticks = fields.nth(1)?.parse().ok()?;
+    Some((state, threads, start_ticks))
 }
 
 /// Validates a lease ID before using it in filesystem paths.
