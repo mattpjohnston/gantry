@@ -19,5 +19,8 @@ thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 tempfile.workspace = true

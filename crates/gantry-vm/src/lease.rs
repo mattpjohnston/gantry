@@ -788,12 +788,12 @@ impl StoreLockGuard {
 /// Checks that `caller_owner` owns `lease`.
 pub fn check_owner_permission(lease: &LeaseRecord, caller_owner: &str) -> Result<(), VmError> {
     if caller_owner.trim().is_empty() {
-        return Err(VmError::InvalidSpec(
+        return Err(VmError::PermissionDenied(
             "caller owner must not be empty".to_owned(),
         ));
     }
     if lease.owner != caller_owner {
-        return Err(VmError::InvalidSpec(format!(
+        return Err(VmError::PermissionDenied(format!(
             "lease `{}` belongs to another owner",
             lease.lease_id
         )));

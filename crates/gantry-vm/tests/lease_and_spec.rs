@@ -4,7 +4,7 @@ use std::path::Path;
 
 use gantry_vm::{
     CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseRecord,
-    LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource,
+    LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource, VmError,
     check_owner_permission, check_pid, parse_proc_stat_start_ticks, sanitize_guest_output,
 };
 use serde_json::{Value, json};
@@ -417,7 +417,11 @@ fn only_the_owner_has_permission() -> TestResult {
     let lease = seed(&LeaseStore::open(tmp.path())?, &json!({}))?;
     assert!(check_owner_permission(&lease, "run_1").is_ok());
     for caller in ["", "  ", "run_2", "run_1 ", "RUN_1"] {
-        assert!(check_owner_permission(&lease, caller).is_err(), "{caller}");
+        let denied = check_owner_permission(&lease, caller);
+        assert!(
+            matches!(denied, Err(VmError::PermissionDenied(_))),
+            "{caller}: {denied:?}"
+        );
     }
     Ok(())
 }

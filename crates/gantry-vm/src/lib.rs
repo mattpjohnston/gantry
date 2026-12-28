@@ -15,8 +15,8 @@ pub use backend::{
     GuestWorkload, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
 };
 pub use cloud_hypervisor::{
-    CloudHypervisorBackend, CloudHypervisorVmConfig, build_vm_config, build_vmm_launch_argv,
-    clone_rootfs_cow, unix_http_put,
+    CloudHypervisorBackend, CloudHypervisorVmConfig, TerminateOutcome, build_vm_config,
+    build_vmm_launch_argv, clone_rootfs_cow, terminate_verified_pid, unix_http_put,
 };
 pub use firewall::{EgressPolicy, FirewallSpec, render_nftables_ruleset};
 pub use lease::{

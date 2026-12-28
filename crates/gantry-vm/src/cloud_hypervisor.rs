@@ -15,6 +15,7 @@ use crate::backend::{
     AdmissionWrapper, BootSpec, ClonePolicy, GuestOs, NetworkSpec, VmBackend, VmError,
     VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
 };
+use crate::lease::{PidCheck, check_pid, read_linux_pid_start_ticks};
 use crate::probe::{HostReadiness, probe_host_readiness};
 
 const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -543,6 +544,8 @@ impl VmBackend for CloudHypervisorBackend {
             control_socket_path: spec.runtime_dir.join("ch-api.sock"),
             pid: None,
             aux_pid: None,
+            pid_start_ticks: None,
+            aux_pid_start_ticks: None,
         })
     }
 
@@ -577,6 +580,7 @@ impl VmBackend for CloudHypervisorBackend {
             VmError::MissingCapability(format!("failed to spawn `{}`: {err}", program.display()))
         })?;
         handle.pid = child.id();
+        handle.pid_start_ticks = handle.pid.and_then(read_linux_pid_start_ticks);
 
         let socket_timeout = socket_wait_timeout(spec.admission);
         if let Err(err) =
@@ -585,6 +589,7 @@ impl VmBackend for CloudHypervisorBackend {
         {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            handle.clear_pids();
             return Err(err);
         }
 
@@ -601,6 +606,7 @@ impl VmBackend for CloudHypervisorBackend {
         {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            handle.clear_pids();
             return Err(err);
         }
 
@@ -627,11 +633,7 @@ impl VmBackend for CloudHypervisorBackend {
         }
         drop(guard);
 
-        match handle.pid {
-            None => Ok(VmRuntimeState::Prepared),
-            Some(pid) if is_linux_pid_running(pid) => Ok(VmRuntimeState::Running),
-            Some(_) => Ok(VmRuntimeState::Stopped),
-        }
+        inspect_recorded_pid(handle)
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
@@ -666,8 +668,9 @@ impl VmBackend for CloudHypervisorBackend {
         let owned = self.children.lock().await.remove(&handle.vm_id);
         if let Some(mut child) = owned {
             kill_and_reap_child(&mut child).await;
-        } else if let Some(pid) = handle.pid {
-            terminate_pid(pid).await;
+        } else {
+            // Keep the disk if the VMM may still be using it.
+            stop_recorded_pid(handle.pid, handle.pid_start_ticks).await?;
         }
         if handle.primary_disk_path.exists() {
             tokio::fs::remove_file(&handle.primary_disk_path)
@@ -748,37 +751,117 @@ pub(crate) async fn kill_and_reap_child(child: &mut Child) {
     }
 }
 
-pub(crate) fn is_linux_pid_running(pid: u32) -> bool {
-    let stat_path = format!("/proc/{pid}/stat");
-    let Ok(raw) = std::fs::read_to_string(stat_path) else {
-        return false;
+/// Reports the state of a VM this process did not boot, from the PID recorded in its handle.
+///
+/// Fails if the PID cannot be proven to belong to the VM, so that an unrelated process is never
+/// reported as a running VM.
+pub(crate) fn inspect_recorded_pid(handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
+    let Some(pid) = handle.pid else {
+        return Ok(VmRuntimeState::Prepared);
     };
-    let Some((_, tail)) = raw.rsplit_once(')') else {
-        return false;
+    let reason = match check_pid(Path::new("/proc"), pid, handle.pid_start_ticks) {
+        PidCheck::Match => return Ok(VmRuntimeState::Running),
+        PidCheck::Dead | PidCheck::Mismatch => return Ok(VmRuntimeState::Stopped),
+        PidCheck::Unverifiable => NO_START_TIME.to_owned(),
+        PidCheck::ProbeError(reason) => reason,
     };
-    let state = tail.trim_start().chars().next().unwrap_or('Z');
-    state != 'Z' && state != 'X'
+    Err(VmError::MissingCapability(format!(
+        "cannot check pid {pid} of VM `{}`: {reason}",
+        handle.vm_id
+    )))
 }
 
-pub(crate) async fn terminate_pid(pid: u32) {
-    if !is_linux_pid_running(pid) {
-        return;
+const NO_START_TIME: &str = "no process start time was recorded";
+
+/// Result of [`terminate_verified_pid`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum TerminateOutcome {
+    /// The recorded process was signalled and has exited.
+    Terminated,
+    /// The recorded process had already exited, so nothing was signalled. Another process may
+    /// have its PID now.
+    AlreadyGone,
+    /// The process could not be identified, so nothing was signalled. It may still be running.
+    Refused(String),
+    /// The recorded process was identified, but a signal failed or it outlived `SIGKILL`.
+    StillRunning(String),
+}
+
+/// Stops the process that had `pid` when `expected_start_ticks` was recorded: `SIGTERM`, then
+/// `SIGKILL` after 3 seconds.
+///
+/// Never signals a process whose start time is unknown or different. Never falls back to
+/// signalling by PID number. Always refuses on hosts other than Linux.
+pub async fn terminate_verified_pid(
+    pid: u32,
+    expected_start_ticks: Option<u64>,
+) -> TerminateOutcome {
+    #[cfg(target_os = "linux")]
+    return terminate_by_pidfd(pid, expected_start_ticks).await;
+    #[cfg(not(target_os = "linux"))]
+    return std::future::ready(TerminateOutcome::Refused(format!(
+        "cannot verify pid {pid} (start time {expected_start_ticks:?}) on this host"
+    )))
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn terminate_by_pidfd(pid: u32, expected_start_ticks: Option<u64>) -> TerminateOutcome {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    let Some(raw_pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return TerminateOutcome::Refused(format!("{pid} is not a valid pid"));
+    };
+    // Open the pidfd before checking the start time. It stays bound to one process, so once the
+    // check passes, no signal below can reach a later process that reuses the PID.
+    let pidfd = match pidfd_open(raw_pid, PidfdFlags::empty()) {
+        Ok(pidfd) => pidfd,
+        Err(Errno::SRCH) => return TerminateOutcome::AlreadyGone,
+        Err(err) => return TerminateOutcome::Refused(format!("pidfd_open: {err}")),
+    };
+    let check = || check_pid(Path::new("/proc"), pid, expected_start_ticks);
+    match check() {
+        PidCheck::Match => {}
+        PidCheck::Dead | PidCheck::Mismatch => return TerminateOutcome::AlreadyGone,
+        PidCheck::Unverifiable => return TerminateOutcome::Refused(NO_START_TIME.to_owned()),
+        PidCheck::ProbeError(reason) => return TerminateOutcome::Refused(reason),
     }
-    let _ = Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status()
-        .await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while is_linux_pid_running(pid) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+
+    for signal in [Signal::TERM, Signal::KILL] {
+        match pidfd_send_signal(&pidfd, signal) {
+            Ok(()) => {}
+            // It exited before this signal.
+            Err(Errno::SRCH) => return TerminateOutcome::Terminated,
+            Err(err) => {
+                return TerminateOutcome::StillRunning(format!("pidfd_send_signal: {err}"));
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if matches!(check(), PidCheck::Dead | PidCheck::Mismatch) {
+                return TerminateOutcome::Terminated;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
-    if is_linux_pid_running(pid) {
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(pid.to_string())
-            .status()
-            .await;
+    TerminateOutcome::StillRunning("did not exit after SIGKILL".to_owned())
+}
+
+/// Stops a process recorded in a [`VmHandle`]. Fails if it may still be running.
+pub(crate) async fn stop_recorded_pid(
+    pid: Option<u32>,
+    start_ticks: Option<u64>,
+) -> Result<(), VmError> {
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    match terminate_verified_pid(pid, start_ticks).await {
+        TerminateOutcome::Terminated | TerminateOutcome::AlreadyGone => Ok(()),
+        TerminateOutcome::Refused(reason) | TerminateOutcome::StillRunning(reason) => Err(
+            VmError::ControlProtocol(format!("pid {pid} may still be running: {reason}")),
+        ),
     }
 }
 

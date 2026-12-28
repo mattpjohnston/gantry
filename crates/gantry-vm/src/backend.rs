@@ -16,6 +16,9 @@ pub enum VmError {
     #[error("invalid VM specification: {0}")]
     InvalidSpec(String),
 
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
     #[error("required host capability missing: {0}")]
     MissingCapability(String),
 
@@ -208,6 +211,23 @@ pub struct VmHandle {
     pub pid: Option<u32>,
     /// Optional auxiliary helper process (for example, per-lease `swtpm` daemon).
     pub aux_pid: Option<u32>,
+    /// Start time of `pid` in clock ticks since boot. Without it, `destroy` on a handle from
+    /// another process refuses to signal `pid`.
+    #[serde(default)]
+    pub pid_start_ticks: Option<u64>,
+    /// Start time of `aux_pid` in clock ticks since boot. Same rule as `pid_start_ticks`.
+    #[serde(default)]
+    pub aux_pid_start_ticks: Option<u64>,
+}
+
+impl VmHandle {
+    /// Forgets both processes after a failed boot has killed and reaped them.
+    pub(crate) const fn clear_pids(&mut self) {
+        self.pid = None;
+        self.aux_pid = None;
+        self.pid_start_ticks = None;
+        self.aux_pid_start_ticks = None;
+    }
 }
 
 /// Observed runtime state returned by [`VmBackend::inspect`].

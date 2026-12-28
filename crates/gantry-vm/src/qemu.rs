@@ -14,9 +14,10 @@ use crate::backend::{
     VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    build_vmm_launch_argv, is_linux_pid_running, kill_and_reap_child, socket_wait_timeout,
-    terminate_pid, wait_for_unix_socket_or_exit,
+    build_vmm_launch_argv, inspect_recorded_pid, kill_and_reap_child, socket_wait_timeout,
+    stop_recorded_pid, wait_for_unix_socket_or_exit,
 };
+use crate::lease::read_linux_pid_start_ticks;
 use crate::probe::{HostReadiness, probe_host_readiness};
 
 const QMP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -414,6 +415,8 @@ impl VmBackend for QemuDesktopBackend {
             control_socket_path: paths.qmp_socket,
             pid: None,
             aux_pid: None,
+            pid_start_ticks: None,
+            aux_pid_start_ticks: None,
         })
     }
 
@@ -452,12 +455,14 @@ impl VmBackend for QemuDesktopBackend {
                     ))
                 })?;
             handle.aux_pid = swtpm_child.id();
+            handle.aux_pid_start_ticks = handle.aux_pid.and_then(read_linux_pid_start_ticks);
             if let Err(err) =
                 wait_for_unix_socket_or_exit(&swtpm_sock, &mut swtpm_child, Duration::from_secs(5))
                     .await
             {
                 let _ = swtpm_child.kill().await;
                 let _ = swtpm_child.wait().await;
+                handle.clear_pids();
                 return Err(err);
             }
             started_swtpm = Some(swtpm_child);
@@ -478,6 +483,7 @@ impl VmBackend for QemuDesktopBackend {
                     let _ = swtpm_child.kill().await;
                     let _ = swtpm_child.wait().await;
                 }
+                handle.clear_pids();
                 return Err(VmError::MissingCapability(format!(
                     "failed to spawn `{}`: {err}",
                     program.display()
@@ -485,6 +491,7 @@ impl VmBackend for QemuDesktopBackend {
             }
         };
         handle.pid = child.id();
+        handle.pid_start_ticks = handle.pid.and_then(read_linux_pid_start_ticks);
 
         let timeout = socket_wait_timeout(spec.admission);
         if let Err(err) =
@@ -496,6 +503,7 @@ impl VmBackend for QemuDesktopBackend {
                 let _ = swtpm_child.kill().await;
                 let _ = swtpm_child.wait().await;
             }
+            handle.clear_pids();
             return Err(err);
         }
 
@@ -528,11 +536,7 @@ impl VmBackend for QemuDesktopBackend {
         }
         drop(guard);
 
-        match handle.pid {
-            None => Ok(VmRuntimeState::Prepared),
-            Some(pid) if is_linux_pid_running(pid) => Ok(VmRuntimeState::Running),
-            Some(_) => Ok(VmRuntimeState::Stopped),
-        }
+        inspect_recorded_pid(handle)
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
@@ -562,17 +566,20 @@ impl VmBackend for QemuDesktopBackend {
             let _ = qmp_execute(&handle.control_socket_path, "{\"execute\":\"quit\"}").await;
         }
         let owned = self.children.lock().await.remove(&handle.vm_id);
-        if let Some(mut child) = owned {
+        let vmm_stopped = if let Some(mut child) = owned {
             kill_and_reap_child(&mut child).await;
-        } else if let Some(pid) = handle.pid {
-            terminate_pid(pid).await;
-        }
+            Ok(())
+        } else {
+            stop_recorded_pid(handle.pid, handle.pid_start_ticks).await
+        };
         let aux = self.aux_children.lock().await.remove(&handle.vm_id);
         if let Some(mut aux_child) = aux {
             kill_and_reap_child(&mut aux_child).await;
-        } else if let Some(aux_pid) = handle.aux_pid {
-            terminate_pid(aux_pid).await;
+        } else {
+            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await?;
         }
+        // Keep the disk and TPM state if either process may still be using them.
+        vmm_stopped?;
         for file in [
             &handle.primary_disk_path,
             &handle.control_socket_path,
