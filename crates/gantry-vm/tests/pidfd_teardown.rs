@@ -689,25 +689,22 @@ async fn boot_reports_a_stale_socket_that_it_cannot_remove() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn failed_boot_that_cannot_lock_leaves_the_vm_for_destroy() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let host = FakeHost::cloud_hypervisor(tmp.path(), "500 Internal Server Error")?;
-    // Hold the VMM back until the lock file has been replaced.
-    let go = tmp.path().join("go");
+/// Boots a VM whose VMM fails `vm.create`, and runs `interfere` on the runtime directory after
+/// the VMM is recorded there but before it starts.
+async fn fail_boot_after(
+    dir: &Path,
+    interfere: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> TestResult<(CloudHypervisorBackend, VmHandle, u64, String)> {
+    let host = FakeHost::cloud_hypervisor(dir, "500 Internal Server Error")?;
+    let go = dir.join("go");
     let script = format!(
         "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
         go.display(),
         host.vmm.display()
     );
-    let delayed = install(tmp.path(), "delayed-ch", &script)?;
-    let backend = CloudHypervisorBackend::new(delayed);
+    let backend = CloudHypervisorBackend::new(install(dir, "delayed-ch", &script)?);
     let mut handle = backend.prepare(&host.spec).await?;
-    let (lock, moved) = (
-        handle.runtime_dir.join(".runtime.lock"),
-        handle.runtime_dir.join("moved.lock"),
-    );
-    let marker = handle.runtime_dir.join(".instance.json");
+    let run_dir = handle.runtime_dir.clone();
     let booting = tokio::spawn({
         let (backend, spec) = (backend.clone(), host.spec.clone());
         async move {
@@ -717,33 +714,92 @@ async fn failed_boot_that_cannot_lock_leaves_the_vm_for_destroy() -> TestResult 
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let recorded_pid = loop {
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(&marker)?)?;
-        if let Some(pid) = value["pid"].as_u64() {
+        let marker = fs::read(run_dir.join(".instance.json"))?;
+        let marker: serde_json::Value = serde_json::from_slice(&marker)?;
+        if let Some(pid) = marker["pid"].as_u64() {
             break pid;
         }
         assert!(Instant::now() < deadline, "boot never recorded its VMM");
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
-    // A directory cannot be opened as a lock file.
-    fs::rename(&lock, &moved)?;
-    fs::create_dir(&lock)?;
+    interfere(&run_dir)?;
     fs::write(&go, b"")?;
-
     let (handle, booted) = booting.await?;
     let error = booted.err().ok_or("booted")?.to_string();
-    assert!(
-        error.contains("500") && error.contains("open lock file"),
-        "{error}"
-    );
+    assert!(error.contains("500"), "{error}");
+    Ok((backend, handle, recorded_pid, error))
+}
+
+#[tokio::test]
+async fn failed_boot_that_cannot_lock_leaves_the_vm_for_destroy() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    // A directory cannot be opened as a lock file.
+    let (backend, handle, recorded_pid, error) = fail_boot_after(tmp.path(), |run_dir| {
+        let lock = run_dir.join(".runtime.lock");
+        fs::rename(&lock, run_dir.join("moved.lock"))?;
+        fs::create_dir(&lock)
+    })
+    .await?;
+    let lock = handle.runtime_dir.join(".runtime.lock");
+    let marker = handle.runtime_dir.join(".instance.json");
+    assert!(error.contains("open lock file"), "{error}");
     assert_eq!(handle.pid.map(u64::from), Some(recorded_pid));
     assert_eq!(backend.inspect(&handle).await?, VmRuntimeState::Running);
     assert!(marker.exists());
 
     fs::remove_dir(&lock)?;
-    fs::rename(&moved, &lock)?;
+    fs::rename(handle.runtime_dir.join("moved.lock"), &lock)?;
     backend.destroy(&handle).await?;
     assert_eq!(backend.inspect(&handle).await?, VmRuntimeState::Stopped);
     assert!(!handle.primary_disk_path.exists() && !marker.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_boot_reports_a_marker_that_it_cannot_restore() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    // A directory in place of the temporary file makes the write fail.
+    let (backend, handle, _, error) = fail_boot_after(tmp.path(), |run_dir| {
+        fs::create_dir(run_dir.join(".instance.json.tmp"))
+    })
+    .await?;
+    assert!(error.contains("restoring .instance.json failed"), "{error}");
+    assert_eq!(handle, unbooted(&handle));
+    backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_handle_cannot_affect_a_newer_vm_after_its_boot_failed() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let qemu = FakeHost::qemu(qemu_dir.path())?;
+    // This VMM exits before it opens its control socket. swtpm has started by then.
+    install(qemu_dir.path(), "fake-qemu", "#!/bin/sh\nexit 1\n")?;
+    for host in [
+        FakeHost::cloud_hypervisor(ch_dir.path(), "500 Internal Server Error")?,
+        qemu,
+    ] {
+        let mut old = host.backend.prepare(&host.spec).await?;
+        host.backend.destroy(&old).await?;
+
+        let mut new = host.backend.prepare(&host.spec).await?;
+        let marker = new.runtime_dir.join(".instance.json");
+        let (prepared, disk) = (fs::read(&marker)?, new.primary_disk_path.clone());
+        fs::write(&disk, b"new")?;
+        assert!(host.backend.boot(&mut new, &host.spec).await.is_err());
+        assert_eq!(new, unbooted(&new));
+        assert_eq!(fs::read(&marker)?, prepared);
+
+        host.backend.destroy(&old).await?;
+        let error = host.backend.boot(&mut old, &host.spec).await;
+        assert!(matches!(error, Err(VmError::InvalidSpec(_))), "{error:?}");
+        assert_eq!(fs::read(&marker)?, prepared);
+        assert_eq!(fs::read(&disk)?, b"new");
+
+        host.backend.destroy(&new).await?;
+        assert!(!disk.exists() && !marker.exists());
+    }
     Ok(())
 }
 
@@ -848,7 +904,6 @@ async fn failed_boot_reaps_the_vmm_and_clears_its_pid() -> TestResult {
     let mut handle = host.backend.prepare(&host.spec).await?;
     assert!(host.backend.boot(&mut handle, &host.spec).await.is_err());
     assert_eq!((handle.pid, handle.pid_start_ticks), (None, None));
-    assert!(!handle.runtime_dir.join(".instance.json").exists());
 
     // An unreaped child would still have its stat file, with the same start time.
     let log = host.log()?;

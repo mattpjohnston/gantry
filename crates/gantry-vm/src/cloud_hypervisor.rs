@@ -881,8 +881,8 @@ impl OwnedChildren {
     }
 }
 
-/// The VM using a runtime directory, stored in it as `.instance.json`. It has no PIDs between
-/// `prepare` and `boot`.
+/// The VM using a runtime directory, stored in it as `.instance.json`. It has no PIDs
+/// before `boot` or after a failed one.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct InstanceMarker {
     #[serde(default)]
@@ -979,7 +979,6 @@ impl RuntimeDirLock {
     /// Locks the directory to boot `handle`. Also fails if another VM was prepared in it since.
     pub(crate) async fn acquire_for_boot(handle: &VmHandle) -> Result<Self, VmError> {
         let lock = Self::acquire_vacant(&handle.runtime_dir).await?;
-        // There is no marker after a failed boot, which may be retried.
         if lock
             .read_marker()?
             .is_some_and(|marker| marker.has_other_id(&InstanceMarker::of(handle)))
@@ -1119,13 +1118,19 @@ pub(crate) async fn abort_boot(
         }
     }
     if reaped {
-        // Another VM may have replaced the marker already.
-        if let Ok(Some(marker)) = lock.read_marker()
-            && marker == InstanceMarker::of(handle)
-        {
-            let _ = lock.remove_marker();
-        }
+        let booted = InstanceMarker::of(handle);
         handle.clear_pids();
+        // Claim the files again for a retry. If the marker is not the one this boot wrote, another
+        // VM or a teardown has already changed it.
+        let restored = match lock.read_marker() {
+            Ok(Some(marker)) if marker == booted => lock.write_marker(handle),
+            other => other.map(drop),
+        };
+        if let Err(marker_err) = restored {
+            err = VmError::ControlProtocol(format!(
+                "{err}; restoring .instance.json failed: {marker_err}"
+            ));
+        }
     }
     err
 }
