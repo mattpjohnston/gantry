@@ -16,6 +16,6 @@ pub use error::ScaleSetError;
 pub use listener::CapacityController;
 pub use types::{
     JitRunnerConfig, JobAssigned, JobAvailable, JobCompleted, JobMessageBase, JobStarted,
-    RunnerGroup, RunnerScaleSet, RunnerScaleSetMessage, RunnerScaleSetSession,
+    RunnerGroup, RunnerReference, RunnerScaleSet, RunnerScaleSetMessage, RunnerScaleSetSession,
     RunnerScaleSetStatistic, RunnerSetting, ScaleSetLabel,
 };

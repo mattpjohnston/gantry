@@ -64,6 +64,14 @@ pub fn evaluate_job_trust(
     }
 
     if trust_tier == TrustTier::UnprivilegedPeer {
+        if pool.allow_workflows.is_empty() {
+            return TrustDecision::Deny {
+                reason:
+                    "unprivileged-peer pools require an explicit non-empty allow_workflows list"
+                        .to_owned(),
+            };
+        }
+
         if PEER_DENIED_EVENTS.contains(&event_lower.as_str()) {
             return TrustDecision::Deny {
                 reason: format!(

@@ -12,7 +12,7 @@ pub enum ScaleSetError {
     #[error("invalid authentication configuration: {0}")]
     InvalidAuth(String),
 
-    /// HTTP transport error while talking to GitHub or the Actions broker.
+    /// HTTP transport error while talking to GitHub or the Actions broker (URL stripped).
     #[error("HTTP request to {endpoint} failed: {source}")]
     Transport {
         endpoint: String,

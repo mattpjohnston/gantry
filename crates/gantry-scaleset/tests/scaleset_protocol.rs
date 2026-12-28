@@ -138,7 +138,7 @@ fn build_roundtrip_fixtures(
         },
         MockResponse {
             status: "200 OK",
-            body: r#"{"encodedJITConfig":"SUPER_SECRET_JIT_CONFIG"}"#.to_owned(),
+            body: r#"{"runner":{"id":77,"name":"gantry-job-42","runnerScaleSetId":10},"encodedJITConfig":"SUPER_SECRET_JIT_CONFIG"}"#.to_owned(),
         },
     ])
 }
@@ -250,11 +250,12 @@ async fn scaleset_client_roundtrip_and_secret_redaction() -> TestResult {
             .contains("ci.yml")
     );
 
-    assert_eq!(client.acquire_jobs(10, &[42]).await?, vec![42]);
+    assert_eq!(client.acquire_jobs(&session, 10, &[42]).await?, vec![42]);
 
     let jit = client
         .generate_jit_config(10, "gantry-job-42", "_work")
         .await?;
+    assert_eq!(jit.runner.as_ref().map(|r| r.id), Some(77));
     assert!(!format!("{jit:?}").contains("SUPER_SECRET_JIT_CONFIG"));
 
     let reqs = recorded.lock().map_err(|_| "mutex poisoned")?.clone();
@@ -266,5 +267,11 @@ async fn scaleset_client_roundtrip_and_secret_redaction() -> TestResult {
         reqs.iter()
             .any(|r| r.to_ascii_lowercase().contains("x-scalesetmaxcapacity: 2"))
     );
+    let acquire_req = reqs
+        .iter()
+        .find(|r| r.contains("/acquirejobs"))
+        .ok_or("missing acquirejobs request")?;
+    assert!(acquire_req.contains("Bearer QUEUE_TOKEN_SECRET"));
+    assert!(!acquire_req.contains("ADMIN_JWT_SECRET"));
     Ok(())
 }

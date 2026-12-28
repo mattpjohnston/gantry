@@ -77,6 +77,56 @@ fn firewall_preview_renders_strict_offline_nftables() -> TestResult {
     let text = String::from_utf8(out.stdout)?;
     assert!(text.contains("table inet gantry_smoke01"));
     assert!(text.contains("100.64.0.0/10"));
-    assert!(text.contains("ip6 daddr @blocked_v6 drop\n        drop"));
+    assert!(text.contains("meta nfproto ipv6 drop"));
+    assert!(!text.contains("dport 53"));
+    assert!(text.contains("ip daddr @blocked_v4 drop\n        drop"));
+    Ok(())
+}
+
+#[test]
+fn lease_create_idempotent_and_list_json_roundtrip() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let run_create = || -> Result<serde_json::Value, Box<dyn Error>> {
+        let out = Command::new(gantry_bin())
+            .arg("lease")
+            .arg("--state-dir")
+            .arg(tmp.path())
+            .args([
+                "create",
+                "--owner",
+                "oap:run_42",
+                "--key",
+                "oap:run_42:win",
+                "--os",
+                "windows",
+                "--memory-mib",
+                "8192",
+                "--json",
+            ])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+
+    let first = run_create()?;
+    let second = run_create()?;
+    assert_eq!(first["created"], true);
+    assert_eq!(second["created"], false);
+    assert_eq!(first["lease"]["lease_id"], second["lease"]["lease_id"]);
+    assert_eq!(first["lease"]["backend"], "qemu-desktop");
+
+    let list_out = Command::new(gantry_bin())
+        .arg("lease")
+        .arg("--state-dir")
+        .arg(tmp.path())
+        .args(["list", "--owner", "oap:run_42", "--json"])
+        .output()?;
+    assert!(list_out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&list_out.stdout)?;
+    assert_eq!(listed.as_array().map(Vec::len), Some(1));
     Ok(())
 }

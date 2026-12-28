@@ -114,7 +114,7 @@ impl ScaleSetClient {
             .build()
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: config_url.to_string(),
-                source,
+                source: source.without_url(),
             })?;
 
         Ok(Self {
@@ -218,6 +218,17 @@ impl ScaleSetClient {
             .await
     }
 
+    /// Refreshes an active message session's queue token without tearing down the session.
+    pub async fn refresh_session(
+        &self,
+        scale_set_id: u64,
+        session_id: uuid::Uuid,
+    ) -> Result<RunnerScaleSetSession, ScaleSetError> {
+        let path = format!("_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session_id}");
+        self.actions_json_request(reqwest::Method::PATCH, &path, Option::<&()>::None)
+            .await
+    }
+
     /// Closes an active message session.
     pub async fn delete_session(
         &self,
@@ -244,12 +255,9 @@ impl ScaleSetClient {
                 reason: source.to_string(),
             }
         })?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            if let Some(id) = last_message_id {
-                pairs.append_pair("lastMessageId", &id.to_string());
-            }
-            pairs.append_pair("maxCapacity", &max_capacity.to_string());
+        if let Some(id) = last_message_id {
+            url.query_pairs_mut()
+                .append_pair("lastMessageId", &id.to_string());
         }
 
         let endpoint = redact_url(&url);
@@ -266,7 +274,7 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
 
         let status = resp.status();
@@ -279,14 +287,14 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
 
         if !status.is_success() {
             return Err(ScaleSetError::HttpStatus {
                 endpoint,
                 status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: truncate_error_body(&bytes),
             });
         }
 
@@ -324,24 +332,26 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let bytes = resp.bytes().await.unwrap_or_default();
             return Err(ScaleSetError::HttpStatus {
                 endpoint,
                 status: status.as_u16(),
-                body,
+                body: truncate_error_body(&bytes),
             });
         }
         Ok(())
     }
 
-    /// Explicitly acquires specific `JobAvailable` request IDs after trust-tier filtering.
+    /// Explicitly acquires specific `JobAvailable` request IDs using the active
+    /// message session's queue bearer token (matching GitHub's `actions/scaleset` client).
     pub async fn acquire_jobs(
         &self,
+        session: &RunnerScaleSetSession,
         scale_set_id: u64,
         request_ids: &[i64],
     ) -> Result<Vec<i64>, ScaleSetError> {
@@ -350,11 +360,41 @@ impl ScaleSetClient {
             #[serde(default)]
             value: Vec<i64>,
         }
+        let admin = self.ensure_admin_connection().await?;
         let path = format!("_apis/runtime/runnerscalesets/{scale_set_id}/acquirejobs");
-        let resp: Resp = self
-            .actions_json_request(reqwest::Method::POST, &path, Some(&request_ids))
-            .await?;
-        Ok(resp.value)
+        let url = build_actions_url(&admin.url, &path);
+        let endpoint = redact_url(&url);
+
+        let resp = self
+            .http
+            .post(url)
+            .headers(actions_headers(&session.message_queue_access_token)?)
+            .json(&request_ids)
+            .send()
+            .await
+            .map_err(|source| ScaleSetError::Transport {
+                endpoint: endpoint.clone(),
+                source: source.without_url(),
+            })?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|source| ScaleSetError::Transport {
+                endpoint: endpoint.clone(),
+                source: source.without_url(),
+            })?;
+        if !status.is_success() {
+            return Err(ScaleSetError::HttpStatus {
+                endpoint,
+                status: status.as_u16(),
+                body: truncate_error_body(&bytes),
+            });
+        }
+        let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let parsed: Resp = serde_json::from_slice(stripped)
+            .map_err(|source| ScaleSetError::Decode { endpoint, source })?;
+        Ok(parsed.value)
     }
 
     /// Mints a single-use Just-In-Time runner config for an ephemeral VM.
@@ -427,7 +467,7 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
 
         let status = resp.status();
@@ -436,13 +476,13 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
         if !status.is_success() {
             return Err(ScaleSetError::HttpStatus {
                 endpoint,
                 status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: truncate_error_body(&bytes),
             });
         }
 
@@ -495,7 +535,7 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
 
         let status = resp.status();
@@ -504,13 +544,13 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
         if !status.is_success() {
             return Err(ScaleSetError::HttpStatus {
                 endpoint,
                 status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: truncate_error_body(&bytes),
             });
         }
 
@@ -565,7 +605,7 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
         let status = resp.status();
         let bytes = resp
@@ -573,14 +613,14 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
 
         if !status.is_success() {
             return Err(ScaleSetError::HttpStatus {
                 endpoint,
                 status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: truncate_error_body(&bytes),
             });
         }
 
@@ -606,18 +646,32 @@ impl ScaleSetClient {
             .await
             .map_err(|source| ScaleSetError::Transport {
                 endpoint: endpoint.clone(),
-                source,
+                source: source.without_url(),
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let bytes = resp.bytes().await.unwrap_or_default();
             return Err(ScaleSetError::HttpStatus {
                 endpoint,
                 status: status.as_u16(),
-                body,
+                body: truncate_error_body(&bytes),
             });
         }
         Ok(())
+    }
+}
+
+fn truncate_error_body(bytes: &[u8]) -> String {
+    const MAX_LEN: usize = 512;
+    let raw = String::from_utf8_lossy(bytes);
+    if raw.len() <= MAX_LEN {
+        raw.into_owned()
+    } else {
+        let mut cut = MAX_LEN;
+        while !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...[truncated]", &raw[..cut])
     }
 }
 

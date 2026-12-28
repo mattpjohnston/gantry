@@ -12,17 +12,18 @@ pub struct ReadinessCheck {
     pub detail: String,
 }
 
-/// Aggregated host readiness report for running microVM CI workloads.
+/// Aggregated host readiness report across Linux microVMs, Windows/GUI QEMU VMs, and macOS VZ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostReadiness {
     pub os: String,
     pub arch: String,
-    pub ready_for_microvms: bool,
+    pub ready_for_linux_microvms: bool,
+    pub ready_for_windows_desktop: bool,
+    pub ready_for_macos_guests: bool,
     pub checks: Vec<ReadinessCheck>,
 }
 
-/// Probes the local host for KVM / Apple Silicon virtualization, copy-on-write filesystem,
-/// PSI pressure telemetry, cgroup v2, Cloud Hypervisor, and `nftables`.
+/// Probes local host capabilities across all supported Gantry native drivers.
 pub fn probe_host_readiness(data_dir: &Path) -> HostReadiness {
     let os = env::consts::OS.to_owned();
     let arch = env::consts::ARCH.to_owned();
@@ -31,16 +32,25 @@ pub fn probe_host_readiness(data_dir: &Path) -> HostReadiness {
     if cfg!(target_os = "linux") {
         let kvm_check = probe_kvm();
         let ch_check = probe_binary("cloud-hypervisor");
+        let qemu_check = probe_binary("qemu-system-x86_64");
+        let swtpm_check = probe_binary("swtpm");
+        let ovmf_check = probe_ovmf_secboot();
+        let cede_check = probe_binary("cede");
         let nft_check = probe_binary("nft");
         let psi_check = probe_path_readable("linux-psi", Path::new("/proc/pressure/memory"));
         let cgroup_check =
             probe_path_readable("cgroup-v2", Path::new("/sys/fs/cgroup/cgroup.controllers"));
         let fs_check = probe_cow_filesystem(data_dir);
 
-        let ready = kvm_check.ok && ch_check.ok && psi_check.ok && cgroup_check.ok;
+        let ready_linux = kvm_check.ok && ch_check.ok && cgroup_check.ok;
+        let ready_windows = kvm_check.ok && qemu_check.ok && swtpm_check.ok && ovmf_check.ok;
         checks.extend([
             kvm_check,
             ch_check,
+            qemu_check,
+            swtpm_check,
+            ovmf_check,
+            cede_check,
             nft_check,
             psi_check,
             cgroup_check,
@@ -50,18 +60,23 @@ pub fn probe_host_readiness(data_dir: &Path) -> HostReadiness {
         HostReadiness {
             os,
             arch,
-            ready_for_microvms: ready,
+            ready_for_linux_microvms: ready_linux,
+            ready_for_windows_desktop: ready_windows,
+            ready_for_macos_guests: false,
             checks,
         }
     } else if cfg!(target_os = "macos") {
+        let vz_helper = probe_binary("gantry-vz-helper");
         let container_check = probe_binary("container");
-        let vfkit_check = probe_binary("vfkit");
-        let ready = container_check.ok || vfkit_check.ok;
-        checks.extend([container_check, vfkit_check]);
+        let ready_linux = vz_helper.ok || container_check.ok;
+        let ready_macos = vz_helper.ok;
+        checks.extend([vz_helper, container_check]);
         HostReadiness {
             os,
             arch,
-            ready_for_microvms: ready,
+            ready_for_linux_microvms: ready_linux,
+            ready_for_windows_desktop: false,
+            ready_for_macos_guests: ready_macos,
             checks,
         }
     } else {
@@ -75,7 +90,9 @@ pub fn probe_host_readiness(data_dir: &Path) -> HostReadiness {
         HostReadiness {
             os,
             arch,
-            ready_for_microvms: false,
+            ready_for_linux_microvms: false,
+            ready_for_windows_desktop: false,
+            ready_for_macos_guests: false,
             checks,
         }
     }
@@ -94,6 +111,28 @@ fn probe_kvm() -> ReadinessCheck {
             ok: false,
             detail: format!("/dev/kvm unavailable: {err}"),
         },
+    }
+}
+
+fn probe_ovmf_secboot() -> ReadinessCheck {
+    let candidates = [
+        "/usr/share/edk2/ovmf/OVMF_CODE_4M.secboot.qcow2",
+        "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd",
+        "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+    ];
+    for candidate in candidates {
+        if Path::new(candidate).is_file() {
+            return ReadinessCheck {
+                name: "ovmf-secboot".to_owned(),
+                ok: true,
+                detail: format!("found at {candidate}"),
+            };
+        }
+    }
+    ReadinessCheck {
+        name: "ovmf-secboot".to_owned(),
+        ok: false,
+        detail: "OVMF Secure Boot firmware image not found under /usr/share/edk2/ovmf or /usr/share/OVMF".to_owned(),
     }
 }
 
@@ -160,13 +199,15 @@ fn probe_cow_filesystem(data_dir: &Path) -> ReadinessCheck {
         Some((mp, fs_type)) if matches!(fs_type, "btrfs" | "xfs" | "zfs") => ReadinessCheck {
             name: "cow-filesystem".to_owned(),
             ok: true,
-            detail: format!("{mp} uses `{fs_type}` (instant CoW reflink clones supported)"),
+            detail: format!(
+                "{mp} uses `{fs_type}` (instant copy-on-write reflink clones supported)"
+            ),
         },
         Some((mp, fs_type)) => ReadinessCheck {
             name: "cow-filesystem".to_owned(),
             ok: false,
             detail: format!(
-                "{mp} uses `{fs_type}` (works with full disk copies; btrfs/xfs/zfs recommended for instant CoW)"
+                "{mp} uses `{fs_type}` (btrfs/xfs/zfs required for ReflinkOnly copy-on-write clones)"
             ),
         },
         None => ReadinessCheck {

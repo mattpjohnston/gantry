@@ -34,20 +34,23 @@ fn starter_config_roundtrips_and_rejects_invalid_values() -> TestResult {
 }
 
 #[test]
-fn parses_linux_psi_and_meminfo_accurately() {
+fn parses_linux_psi_and_meminfo_accurately() -> TestResult {
     let psi = parse_psi_file(
         "some avg10=12.50 avg60=4.25 avg300=1.00 total=123456\n\
          full avg10=1.75 avg60=0.50 avg300=0.10 total=999\n",
-    );
+    )
+    .ok_or("expected valid psi sample")?;
     assert!((psi.some_avg10 - 12.50).abs() < f64::EPSILON);
     assert!((psi.some_avg60 - 4.25).abs() < f64::EPSILON);
     assert!((psi.full_avg10 - 1.75).abs() < f64::EPSILON);
     assert!((psi.full_avg60 - 0.50).abs() < f64::EPSILON);
+    assert!(parse_psi_file("").is_none());
 
     let mem = parse_meminfo_available_mib(
         "MemTotal:       32768000 kB\nMemFree:         2048000 kB\nMemAvailable:   16384000 kB\n",
     );
     assert_eq!(mem, Some(16_000));
+    Ok(())
 }
 
 #[test]
@@ -69,11 +72,16 @@ fn capacity_evaluation_yields_under_pressure_pause_and_low_memory() {
         available_memory_mib: 16_384,
     };
 
-    let d = evaluate_capacity(&policy, &healthy, false, 4, 4096);
+    let d = evaluate_capacity(&policy, &healthy, false, 4, 4096, 0);
     assert_eq!(d.target_slots, 3);
     assert_eq!(d.hold_reason, None);
 
-    let paused = evaluate_capacity(&policy, &healthy, true, 4, 4096);
+    // Outstanding committed guest memory reduces admissible headroom (prevents overcommit).
+    let with_committed = evaluate_capacity(&policy, &healthy, false, 4, 4096, 8192);
+    assert_eq!(with_committed.target_slots, 1);
+    assert_eq!(with_committed.hold_reason, None);
+
+    let paused = evaluate_capacity(&policy, &healthy, true, 4, 4096, 0);
     assert_eq!(paused.target_slots, 0);
     assert_eq!(paused.hold_reason, Some(HoldReason::Paused));
 
@@ -85,7 +93,7 @@ fn capacity_evaluation_yields_under_pressure_pause_and_low_memory() {
         ..healthy
     };
     assert_eq!(
-        evaluate_capacity(&policy, &mem_hot, false, 4, 4096).hold_reason,
+        evaluate_capacity(&policy, &mem_hot, false, 4, 4096, 0).hold_reason,
         Some(HoldReason::MemoryPressure)
     );
 
@@ -97,7 +105,7 @@ fn capacity_evaluation_yields_under_pressure_pause_and_low_memory() {
         ..healthy
     };
     assert_eq!(
-        evaluate_capacity(&policy, &io_hot, false, 4, 4096).hold_reason,
+        evaluate_capacity(&policy, &io_hot, false, 4, 4096, 0).hold_reason,
         Some(HoldReason::IoPressure)
     );
 
@@ -106,19 +114,23 @@ fn capacity_evaluation_yields_under_pressure_pause_and_low_memory() {
         ..healthy
     };
     assert_eq!(
-        evaluate_capacity(&policy, &low_ram, false, 4, 4096).hold_reason,
+        evaluate_capacity(&policy, &low_ram, false, 4, 4096, 0).hold_reason,
         Some(HoldReason::LowMemoryHeadroom)
     );
 }
 
 #[test]
 fn peer_trust_tier_blocks_release_and_deploy_workflows_before_acquisition() {
-    let pool = RepoPoolConfig {
+    let empty_pool = RepoPoolConfig {
         repo: "mattpjohnston/recordsin".to_owned(),
         label: "gantry-linux-x64".to_owned(),
         allow_workflows: Vec::new(),
         deny_workflows: Vec::new(),
         deny_events: Vec::new(),
+    };
+    let pool = RepoPoolConfig {
+        allow_workflows: vec!["ci.yml".to_owned()],
+        ..empty_pool.clone()
     };
 
     let ci_pr = JobDescriptor {
@@ -130,6 +142,10 @@ fn peer_trust_tier_blocks_release_and_deploy_workflows_before_acquisition() {
         event_name: "pull_request".to_owned(),
         labels: vec!["gantry-linux-x64".to_owned()],
     };
+    assert!(matches!(
+        evaluate_job_trust(TrustTier::UnprivilegedPeer, &empty_pool, &ci_pr),
+        TrustDecision::Deny { .. }
+    ));
     assert_eq!(
         evaluate_job_trust(TrustTier::UnprivilegedPeer, &pool, &ci_pr),
         TrustDecision::Allow
@@ -146,7 +162,7 @@ fn peer_trust_tier_blocks_release_and_deploy_workflows_before_acquisition() {
         TrustDecision::Deny { .. }
     ));
     assert_eq!(
-        evaluate_job_trust(TrustTier::Trusted, &pool, &release_job),
+        evaluate_job_trust(TrustTier::Trusted, &empty_pool, &release_job),
         TrustDecision::Allow
     );
 

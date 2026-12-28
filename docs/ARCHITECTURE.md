@@ -1,30 +1,37 @@
 # Gantry Architecture
 
-## Two-Layer Design: General Spare-Compute Core, GitHub Actions CI First
+## One Agent-Native Control Plane, Three Native OS Drivers
 
-Gantry separates the **workload-agnostic ephemeral microVM runtime** from **work-source adapters**:
+Gantry separates **portable lease, admission, guest-RPC, and receipt semantics** from **OS-specific hypervisor drivers**:
 
 ```text
-Work Sources (pluggable)
-  ├── v0.1–v1.0: GitHub Actions Scale Set adapter (`gantry-scaleset`)  <-- ship flawlessly first
-  ├── Later:     Direct CLI / Agent / Eval sandboxes (`gantry exec`)
-  └── Later:     Forgejo / Gitea / custom queue adapters
-                         │  GuestWorkload (entrypoint, env, redacted secret_env, egress)
+Callers
+  ├── Agents & humans: `gantry` CLI (`--json`, exit codes 0/1/2/3/70/75/77/124) + thin 4-tool MCP
+  ├── OAP (M3):        persistent framed Unix socket (`oap.runner.v2`)
+  └── GitHub CI (M4):  outbound-only Scale Set adapter (`actions/scaleset`)
+                         │
                          ▼
-Core Ephemeral Compute Runtime
-  ├── Polite Admission (`gantry-policy`): Linux PSI + cgroup v2 / macOS idle & thermal -> 0..N slots
-  ├── MicroVM Isolation (`gantry-vm`):   VmBackend trait (Cloud Hypervisor / apple/container / vfkit)
-  │                                      + CoW rootfs clones + strict per-VM nftables egress rules
-  ├── Local Cache Plane (Milestone 1):   NVMe GitHub Cache v2 + read-through package/OCI proxy
-  └── Peer Compute Sharing (Milestone 3): Post-quantum X25519MLKEM768 pairing (`pair-transport`)
+gantry Control Plane (unprivileged Rust)
+  ├── Durable Lease Ledger: owner (`run_id`), `--key` idempotency, hard TTL + idle timer,
+  │                         `--keep-on-fail` (stopped disk only), crash reconciliation
+  ├── Host Admission:       delegates to Cede (`cede run --service --need-mib ... --limit-mib ...`)
+  ├── Host-Observed Receipts (`gantry.receipt/v1`): separates host facts from untrusted guest claims
+  └── Guest RPC & Brokers:  framed `vsock` / `virtio-serial` exec, copy, GUI launch, screenshots
+                         │
+          ┌──────────────┼──────────────────────┐
+          ▼              ▼                      ▼
+  Cloud Hypervisor   QEMU q35 + swtpm     gantry-vz-helper (Swift)
+  Linux KVM          Windows 11 / GUI     Apple Silicon (macOS 27 + Linux arm64)
 ```
 
-## Core Design Principles
+## Core Architectural Rules
 
-1. **Zero-ingress outbound control plane:** The GitHub adapter speaks `_apis/runtime/runnerscalesets` over outbound HTTPS long-polling — no inbound ports, no public webhook server, no Kubernetes. Works identically on personal-account repositories (`runnerGroupId: 1`) and GitHub organizations.
-2. **Keep scale-set sessions open while yielding:** Rather than tearing down a message session when the host is busy (which triggers GitHub's session-reopen assignment stall), Gantry keeps the long-poll session alive and dynamically advertises `X-ScaleSetMaxCapacity: 0..N` based on live Linux PSI (`cpu`/`io`/`memory`), available RAM headroom, and manual pause state. Jobs wait cleanly in GitHub's queue without ticking their job timeout clocks.
-3. **Ephemeral microVMs, never shared-kernel containers:** Every workload gets a fresh Cloud Hypervisor KVM microVM (or Apple Silicon `apple/container` / `vfkit` VM) booted from a copy-on-write cloned golden rootfs (`cp --reflink=always` on btrfs/XFS/ZFS) and destroyed immediately after completion.
-4. **Workload-agnostic VM boundary:** `gantry-vm` accepts a generic `GuestWorkload` (`entrypoint`, `env`, redacted `secret_env`) and knows nothing about GitHub Actions — keeping future local coding-agent sandboxes and heavy evals a thin adapter on the exact same engine.
-5. **Strict per-VM egress isolation:** Each microVM connects via a dedicated `/30` TAP protected by a per-VM `nftables` table blocking all RFC1918, Tailscale CGNAT (`100.64.0.0/10`), cloud metadata (`169.254.0.0/16`), loopback, and IPv6 ULA/link-local ranges while permitting only the host cache proxy, DNS, and public internet (or cache-proxy-only offline mode).
-6. **Pre-acquisition trust-tier enforcement:** Borrowed/peer nodes inspect `JobAvailable` (`owner`, `repo`, `jobWorkflowRef`, `eventName`) *before* calling `AcquireJobs`, refusing sensitive deploy/release workflows at the protocol boundary.
-7. **Zero-workflow-change local caching (Milestone 1):** An embedded GitHub Actions Cache v2 server verifies the runner's GitHub OIDC JWT, serves `actions/cache`, `setup-*`, and BuildKit `type=gha` from local NVMe at GB/s speeds, and forwards artifacts/logs transparently to GitHub.
+1. **Cede decides whether the host can afford the VM; Gantry runs it.** Foreground VMM processes (Cloud Hypervisor and QEMU) execute inside Cede-supervised cgroup v2 scopes so agent sessions, builds, and VMs share one host memory/PSI budget and never freeze an interactive workstation.
+2. **Disk-first provisioning, never silent multi-GB fallback copies.** Linux uses raw ext4 images on `btrfs` with mandatory `FICLONE` reflinks (`ClonePolicy::ReflinkOnly`, explicit Cloud Hypervisor v54 `image_type: "Raw"`). Windows 11 uses generalized `qcow2` overlays + private `nvram.qcow2` + isolated `swtpm` state per lease. macOS 27 uses `DiskImageKit` stacked overlays + `VZMacGuestProvisioningOptions`.
+3. **Three explicit network isolation tiers:**
+   - `none`: **no guest NIC at all** (`eth0` absent; `vsock`/serial control + bounded artifact export only).
+   - `mediated`: **no guest NIC**; guest accesses only explicitly authorized host brokers over `vsock` (LLM/MCP UDS proxy, immutable SHA-256 package mirror, lease-scoped cache).
+   - `filtered`: unprivileged controller + narrow socket-activated `gantry-net-helper` (`CAP_NET_ADMIN`) installing per-lease TAP + `nftables` blocking RFC1918, Tailscale CGNAT (`100.64.0.0/10`), link-local/metadata (`169.254.0.0/16`), host services, inter-VM traffic, and dropping IPv6 by default.
+4. **Windows GUI automation without `schtasks`.** A minimal Session 0 guest service manages transport and process supervision while a disposable standard-user Session 1 auto-logon helper launches visible GUI applications and captures DXGI/WGC frames; host-side QEMU QMP `screendump` provides an independent diagnostic screenshot even if the guest hangs.
+5. **Disk CoW + clean standby over live RAM forking.** Forking active VM memory duplicates userspace PRNG state (OpenSSL DRBG, Go runtime, Rust `ThreadRng`), active sockets, and tokens, and Cloud Hypervisor falls back to eager RAM restore when shared memory is enabled. Gantry defaults to clean disk clones plus optional pre-booted standby slots when host memory headroom permits.
+6. **Honest GitHub Scale Set & peer trust boundaries (M4).** Because GitHub can emit `JobAssigned` without `AcquireJobs` and an unprivileged peer host's root administrator can inspect ordinary VM memory/disk, peer compute requires dedicated scale sets restricted strictly to public, secret-free, non-required workloads (`cache-mode: none`).

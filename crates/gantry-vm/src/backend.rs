@@ -2,13 +2,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::firewall::EgressPolicy;
 use crate::probe::HostReadiness;
 
 /// Errors returned by a [`VmBackend`].
@@ -33,13 +32,115 @@ pub enum VmError {
         code: i32,
         stderr: String,
     },
+
+    #[error("hypervisor control protocol error: {0}")]
+    ControlProtocol(String),
 }
 
-/// Workload-agnostic bootstrap payload executed inside an ephemeral microVM.
+/// Guest operating system targeted by a VM lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuestOs {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+/// OS-specific boot and disk template specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum BootSpec {
+    /// Direct Linux kernel boot with raw ext4 rootfs (Cloud Hypervisor default).
+    LinuxDirect {
+        kernel_path: PathBuf,
+        initramfs_path: Option<PathBuf>,
+        base_rootfs_path: PathBuf,
+        #[serde(default)]
+        extra_cmdline: String,
+    },
+    /// UEFI + Secure Boot + optional `swtpm` 2.0 boot on QEMU `q35` (Windows 11 Pro & Linux desktop GUI).
+    QemuUefi {
+        base_disk_path: PathBuf,
+        ovmf_code_path: PathBuf,
+        base_nvram_path: PathBuf,
+        base_tpm_dir: Option<PathBuf>,
+        secure_boot: bool,
+        hyperv_enlightenments: bool,
+    },
+    /// Apple Silicon `Virtualization.framework` macOS guest bundle (Milestone 2 `gantry-vz-helper`).
+    MacOsVz {
+        bundle_path: PathBuf,
+        auxiliary_storage_path: PathBuf,
+    },
+}
+
+/// Parameters for a host-filtered TAP device attached to a VM in `NetworkSpec::Filtered` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteredTapConfig {
+    pub tap_device: String,
+    pub guest_ip: Ipv4Addr,
+    pub host_ip: Ipv4Addr,
+    pub cache_proxy_port: Option<u16>,
+    pub allow_host_dns: bool,
+}
+
+/// Three explicit guest networking tiers.
 ///
-/// CI adapters (e.g. GitHub Actions Scale Sets) and future agent/eval sandboxes
-/// both pass commands and redacted secret environment variables through this
-/// boundary so `gantry-vm` stays free of forge-specific coupling.
+/// `None` and `Mediated` attach **no guest NIC at all** (`eth0` absent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum NetworkSpec {
+    /// Fully air-gapped: no guest NIC, only host `vsock`/serial control & bounded artifact export.
+    #[default]
+    None,
+    /// No guest NIC: guest reaches only named host brokers over `vsock` (LLM/MCP UDS proxy, mirror).
+    Mediated {
+        vsock_cid: u32,
+        services: Vec<String>,
+    },
+    /// Filtered public internet via per-lease TAP and strict `nftables` blocking LAN/Tailscale/metadata/IPv6.
+    Filtered(FilteredTapConfig),
+}
+
+/// Virtual display configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DisplaySpec {
+    #[default]
+    None,
+    VirtualConsole {
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Copy-on-write cloning policy for base disk images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClonePolicy {
+    /// Fail closed if instant copy-on-write reflink (`FICLONE`) is unavailable; never silently trigger a multi-GB copy.
+    #[default]
+    ReflinkOnly,
+    /// Permit falling back to a full file copy when reflink is unsupported (explicitly budgeted).
+    AllowFullCopy,
+}
+
+/// Optional host resource admission wrapper placed around the foreground VMM process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum AdmissionWrapper {
+    /// Launch VMM directly (tests or hosts without Cede).
+    #[default]
+    Direct,
+    /// Launch foreground VMM inside a Cede-supervised cgroup v2 scope (`cede run --service ...`).
+    Cede {
+        need_mib: u32,
+        limit_mib: u32,
+        wait_secs: u32,
+    },
+}
+
+/// Workload-agnostic bootstrap payload executed inside an ephemeral VM.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct GuestWorkload {
     pub entrypoint: Vec<String>,
@@ -58,84 +159,99 @@ impl fmt::Debug for GuestWorkload {
     }
 }
 
-/// Complete specification for booting a single ephemeral microVM.
+/// Complete specification for booting a single disposable VM across any supported OS backend.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VmSpec {
     pub vm_id: String,
+    pub os: GuestOs,
     pub vcpus: NonZeroU32,
     pub memory_mib: NonZeroU32,
-    pub kernel_path: PathBuf,
-    pub base_rootfs_path: PathBuf,
     pub runtime_dir: PathBuf,
-    pub tap_device: String,
-    pub guest_ip: Ipv4Addr,
-    pub host_ip: Ipv4Addr,
-    pub cache_proxy_port: u16,
+    pub boot: BootSpec,
+    pub network: NetworkSpec,
+    pub display: DisplaySpec,
+    pub clone_policy: ClonePolicy,
+    pub admission: AdmissionWrapper,
     pub virtio_fs_socket: Option<PathBuf>,
-    pub vsock_cid: Option<u32>,
     pub workload: GuestWorkload,
-    pub egress: EgressPolicy,
 }
 
 impl fmt::Debug for VmSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmSpec")
             .field("vm_id", &self.vm_id)
+            .field("os", &self.os)
             .field("vcpus", &self.vcpus)
             .field("memory_mib", &self.memory_mib)
-            .field("kernel_path", &self.kernel_path)
-            .field("base_rootfs_path", &self.base_rootfs_path)
             .field("runtime_dir", &self.runtime_dir)
-            .field("tap_device", &self.tap_device)
-            .field("guest_ip", &self.guest_ip)
-            .field("host_ip", &self.host_ip)
-            .field("cache_proxy_port", &self.cache_proxy_port)
+            .field("boot", &self.boot)
+            .field("network", &self.network)
+            .field("display", &self.display)
+            .field("clone_policy", &self.clone_policy)
+            .field("admission", &self.admission)
             .field("virtio_fs_socket", &self.virtio_fs_socket)
-            .field("vsock_cid", &self.vsock_cid)
             .field("workload", &self.workload)
-            .field("egress", &self.egress)
             .finish()
     }
 }
 
-/// Handle to a prepared or running ephemeral VM instance.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Handle to a prepared or running disposable VM instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmHandle {
     pub vm_id: String,
     pub backend: String,
-    pub rootfs_clone_path: PathBuf,
-    pub api_socket_path: PathBuf,
+    pub os: GuestOs,
+    pub runtime_dir: PathBuf,
+    pub primary_disk_path: PathBuf,
+    pub control_socket_path: PathBuf,
     pub pid: Option<u32>,
+    /// Optional auxiliary helper process (for example, per-lease `swtpm` daemon).
+    pub aux_pid: Option<u32>,
 }
 
-/// Exit outcome of a completed ephemeral job VM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Observed runtime state returned by [`VmBackend::inspect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmRuntimeState {
+    Prepared,
+    Running,
+    Stopped,
+}
+
+/// Exit outcome of a completed disposable VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmExitStatus {
     pub code: i32,
     pub clean_shutdown: bool,
 }
 
-/// Pluggable hypervisor / isolation backend trait.
-///
-/// Linux defaults to [`crate::CloudHypervisorBackend`]; future backends include
-/// Apple Silicon `apple/container` and `vfkit`.
+/// Pluggable hypervisor / isolation backend trait across Linux, Windows 11, and macOS drivers.
 #[async_trait]
 pub trait VmBackend: Send + Sync {
-    /// Human-readable backend identifier (e.g. `"cloud-hypervisor"`).
+    /// Human-readable backend identifier (e.g. `"cloud-hypervisor"`, `"qemu-desktop"`).
     fn name(&self) -> &'static str;
 
-    /// Probes host prerequisites for this backend.
-    fn probe(&self, data_dir: &std::path::Path) -> HostReadiness;
+    /// Primary guest OS supported by this backend.
+    fn supported_os(&self) -> GuestOs;
 
-    /// Prepares isolated per-job storage (copy-on-write rootfs clone + VM config artifacts).
+    /// Probes host prerequisites for this backend.
+    fn probe(&self, data_dir: &Path) -> HostReadiness;
+
+    /// Prepares isolated per-lease storage and hypervisor configuration artifacts.
     async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError>;
 
     /// Boots the prepared VM.
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError>;
 
-    /// Waits for the ephemeral job VM to terminate.
+    /// Inspects live host-side VM process state.
+    async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError>;
+
+    /// Waits for the disposable VM process to exit.
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError>;
 
-    /// Forcefully destroys the VM and removes all per-job disk/socket artifacts.
+    /// Captures a host-side diagnostic screenshot when supported by the backend.
+    async fn screenshot(&self, handle: &VmHandle, output_path: &Path) -> Result<(), VmError>;
+
+    /// Idempotently destroys the VM, auxiliary daemons, and per-lease disk/socket artifacts.
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError>;
 }

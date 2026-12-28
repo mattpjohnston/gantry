@@ -192,9 +192,20 @@ pub struct RunnerScaleSetMessage {
     pub jobs_completed: Vec<JobCompleted>,
 }
 
+/// Runner metadata minted alongside a single-use JIT configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunnerReference {
+    pub id: u64,
+    pub name: String,
+    #[serde(rename = "runnerScaleSetId", default)]
+    pub runner_scale_set_id: Option<u64>,
+}
+
 /// Single-use Just-In-Time runner configuration returned by GitHub.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct JitRunnerConfig {
+    #[serde(default)]
+    pub runner: Option<RunnerReference>,
     #[serde(rename = "encodedJITConfig")]
     pub encoded_jit_config: String,
 }
@@ -202,6 +213,7 @@ pub struct JitRunnerConfig {
 impl fmt::Debug for JitRunnerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JitRunnerConfig")
+            .field("runner", &self.runner)
             .field("encoded_jit_config", &"[REDACTED]")
             .finish()
     }

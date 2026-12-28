@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pluggable ephemeral microVM backend trait, Cloud Hypervisor driver, and strict nftables egress isolation for Gantry"
+description = "Multi-OS ephemeral VM backend trait, Cloud Hypervisor and QEMU/swtpm drivers, lease ledger, and strict nftables egress isolation for Gantry"
 
 [lints]
 workspace = true
@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

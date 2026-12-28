@@ -4,14 +4,28 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Security trust level of the machine running Gantry.
+///
+/// Defaults fail-closed to [`TrustTier::UnprivilegedPeer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum TrustTier {
     /// Machine you own and administer directly (workstation, Mac, private server).
-    #[default]
     Trusted,
-    /// Borrowed / friend-owned machine: default-denies release/deploy workflows and events.
+    /// Borrowed / friend-owned machine: requires an explicit workflow allowlist and
+    /// blocks sensitive release/deploy events.
+    #[default]
     UnprivilegedPeer,
+}
+
+/// Host memory and pressure admission strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdmissionMode {
+    /// Delegate host memory/PSI admission and cgroup v2 enforcement to Cede (default).
+    #[default]
+    Cede,
+    /// Local fallback PSI + committed-memory check when Cede is unavailable.
+    FallbackHost,
 }
 
 /// Top-level `gantry.toml` configuration.
@@ -35,6 +49,8 @@ pub struct HostConfig {
     pub cache_port: u16,
     #[serde(default)]
     pub trust_tier: TrustTier,
+    #[serde(default)]
+    pub admission_mode: AdmissionMode,
 }
 
 /// Linux PSI and memory headroom thresholds for polite guest-mode yielding.
@@ -95,7 +111,11 @@ impl GantryConfig {
             .map(|repo| RepoPoolConfig {
                 repo: repo.clone(),
                 label: "gantry-linux-x64".to_owned(),
-                allow_workflows: Vec::new(),
+                allow_workflows: if trust_tier == TrustTier::UnprivilegedPeer {
+                    vec!["ci.yml".to_owned()]
+                } else {
+                    Vec::new()
+                },
                 deny_workflows: if trust_tier == TrustTier::UnprivilegedPeer {
                     vec![
                         "release.yml".to_owned(),
@@ -122,6 +142,7 @@ impl GantryConfig {
                 data_dir: PathBuf::from("/var/tmp/gantry"),
                 cache_port: default_cache_port(),
                 trust_tier,
+                admission_mode: AdmissionMode::default(),
             },
             politeness: PolitenessConfig::default(),
             repositories,
@@ -169,6 +190,18 @@ impl GantryConfig {
                 "host.cache_port must be non-zero".to_owned(),
             ));
         }
+        validate_percent(
+            "politeness.max_cpu_some_avg10",
+            self.politeness.max_cpu_some_avg10,
+        )?;
+        validate_percent(
+            "politeness.max_io_some_avg10",
+            self.politeness.max_io_some_avg10,
+        )?;
+        validate_percent(
+            "politeness.max_memory_some_avg10",
+            self.politeness.max_memory_some_avg10,
+        )?;
         if self.repositories.is_empty() {
             return Err(ConfigError::Validation(
                 "at least one repository must be configured under [[repositories]]".to_owned(),
@@ -212,4 +245,13 @@ fn validate_repo_slug(slug: &str) -> Result<(), ConfigError> {
 
 const fn default_cache_port() -> u16 {
     3000
+}
+
+fn validate_percent(field: &str, value: f64) -> Result<(), ConfigError> {
+    if !value.is_finite() || value <= 0.0 || value > 100.0 {
+        return Err(ConfigError::Validation(format!(
+            "{field} must be finite and in (0, 100]"
+        )));
+    }
+    Ok(())
 }

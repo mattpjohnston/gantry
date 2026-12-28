@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -9,14 +9,17 @@ use gantry_policy::{
     GantryConfig, PolitenessConfig, TrustTier, evaluate_capacity, sample_linux_pressure,
 };
 use gantry_scaleset::{GitHubConfigUrl, ScaleSetAuth, ScaleSetClient};
-use gantry_vm::{EgressPolicy, FirewallSpec, probe_host_readiness, render_nftables_ruleset};
+use gantry_vm::{
+    CreateLeaseRequest, EgressPolicy, FirewallSpec, GuestOs, LeaseStore, now_epoch_secs,
+    probe_host_readiness, render_nftables_ruleset,
+};
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "gantry",
     version,
-    about = "Polite, zero-ingress, microVM-isolated self-hosted CI runner for spare compute"
+    about = "Agent-native multi-OS ephemeral VM platform (Linux, Windows 11, macOS) with Cede admission and GitHub Actions Scale Set CI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,9 +28,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Probe host virtualization, copy-on-write filesystem, PSI pressure, and firewall readiness.
+    /// Probe host virtualization across Cloud Hypervisor, QEMU/swtpm, Cede, and Apple Silicon.
     Doctor {
-        /// Data directory where ephemeral rootfs clones and local cache live.
+        /// Data directory where ephemeral disk clones and lease state live.
         #[arg(long, default_value = "/var/tmp/gantry")]
         data_dir: PathBuf,
         /// Emit machine-readable JSON.
@@ -57,10 +60,18 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Preview strict per-VM `nftables` egress isolation rules.
+    /// Preview strict per-VM `nftables` egress isolation rules for `filtered` networking.
     Firewall {
         #[command(subcommand)]
         action: FirewallAction,
+    },
+    /// Inspect, create, renew, or reconcile owner-scoped VM leases.
+    Lease {
+        /// State directory holding durable lease metadata.
+        #[arg(long, default_value = "/var/tmp/gantry")]
+        state_dir: PathBuf,
+        #[command(subcommand)]
+        action: LeaseAction,
     },
     /// Run a read-only live probe against GitHub's Runner Scale Set API.
     ProbeScaleset {
@@ -87,6 +98,23 @@ impl From<CliTrustTier> for TrustTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliGuestOs {
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl From<CliGuestOs> for GuestOs {
+    fn from(value: CliGuestOs) -> Self {
+        match value {
+            CliGuestOs::Linux => Self::Linux,
+            CliGuestOs::Windows => Self::Windows,
+            CliGuestOs::Macos => Self::MacOs,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ConfigAction {
     /// Parse and verify configuration invariants.
@@ -102,7 +130,7 @@ enum ConfigAction {
 
 #[derive(Debug, Subcommand)]
 enum FirewallAction {
-    /// Render the `nftables` ruleset for a single ephemeral VM.
+    /// Render the `nftables` ruleset for a single filtered-TAP VM.
     Preview {
         #[arg(long, default_value = "job01")]
         vm_id: String,
@@ -112,19 +140,57 @@ enum FirewallAction {
         guest_ip: Ipv4Addr,
         #[arg(long, default_value = "169.254.100.1")]
         host_ip: Ipv4Addr,
-        #[arg(long, default_value_t = 3000)]
-        cache_port: u16,
-        /// Block all internet egress and allow only the local cache proxy.
+        #[arg(long)]
+        cache_port: Option<u16>,
+        /// Block all internet egress and DNS, permitting only an optional host cache proxy.
         #[arg(long)]
         offline: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LeaseAction {
+    /// List leases, optionally filtered by logical owner (`run_id`).
+    List {
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or idempotently re-acquire a lease record.
+    Create {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliGuestOs::Linux)]
+        os: CliGuestOs,
+        #[arg(long, default_value_t = 4096)]
+        memory_mib: u32,
+        #[arg(long, default_value_t = 4)]
+        vcpus: u32,
+        #[arg(long, default_value_t = 2700)]
+        ttl_secs: u64,
+        #[arg(long, default_value_t = 600)]
+        idle_secs: u64,
+        #[arg(long)]
+        keep_on_fail_secs: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark expired active leases for teardown.
+    Reconcile {
+        #[arg(long)]
+        json: bool,
     },
 }
 
 #[derive(Debug, Serialize)]
 struct DoctorReport {
     readiness: gantry_vm::HostReadiness,
+    committed_memory_mib: u64,
     pressure: Option<gantry_policy::HostPressureSample>,
-    suggested_capacity: Option<gantry_policy::CapacityDecision>,
+    fallback_capacity: Option<gantry_policy::CapacityDecision>,
 }
 
 #[tokio::main]
@@ -153,49 +219,60 @@ async fn main() -> Result<()> {
                     offline,
                 },
         } => run_firewall_preview(vm_id, tap, guest_ip, host_ip, cache_port, offline),
+        Commands::Lease { state_dir, action } => run_lease(&state_dir, action),
         Commands::ProbeScaleset { target, json } => run_probe_scaleset(&target, json).await,
     }
 }
 
-fn run_doctor(data_dir: &std::path::Path, json: bool) -> Result<()> {
+fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
     let readiness = probe_host_readiness(data_dir);
+    let committed_memory_mib = LeaseStore::open(data_dir)
+        .and_then(|store| store.total_committed_memory_mib())
+        .unwrap_or(0);
     let pressure = sample_linux_pressure();
-    let suggested_capacity = pressure
-        .as_ref()
-        .map(|sample| evaluate_capacity(&PolitenessConfig::default(), sample, false, 2, 4096));
+    let fallback_capacity = pressure.as_ref().map(|sample| {
+        evaluate_capacity(
+            &PolitenessConfig::default(),
+            sample,
+            false,
+            2,
+            4096,
+            committed_memory_mib,
+        )
+    });
 
     if json {
         let report = DoctorReport {
             readiness,
+            committed_memory_mib,
             pressure,
-            suggested_capacity,
+            fallback_capacity,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
     println!(
-        "Gantry host readiness ({}/{}) — microVM ready: {}",
+        "Gantry host readiness ({}/{}) — linux: {}, windows: {}, macos: {}",
         readiness.os,
         readiness.arch,
-        if readiness.ready_for_microvms {
-            "yes"
-        } else {
-            "no"
-        }
+        yes_no(readiness.ready_for_linux_microvms),
+        yes_no(readiness.ready_for_windows_desktop),
+        yes_no(readiness.ready_for_macos_guests),
     );
     for check in &readiness.checks {
         let badge = if check.ok { "OK  " } else { "MISS" };
         println!("  [{badge}] {:<18} {}", check.name, check.detail);
     }
 
-    if let (Some(sample), Some(decision)) = (pressure, suggested_capacity) {
+    if let (Some(sample), Some(decision)) = (pressure, fallback_capacity) {
         println!(
-            "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB -> {} slot(s) ({})",
+            "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB committed={} MiB -> {} fallback slot(s) ({})",
             sample.cpu.some_avg10,
             sample.io.some_avg10,
             sample.memory.some_avg10,
             sample.available_memory_mib,
+            committed_memory_mib,
             decision.target_slots,
             decision
                 .hold_reason
@@ -212,11 +289,89 @@ fn run_doctor(data_dir: &std::path::Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn run_lease(state_dir: &Path, action: LeaseAction) -> Result<()> {
+    let store = LeaseStore::open(state_dir)?;
+    match action {
+        LeaseAction::List { owner, json } => {
+            let leases = store.list(owner.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&leases)?);
+            } else if leases.is_empty() {
+                println!("No leases recorded in {}", state_dir.display());
+            } else {
+                for lease in leases {
+                    println!(
+                        "{}  owner={}  os={:?}  state={:?}  mem={}MiB",
+                        lease.lease_id, lease.owner, lease.os, lease.state, lease.memory_mib
+                    );
+                }
+            }
+        }
+        LeaseAction::Create {
+            owner,
+            key,
+            os,
+            memory_mib,
+            vcpus,
+            ttl_secs,
+            idle_secs,
+            keep_on_fail_secs,
+            json,
+        } => {
+            let guest_os: GuestOs = os.into();
+            let backend = match guest_os {
+                GuestOs::Linux => "cloud-hypervisor",
+                GuestOs::Windows => "qemu-desktop",
+                GuestOs::MacOs => "gantry-vz-helper",
+            };
+            let (lease, created) = store.create_or_get(&CreateLeaseRequest {
+                owner,
+                idempotency_key: key,
+                os: guest_os,
+                backend: backend.to_owned(),
+                memory_mib,
+                vcpus,
+                ttl_secs,
+                idle_timeout_secs: idle_secs,
+                keep_on_fail_secs,
+                now_epoch_s: now_epoch_secs(),
+            })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "created": created,
+                        "lease": lease,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{} lease {} (owner={}, os={:?}, backend={})",
+                    if created { "Created" } else { "Reused" },
+                    lease.lease_id,
+                    lease.owner,
+                    lease.os,
+                    lease.backend
+                );
+            }
+        }
+        LeaseAction::Reconcile { json } => {
+            let expired = store.mark_expired_for_reconciliation(now_epoch_secs())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&expired)?);
+            } else {
+                println!("Marked {} expired lease(s) for teardown", expired.len());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_init(
     repos: &[String],
     host_name: String,
     trust_tier: TrustTier,
-    output: &std::path::Path,
+    output: &Path,
     force: bool,
 ) -> Result<()> {
     if output.exists() && !force {
@@ -238,15 +393,16 @@ fn run_init(
     Ok(())
 }
 
-fn run_config_check(path: &std::path::Path, json: bool) -> Result<()> {
+fn run_config_check(path: &Path, json: bool) -> Result<()> {
     let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let cfg = GantryConfig::from_toml_str(&raw)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
     } else {
         println!(
-            "Valid config: host={} trust_tier={:?} slots={} ({} vCPU, {} MiB/slot) repos={}",
+            "Valid config: host={} admission={:?} trust_tier={:?} slots={} ({} vCPU, {} MiB/slot) repos={}",
             cfg.host.name,
+            cfg.host.admission_mode,
             cfg.host.trust_tier,
             cfg.host.max_slots,
             cfg.host.vcpus_per_slot,
@@ -262,7 +418,7 @@ fn run_firewall_preview(
     tap_device: String,
     guest_ip: Ipv4Addr,
     host_ip: Ipv4Addr,
-    cache_proxy_port: u16,
+    cache_proxy_port: Option<u16>,
     offline: bool,
 ) -> Result<()> {
     let policy = if offline {
@@ -276,6 +432,7 @@ fn run_firewall_preview(
         guest_ip,
         host_ip,
         cache_proxy_port,
+        allow_host_dns: !offline,
         policy,
     })?;
     print!("{ruleset}");
@@ -311,4 +468,8 @@ async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
         println!("Existing scale sets:   {}", probe.scale_sets.len());
     }
     Ok(())
+}
+
+const fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
