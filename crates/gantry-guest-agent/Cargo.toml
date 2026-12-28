@@ -1,0 +1,31 @@
+[package]
+name = "gantry-guest-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Gantry guest RPC server and Linux agent"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cap-std = "=4.0.3"
+clap.workspace = true
+gantry-guest-protocol = { version = "0.1.0", path = "../gantry-guest-protocol" }
+serde_json.workspace = true
+tar = { version = "=0.4.47", default-features = false }
+tempfile.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-vsock = "=0.7.3"
+
+[dev-dependencies]
+anyhow.workspace = true
