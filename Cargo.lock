@@ -302,6 +302,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gantry-guest-protocol"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "gantry-policy"
 version = "0.1.0"
 dependencies = [
