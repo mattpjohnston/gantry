@@ -770,6 +770,87 @@ async fn failed_boot_reports_a_marker_that_it_cannot_restore() -> TestResult {
     Ok(())
 }
 
+/// A swtpm that makes the next marker write fail for as long as it runs. Once it is recorded in the
+/// marker, it saves a copy as `<binary>.marker` and becomes a `sleep` run from
+/// `.instance.json.tmp`: a running program cannot be opened for writing. Its socket appears only
+/// after that.
+const MARKER_BLOCKING_SWTPM: &str = r#"#!/usr/bin/env python3
+import json, os, re, shutil, signal, socket, sys, time
+signal.alarm(60)  # do not outlive a failed test
+path = re.search(r"path=(.*)", sys.argv[-1]).group(1)
+marker = os.path.join(os.path.dirname(path), ".instance.json")
+while json.load(open(marker))["aux_pid"] != os.getpid():
+    time.sleep(0.005)
+shutil.copy(marker, sys.argv[0] + ".marker")
+program = marker + ".tmp"
+shutil.copy(shutil.which("sleep"), program)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path + ".tmp")
+s.listen(4)
+s.set_inheritable(True)
+parent = os.getpid()
+if os.fork() == 0:
+    while not os.path.samefile(f"/proc/{parent}/exe", program):
+        time.sleep(0.005)
+    os.rename(path + ".tmp", path)
+    os._exit(0)
+os.execv(program, ["sleep", "60"])
+"#;
+
+#[tokio::test]
+async fn failed_second_marker_write_removes_the_recorded_swtpm() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let host = FakeHost::qemu(tmp.path())?;
+    let swtpm = install(tmp.path(), "fake-swtpm", MARKER_BLOCKING_SWTPM)?;
+    let mut handle = host.backend.prepare(&host.spec).await?;
+    let marker = handle.runtime_dir.join(".instance.json");
+    let prepared = fs::read(&marker)?;
+
+    let error = host.backend.boot(&mut handle, &host.spec).await;
+    assert!(
+        matches!(error, Err(VmError::Io { op, .. }) if op == "write .instance.json"),
+        "{error:?}"
+    );
+    // The first write had recorded swtpm alone.
+    let first: serde_json::Value =
+        serde_json::from_slice(&fs::read(swtpm.with_extension("marker"))?)?;
+    assert!(first["aux_pid"].is_u64() && first["pid"].is_null());
+    assert_eq!(first["instance_id"].as_str(), handle.instance_id.as_deref());
+
+    assert_eq!(handle, unbooted(&handle));
+    assert_eq!(fs::read(&marker)?, prepared);
+
+    // The same VM can be booted again.
+    install(tmp.path(), "fake-swtpm", FAKE_DAEMON)?;
+    host.backend.boot(&mut handle, &host.spec).await?;
+    host.backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists() && !marker.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_boot_keeps_a_marker_that_names_another_running_process() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let sleeper = Sleeper::spawn()?;
+    // As if a copy of the handle, with the same instance ID, was booted by another backend.
+    let mut replaced = Vec::new();
+    let (_, handle, _, _) = fail_boot_after(tmp.path(), |run_dir| {
+        let path = run_dir.join(".instance.json");
+        let mut marker: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        marker["pid"] = sleeper.pid().into();
+        marker["pid_start_ticks"] = sleeper.ticks.into();
+        replaced = marker.to_string().into_bytes();
+        fs::write(&path, &replaced)
+    })
+    .await?;
+    assert_eq!(handle, unbooted(&handle));
+    assert_eq!(
+        fs::read(handle.runtime_dir.join(".instance.json"))?,
+        replaced
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn stale_handle_cannot_affect_a_newer_vm_after_its_boot_failed() -> TestResult {
     let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);

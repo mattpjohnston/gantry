@@ -909,6 +909,20 @@ impl InstanceMarker {
         self.instance_id.is_some() && self.instance_id != own.instance_id
     }
 
+    /// Returns `true` if this marker is for the VM of `own`. Without instance IDs, they must have a
+    /// process in common.
+    fn is_same_vm(&self, own: &Self) -> bool {
+        if self.instance_id.is_some() || own.instance_id.is_some() {
+            return self.instance_id == own.instance_id;
+        }
+        self == own
+            || (self.pid.is_some()
+                && (self.pid, self.pid_start_ticks) == (own.pid, own.pid_start_ticks))
+            || (self.aux_pid.is_some()
+                && (self.aux_pid, self.aux_pid_start_ticks)
+                    == (own.aux_pid, own.aux_pid_start_ticks))
+    }
+
     /// Returns `true` if a process named here may be running, ignoring those also in `stopped`.
     fn may_be_running(&self, stopped: &Self) -> bool {
         let vmm = |m: &Self| (m.pid, m.pid_start_ticks);
@@ -1120,10 +1134,17 @@ pub(crate) async fn abort_boot(
     if reaped {
         let booted = InstanceMarker::of(handle);
         handle.clear_pids();
-        // Claim the files again for a retry. If the marker is not the one this boot wrote, another
-        // VM or a teardown has already changed it.
+        let prepared = InstanceMarker::of(handle);
+        // Claim the files again for a retry. The marker can lack a child whose write failed. Leave
+        // it alone if another VM has replaced it, or a copy of this handle was booted meanwhile.
         let restored = match lock.read_marker() {
-            Ok(Some(marker)) if marker == booted => lock.write_marker(handle),
+            Ok(Some(marker))
+                if marker != prepared
+                    && marker.is_same_vm(&booted)
+                    && !marker.may_be_running(&booted) =>
+            {
+                lock.write_marker(handle)
+            }
             other => other.map(drop),
         };
         if let Err(marker_err) = restored {
