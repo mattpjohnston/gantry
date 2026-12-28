@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, CreateLeaseRequest,
     DisplaySpec, EgressPolicy, FilteredTapConfig, FirewallSpec, GantryExitCode, GantryReceipt,
-    GuestOs, GuestWorkload, LeaseState, LeaseStore, NetworkSpec, QemuLeasePaths, VmBackend, VmSpec,
-    build_qemu_argv, build_vm_config, build_vmm_launch_argv, qmp_screendump,
-    render_nftables_ruleset, unix_http_put,
+    GuestOs, GuestReportedEvidence, GuestWorkload, LeaseState, LeaseStore, NetworkSpec,
+    QemuLeasePaths, VmBackend, VmSpec, build_qemu_argv, build_vm_config, build_vmm_launch_argv,
+    qmp_screendump, render_nftables_ruleset, unix_http_put,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -295,16 +295,15 @@ fn lease_store_enforces_idempotency_ttl_reconciliation_and_receipts() -> TestRes
     assert_eq!(expired[0].state, LeaseState::Destroying);
     assert!(store.touch(&first.lease_id, 2_201).is_err());
 
-    let receipt = GantryReceipt::from_lease(
-        &expired[0],
-        GantryExitCode::GuestNonZero,
-        "none",
-        Some(101),
-        vec![PathBuf::from("evidence/ready.png")],
-    );
+    let receipt =
+        GantryReceipt::from_lease(&expired[0], GantryExitCode::GuestNonZero, "none", 2_200)
+            .with_guest_reported(GuestReportedEvidence {
+                exit_code: Some(101),
+                ..GuestReportedEvidence::default()
+            });
     assert_eq!(receipt.schema, GantryReceipt::SCHEMA_V1);
     assert_eq!(receipt.exit_code, 1);
-    assert_eq!(receipt.guest_exit_code, Some(101));
+    assert_eq!(receipt.guest_reported.exit_code, Some(101));
     assert!(!receipt.retryable);
     Ok(())
 }
