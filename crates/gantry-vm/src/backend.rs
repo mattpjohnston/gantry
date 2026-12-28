@@ -203,6 +203,10 @@ impl fmt::Debug for VmSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmHandle {
     pub vm_id: String,
+    /// Unique to each `prepare`. Tells this VM from others that used the same VM ID and runtime
+    /// directory.
+    #[serde(default)]
+    pub instance_id: Option<String>,
     pub backend: String,
     pub os: GuestOs,
     pub runtime_dir: PathBuf,

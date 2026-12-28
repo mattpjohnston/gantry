@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use uuid::Uuid;
 
 use crate::backend::{
     BootSpec, DisplaySpec, GuestOs, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle,
@@ -392,6 +393,7 @@ impl QemuDesktopBackend {
 
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
+            instance_id: Some(Uuid::new_v4().to_string()),
             backend: self.name().to_owned(),
             os: spec.os,
             runtime_dir: spec.runtime_dir.clone(),
@@ -427,18 +429,17 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
-        let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
-            .await
-            .map_err(|source| VmError::Io {
-                op: "read qemu-argv.json",
-                source,
-            })?;
-        let argv: Vec<String> = serde_json::from_slice(&argv_raw)
-            .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
-
         let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
-            let lock = held.insert(RuntimeDirLock::acquire_vacant(&handle.runtime_dir).await?);
+            let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle).await?);
+            let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
+                .await
+                .map_err(|source| VmError::Io {
+                    op: "read qemu-argv.json",
+                    source,
+                })?;
+            let argv: Vec<String> = serde_json::from_slice(&argv_raw)
+                .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
             // Check before starting swtpm, which has its own entry.
             self.children.ensure_vacant(&handle.vm_id).await?;
             let tpm_dir = handle.runtime_dir.join("tpm");
