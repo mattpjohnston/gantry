@@ -2,7 +2,7 @@ use crate::server::{Input, Stream};
 use cap_std::fs::{Dir, OpenOptions};
 use gantry_guest_protocol::{FrameKind, ProtocolError as Error};
 #[cfg(unix)]
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{Mode, OFlags, open};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -136,6 +136,19 @@ fn open_root(path: &Path) -> io::Result<Dir> {
     Dir::open_ambient_dir(path, cap_std::ambient_authority())
 }
 
+/// Open a file that was regular when last looked at. A running program can swap
+/// it for a FIFO, which must not block the open, or for a symlink.
+fn open_file(root: &Dir, path: &Path) -> io::Result<cap_std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed(),
+    );
+    root.open_with(path, &options)
+}
+
 /// Everything a copy created, removed in reverse unless the copy commits.
 /// Entries that already existed are never recorded here.
 #[derive(Default)]
@@ -166,23 +179,27 @@ impl Drop for Undo {
     }
 }
 
+/// One archive member can imply thousands of parents, so each new directory
+/// counts as an entry. That also bounds the paths kept for rollback.
 fn create_dirs(
     path: &Path,
+    budget: &mut Budget,
     lookup: impl Fn(&Path) -> io::Result<()>,
     create: impl Fn(&Path) -> io::Result<()>,
     created: &mut Vec<PathBuf>,
-) -> io::Result<()> {
+) -> Result<()> {
     let absent = |p: &Path| lookup(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     let missing: Vec<_> = path
         .ancestors()
         .take_while(|p| !p.as_os_str().is_empty() && absent(p))
         .collect();
     for dir in missing.into_iter().rev() {
+        budget.charge(0)?;
         match create(dir) {
             Ok(()) => created.push(dir.to_path_buf()),
             // Someone else made it first, so it is not ours to remove.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -282,6 +299,7 @@ fn unpack(mut file: File, dest: &Path, mut budget: Budget, size: u64) -> Result<
     let mut undo = Undo::default();
     create_dirs(
         dest,
+        &mut budget,
         |p| std::fs::symlink_metadata(p).map(drop),
         |p| std::fs::create_dir(p),
         &mut undo.outside,
@@ -290,6 +308,8 @@ fn unpack(mut file: File, dest: &Path, mut budget: Budget, size: u64) -> Result<
     for member in members {
         budget.check()?;
         let path = member.path;
+        // `members` already counted this one, and creating it counts it again.
+        budget.entries += usize::from(member.dir);
         let dirs = if member.dir {
             Some(path.as_path())
         } else {
@@ -298,6 +318,7 @@ fn unpack(mut file: File, dest: &Path, mut budget: Budget, size: u64) -> Result<
         if let Some(dirs) = dirs.filter(|p| !p.as_os_str().is_empty()) {
             create_dirs(
                 dirs,
+                &mut budget,
                 |p| root.symlink_metadata(p).map(drop),
                 |p| root.create_dir(p),
                 &mut undo.inside,
@@ -378,16 +399,7 @@ fn pack(mut file: File, src: &Path, mut budget: Budget) -> Result<(File, u64)> {
                 todo.push(path.join(child?.file_name()));
             }
         } else if meta.is_file() {
-            #[cfg(unix)]
-            let source = if single_file {
-                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-                let fd = openat(&root, &path, flags, Mode::empty()).map_err(io::Error::from)?;
-                cap_std::fs::File::from_std(File::from(fd))
-            } else {
-                root.open(&path)?
-            };
-            #[cfg(not(unix))]
-            let source = root.open(&path)?;
+            let source = open_file(&root, &path)?;
             let meta = source.metadata()?;
             if !meta.is_file() {
                 return Err(Error::Invalid);

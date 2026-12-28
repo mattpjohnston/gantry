@@ -107,6 +107,10 @@ impl Drop for Group {
 /// Two kinds of children escape that, and only disposing of the VM ends them:
 /// - one that redirects its output is still running when the exec finishes;
 /// - one that calls `setsid` has left the group, so killing the exec misses it.
+///
+/// `truncated` means the host may not have all the output, because it passed
+/// `max_output_bytes` or because a timeout or cancel came before both pipes
+/// closed. The exit status is the program's own if it had already exited.
 pub(crate) async fn run(
     stream: &Stream,
     body: AgentRequest,
@@ -139,11 +143,11 @@ pub(crate) async fn run(
     let mut stderr = group.0.stderr.take().ok_or(ProtocolError::Invalid)?;
     let mut remaining = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
     let mut truncated = false;
+    let (mut read_out, mut read_err) = (true, true);
     // Keep the leader unreaped until both pipes close, even if only a
     // grandchild still owns them. Its process group remains safe to signal.
     let output = async {
         let (mut out, mut err) = (vec![0; 8192], vec![0; 8192]);
-        let (mut read_out, mut read_err) = (true, true);
         while read_out || read_err {
             let (kind, data) = tokio::select! {
                 n = stdout.read(&mut out), if read_out => {
@@ -174,6 +178,9 @@ pub(crate) async fn run(
     let status = if let Some(status) = status {
         status
     } else {
+        // Each chunk is delivered before the next read, so EOF on both pipes
+        // is the only proof that nothing was left behind.
+        truncated |= read_out || read_err;
         group.kill();
         group.0.wait().await?
     };

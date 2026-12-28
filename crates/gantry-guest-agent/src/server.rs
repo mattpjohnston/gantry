@@ -19,7 +19,8 @@ type Output = mpsc::Sender<Frame>;
 pub(crate) type Input = mpsc::Receiver<Vec<u8>>;
 
 const MAX_ACTIVE: usize = 16;
-/// How long a half-closed TCP forward waits for more host bytes.
+/// How long a half-closed TCP forward waits for more host bytes, or for the
+/// service to take the ones it has.
 const HALF_CLOSE_IDLE: Duration = Duration::from_millis(500);
 
 #[async_trait]
@@ -42,7 +43,18 @@ impl<H: ShutdownHook + 'static> AgentServer<H> {
     }
 
     /// Recover framing on an open port. On EOF renew the I/O registrations.
-    /// Each new host must send `Ping` as request 1, which ends the old session.
+    ///
+    /// Each new host must first send `Ping` as RPC request ID 1 on control stream
+    /// ID 0, which ends the old session. `GuestClient` counts its requests from
+    /// 1, so `Ping` must be its first call.
+    ///
+    /// The old host may have left mid-frame without a visible hangup, and that
+    /// frame would swallow the start of the `Ping`. The guest discards a frame
+    /// that is unfinished [`PARTIAL_FRAME_TIMEOUT`](crate::PARTIAL_FRAME_TIMEOUT)
+    /// after its first byte. So a reconnecting host must either send nothing for
+    /// longer than that before its `Ping`, or repeat the `Ping` after that time
+    /// if no `Ready` arrives. The repeat must also be RPC request ID 1, which
+    /// takes a new `GuestClient`.
     pub async fn serve_persistent(&self, io: impl AsyncIo) -> Result<()> {
         self.run(io, true).await
     }
@@ -392,6 +404,17 @@ impl Session {
     }
 }
 
+/// Never completes while the peer can still send, or if there is no peer to watch.
+async fn half_close_idle(peer_closed: &mut Option<watch::Receiver<bool>>) {
+    match peer_closed {
+        Some(closed) => {
+            let _ = closed.wait_for(|c| *c).await;
+        }
+        None => std::future::pending().await,
+    }
+    sleep(HALF_CLOSE_IDLE).await;
+}
+
 pub(crate) struct Stream {
     pub id: u32,
     out: Output,
@@ -460,7 +483,8 @@ impl Stream {
     }
 
     /// Relay host bytes until the host closes, the reader goes away or, once
-    /// `peer_closed` is true, the host falls idle.
+    /// `peer_closed` is true, the host falls idle. A peer that has closed and
+    /// also stops accepting bytes is an error, because some were not delivered.
     pub(crate) async fn feed(
         &self,
         mut input: Input,
@@ -472,18 +496,26 @@ impl Stream {
                 let chunk = tokio::select! {
                     biased;
                     chunk = input.recv() => chunk,
-                    () = async {
-                        match &mut peer_closed {
-                            Some(closed) => { let _ = closed.wait_for(|c| *c).await; }
-                            None => std::future::pending().await,
-                        }
-                        sleep(HALF_CLOSE_IDLE).await;
-                    } => None,
+                    () = half_close_idle(&mut peer_closed) => None,
                 };
                 let Some(chunk) = chunk else {
                     return Ok(writer.shutdown().await?);
                 };
-                writer.write_all(&chunk).await?;
+                let mut rest = chunk.as_slice();
+                while !rest.is_empty() {
+                    // Each write that makes progress restarts the wait.
+                    let n = tokio::select! {
+                        biased;
+                        n = writer.write(rest) => n?,
+                        () = half_close_idle(&mut peer_closed) => {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+                        }
+                    };
+                    if n == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                    }
+                    rest = &rest[n..];
+                }
                 self.consumed(chunk.len()).await?;
             }
         };

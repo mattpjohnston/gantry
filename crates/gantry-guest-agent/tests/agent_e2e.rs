@@ -2,13 +2,14 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};
-use gantry_guest_agent::{AgentServer, ShutdownHook};
+use gantry_guest_agent::{AgentServer, PARTIAL_FRAME_TIMEOUT, ShutdownHook};
 use gantry_guest_protocol::{
     AgentRequest as Request, AgentResponse as Response, DesktopState, ExecHandle, ExecSession,
     Frame, FrameKind, GuestClient, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
     RECEIVE_WINDOW, RpcRequest, RpcResponse, ScreenshotFormat, SecretEnv, StreamEvent, StreamInput,
     StreamOutput, UnixSocketTransport, read_frame, write_frame,
 };
+use rustix::fs::{CWD, Mode, RenameFlags, mkfifoat, renameat_with};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -16,7 +17,10 @@ use std::{
     os::unix::fs::symlink,
     path::Path,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use tar::{Archive, Builder, EntryType, Header};
@@ -815,6 +819,186 @@ async fn copy_in_rejects_huge_or_hidden_extension_headers_without_buffering_them
 }
 
 #[tokio::test]
+async fn copy_in_counts_implied_directories_toward_the_entry_limit() -> Result<()> {
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let destination = agent.dir.path().join("tree");
+    fs::create_dir(&destination)?;
+    fs::write(destination.join("keep"), b"original")?;
+    let deep = "/d".repeat(1000);
+    let mut members = Vec::new();
+    for n in 0..1000 {
+        let name = format!("{n}{deep}/file");
+        members.push(member(
+            EntryType::GNULongName,
+            "././@LongLink",
+            name.as_bytes(),
+        )?);
+        members.push(member(EntryType::Regular, "file", b"data")?);
+    }
+    let pid = agent.process.id().context("agent exited")?;
+    let before = peak_memory(pid)?;
+    let archive = archive_of(&members);
+    let response = timeout(LIMIT * 6, copy_in(&client, &destination, &archive, false)).await??;
+    assert!(
+        matches!(
+            response,
+            Response::ErrorReply {
+                code: ProtocolErrorCode::QuotaExceeded,
+                ..
+            }
+        ),
+        "{response:?}"
+    );
+    assert_eq!(fs::read_dir(&destination)?.count(), 1);
+    assert_eq!(fs::read(destination.join("keep"))?, b"original");
+    let growth = peak_memory(pid)? - before;
+    assert!(growth < 32 * 1024 * 1024, "agent grew by {growth} bytes");
+
+    // A directory the archive lists is one entry, not two.
+    let listed = (0..6000)
+        .map(|n| member(EntryType::Directory, &format!("{n}/"), b""))
+        .collect::<Result<Vec<_>>>()?;
+    let archive = archive_of(&listed);
+    let response = timeout(LIMIT * 6, copy_in(&client, &destination, &archive, false)).await??;
+    assert!(
+        matches!(response, Response::CopyDone { .. }),
+        "{response:?}"
+    );
+    assert!(destination.join("5999").is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_out_never_blocks_on_a_file_swapped_for_a_fifo() -> Result<()> {
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let tree = agent.dir.path().join("tree");
+    let (files, fifos) = (tree.join("files"), tree.join("fifos"));
+    fs::create_dir_all(&files)?;
+    fs::create_dir(&fifos)?;
+    for n in 0..200 {
+        fs::write(files.join(n.to_string()), b"data")?;
+        mkfifoat(CWD, fifos.join(n.to_string()), Mode::RUSR | Mode::WUSR)?;
+    }
+    // Swap the directories nonstop, so a copy sees a file and then opens a FIFO.
+    // Nothing ever writes to the FIFOs, so one blocking open hangs the copy.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let swapper = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            renameat_with(CWD, &files, CWD, &fifos, RenameFlags::EXCHANGE)?;
+        }
+        Ok::<_, rustix::io::Errno>(())
+    });
+    let mut refused = 0;
+    for attempt in 0..1000 {
+        let mut handle = copy_out(&client, &tree).await?;
+        loop {
+            match timeout(LIMIT, handle.output.recv())
+                .await
+                .with_context(|| format!("copy {attempt} hung"))??
+            {
+                StreamEvent::Data(_) => {}
+                StreamEvent::Finished(Response::CopyDone { .. }) => break,
+                StreamEvent::Finished(Response::ErrorReply {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    ..
+                }) => {
+                    refused += 1;
+                    break;
+                }
+                other => bail!("unexpected CopyOut event: {other:?}"),
+            }
+        }
+        if refused == 5 {
+            break;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(matches!(swapper.join(), Ok(Ok(()))));
+    assert!(refused > 0, "no copy ever opened a FIFO");
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_forward_fails_when_a_half_closed_service_stops_reading() -> Result<()> {
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port().try_into()?;
+    for host_closes in [false, true] {
+        let (_, mut handle) = open(&client, Request::TcpForwardStart { port }).await?;
+        let (mut peer, _) = timeout(LIMIT, listener.accept()).await??;
+        peer.shutdown().await?;
+        // Sending blocks once the socket buffers and the credit are both full.
+        let chunk = vec![0x42; RECEIVE_WINDOW as usize];
+        while let Ok(sent) = timeout(Duration::from_millis(250), handle.input.send(&chunk)).await {
+            sent?;
+        }
+        if host_closes {
+            handle.input.close().await?;
+        }
+        let mut pings = 0;
+        let event = timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = handle.output.recv() => return event,
+                    reply = client.call(Request::Ping, LIMIT) => {
+                        assert!(matches!(reply?.body, Response::Ready { .. }));
+                        pings += 1;
+                    }
+                }
+            }
+        })
+        .await
+        .context("the stalled forward stayed open")??;
+        assert!(
+            matches!(event, StreamEvent::Finished(Response::ErrorReply { .. })),
+            "{event:?}"
+        );
+        assert!(pings > 0, "the stalled forward held up Ping");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_forward_keeps_serving_a_slow_reader_after_it_half_closes() -> Result<()> {
+    const STEP: usize = 2 * 1024 * 1024;
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port().try_into()?;
+    let (_, mut handle) = open(&client, Request::TcpForwardStart { port }).await?;
+    let (mut peer, _) = timeout(LIMIT, listener.accept()).await??;
+    peer.shutdown().await?;
+    let bytes = vec![0x42; STEP * 12];
+    let upload = async {
+        send_all(&mut handle.input, &bytes).await?;
+        handle.input.close().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    // Takes over a second in all, but never half a second between reads.
+    let receive = async {
+        let mut step = vec![0; STEP];
+        for _ in 0..12 {
+            sleep(Duration::from_millis(100)).await;
+            peer.read_exact(&mut step).await?;
+            assert!(step.iter().all(|b| *b == 0x42));
+        }
+        assert_eq!(peer.read(&mut step).await?, 0);
+        Ok(())
+    };
+    timeout(LIMIT * 4, async { tokio::try_join!(upload, receive) }).await??;
+    assert!(matches!(
+        timeout(LIMIT, handle.output.recv()).await??,
+        StreamEvent::Closed
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tcp_forward_delivers_uploads_after_the_guest_service_half_closes() -> Result<()> {
     let agent = Agent::start()?;
     let client = agent.connect().await?;
@@ -1166,6 +1350,115 @@ async fn persistent_transport_recovers_from_garbage_and_partial_frames() -> Resu
         );
     }
     wait_until_dead(pid).await?;
+    drop(host);
+    timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+/// The paused clock advances only while both ends are idle.
+#[tokio::test(start_paused = true)]
+async fn persistent_partial_frame_expires_from_its_first_byte() -> Result<()> {
+    let (mut host, guest) = duplex(4096);
+    let server = AgentServer::new(RecordingShutdown::default());
+    let task = tokio::spawn(async move { server.serve_persistent(guest).await });
+    let mut ping = Vec::new();
+    write_frame(
+        &mut ping,
+        &Frame::control(&RpcRequest {
+            id: 1,
+            body: Request::Ping,
+        })?,
+    )
+    .await?;
+    let mut data = Vec::new();
+    write_frame(&mut data, &Frame::new(FrameKind::CopyData, 2, vec![7; 200])).await?;
+    // The next Ping is exactly the payload this one is missing.
+    let missing_ping = &data[..data.len() - ping.len()];
+    // Discarding the outer frame uncovers another that also misses a Ping.
+    let nested = [&data[..30], missing_ping].concat();
+    let quiet = PARTIAL_FRAME_TIMEOUT + Duration::from_millis(10);
+
+    for (name, partial) in [
+        ("missing one Ping", missing_ping),
+        ("15-byte header", &data[..15]),
+        ("one byte", &data[..1]),
+        ("nested", &nested),
+    ] {
+        host.write_all(partial).await?;
+        sleep(quiet).await;
+        let sent = tokio::time::Instant::now();
+        let reply = rpc(&mut host, 1, Request::Ping).await.context(name)?;
+        assert!(matches!(reply, Response::Ready { .. }), "{name}");
+        // Nothing stale is left, so the guest has nothing to wait out.
+        assert!(sent.elapsed() < Duration::from_millis(10), "{name}");
+    }
+
+    // Without the quiet period the first Ping is lost, but a repeat works.
+    host.write_all(missing_ping).await?;
+    host.write_all(&ping).await?;
+    assert!(timeout(quiet, read_frame(&mut host)).await.is_err());
+    assert!(matches!(
+        rpc(&mut host, 1, Request::Ping).await?,
+        Response::Ready { .. }
+    ));
+
+    // Later bytes do not extend the deadline.
+    for byte in &data[..4] {
+        host.write_all(&[*byte]).await?;
+        sleep(PARTIAL_FRAME_TIMEOUT / 4).await;
+    }
+    sleep(Duration::from_millis(10)).await;
+    host.write_all(&data[4..]).await?;
+    assert!(matches!(
+        rpc(&mut host, 1, Request::Ping).await?,
+        Response::Ready { .. }
+    ));
+    drop(host);
+    timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_exec_reports_unread_output_and_the_real_exit() -> Result<()> {
+    let dir = tempdir()?;
+    let (mut host, guest) = duplex(4096);
+    let server = AgentServer::new(RecordingShutdown::default());
+    let task = tokio::spawn(async move { server.serve(guest).await });
+    for (id, timed_out) in [(10, false), (20, true)] {
+        let timeout_ms = if timed_out { 2_000 } else { 30_000 };
+        let mut request = shell("echo $$ > pid; exec head -c 40000 /dev/zero", timeout_ms);
+        if let Request::ExecStart { cwd, .. } = &mut request {
+            *cwd = Some(dir.path().to_string_lossy().into_owned());
+        }
+        let Response::ExecStarted { stream_id, .. } = rpc(&mut host, id, request).await? else {
+            bail!("exec rejected");
+        };
+        // Withhold credit, so the last 7,232 bytes stay in the guest.
+        let mut total = 0;
+        while total < RECEIVE_WINDOW as usize {
+            let frame = timeout(LIMIT, read_frame(&mut host)).await??;
+            assert_eq!(frame.kind, FrameKind::ExecStdout);
+            total += frame.payload.len();
+        }
+        assert_eq!(total, RECEIVE_WINDOW as usize);
+        wait_until_dead(fs::read_to_string(dir.path().join("pid"))?.trim().parse()?).await?;
+        let exit = Response::ExecExit {
+            stream_id,
+            code: Some(0),
+            signal: None,
+            timed_out,
+            truncated: true,
+        };
+        if !timed_out {
+            let cancel = rpc(&mut host, id + 1, Request::ExecCancel { stream_id }).await?;
+            assert_eq!(cancel, exit);
+        }
+        let frame = timeout(LIMIT, read_frame(&mut host)).await??;
+        assert_eq!(
+            serde_json::from_slice::<RpcResponse>(&frame.payload)?,
+            RpcResponse { id, body: exit }
+        );
+    }
     drop(host);
     timeout(LIMIT, task).await???;
     Ok(())

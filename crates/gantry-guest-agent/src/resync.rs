@@ -6,10 +6,16 @@ use tokio::{
     time::{Duration, Instant, timeout_at},
 };
 
+/// How long a persistent port waits for the rest of a frame, counted from the
+/// frame's first byte. Later bytes do not extend it.
+pub const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(crate) struct Decoder {
     bytes: Vec<u8>,
     used: usize,
+    /// When the newest byte in `bytes` arrived.
+    received: Option<Instant>,
 }
 
 const PREFIX: &[u8] = &[b'G', b'N', b'T', b'R', PROTOCOL_VERSION];
@@ -17,14 +23,15 @@ const PREFIX: &[u8] = &[b'G', b'N', b'T', b'R', PROTOCOL_VERSION];
 impl Decoder {
     // Keep the failed candidate until JSON validation succeeds. A short
     // header can otherwise consume the beginning of the next connection.
+    // Skip to the next whole or cut-off prefix, or drop everything.
     pub(crate) fn resync(&mut self) {
-        self.used = self
-            .bytes
-            .windows(PREFIX.len())
-            .enumerate()
-            .skip(1)
-            .find_map(|(i, w)| (w == PREFIX).then_some(i))
-            .unwrap_or_else(|| self.bytes.len().saturating_sub(PREFIX.len() - 1));
+        let len = self.bytes.len();
+        self.used = (1..len)
+            .find(|&i| {
+                let rest = &self.bytes[i..];
+                rest.starts_with(PREFIX) || PREFIX.starts_with(rest)
+            })
+            .unwrap_or(len);
     }
 
     pub(crate) async fn read(
@@ -38,7 +45,12 @@ impl Decoder {
         self.bytes.drain(..self.used);
         self.used = 0;
         let mut checked = 0;
-        let mut deadline = None;
+        // Bytes left over from the last read have already been waiting. Counting
+        // from their arrival means one quiet period expires all of them.
+        let mut deadline = self
+            .received
+            .filter(|_| !self.bytes.is_empty())
+            .map(|at| at + PARTIAL_FRAME_TIMEOUT);
         loop {
             if self.bytes.len() >= PREFIX.len() && !self.bytes.starts_with(PREFIX) {
                 return Err(Error::BadMagic);
@@ -68,9 +80,6 @@ impl Decoder {
                     self.used = 16 + size;
                     return read_frame(&mut &self.bytes[..self.used]).await;
                 }
-                // A host can disappear mid-payload without a visible hangup.
-                // Later bytes must not extend the abandoned frame's lifetime.
-                deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
             }
             let mut buf = [0; 8192];
             let read = reader.read(&mut buf);
@@ -82,6 +91,11 @@ impl Decoder {
                 return Err(Error::Disconnected);
             }
             self.bytes.extend_from_slice(&buf[..n]);
+            // A host can disappear mid-frame without a visible hangup, even
+            // inside the header.
+            let now = Instant::now();
+            self.received = Some(now);
+            deadline.get_or_insert(now + PARTIAL_FRAME_TIMEOUT);
         }
     }
 }

@@ -29,3 +29,4 @@ tokio-vsock = "=0.7.3"
 
 [dev-dependencies]
 anyhow.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
