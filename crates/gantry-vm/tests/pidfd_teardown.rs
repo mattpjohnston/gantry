@@ -771,36 +771,68 @@ async fn failed_boot_reports_a_marker_that_it_cannot_restore() -> TestResult {
 }
 
 /// A swtpm that makes the next marker write fail for as long as it runs. Once it is recorded in the
-/// marker, it saves a copy as `<binary>.marker` and becomes a `sleep` run from
+/// marker, it saves a copy as `<binary>.marker` and becomes the `sleeper` beside it, run from
 /// `.instance.json.tmp`: a running program cannot be opened for writing. Its socket appears only
-/// after that.
+/// after that. Errors go to `<binary>.err`, including those of `sleeper`.
 const MARKER_BLOCKING_SWTPM: &str = r#"#!/usr/bin/env python3
 import json, os, re, shutil, signal, socket, sys, time
+os.dup2(os.open(sys.argv[0] + ".err", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), 2)
 signal.alarm(60)  # do not outlive a failed test
 path = re.search(r"path=(.*)", sys.argv[-1]).group(1)
 marker = os.path.join(os.path.dirname(path), ".instance.json")
-while json.load(open(marker))["aux_pid"] != os.getpid():
+def recorded_pid():
+    with open(marker) as f:
+        return json.load(f).get("aux_pid")
+while recorded_pid() != os.getpid():
     time.sleep(0.005)
-shutil.copy(marker, sys.argv[0] + ".marker")
+shutil.copyfile(marker, sys.argv[0] + ".marker")
 program = marker + ".tmp"
-shutil.copy(shutil.which("sleep"), program)
+shutil.copyfile(os.path.join(os.path.dirname(sys.argv[0]), "sleeper"), program)
+os.chmod(program, 0o755)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(path + ".tmp")
 s.listen(4)
 s.set_inheritable(True)
 parent = os.getpid()
 if os.fork() == 0:
-    while not os.path.samefile(f"/proc/{parent}/exe", program):
-        time.sleep(0.005)
-    os.rename(path + ".tmp", path)
+    s.close()
+    try:
+        while not os.path.samefile(f"/proc/{parent}/exe", program):
+            time.sleep(0.005)
+        os.rename(path + ".tmp", path)
+    except OSError:
+        pass  # the parent was killed
     os._exit(0)
-os.execv(program, ["sleep", "60"])
+os.execv(program, [program])
 "#;
+
+/// Compiles a program that sleeps for a minute. A copy of the system's `sleep` may not run under
+/// another name: the one from uutils, in Ubuntu 26.04, exits.
+fn build_sleeper(dir: &Path) -> TestResult {
+    let source = dir.join("sleeper.rs");
+    fs::write(
+        &source,
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }",
+    )?;
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built = Command::new(rustc)
+        .arg("-o")
+        .arg(dir.join("sleeper"))
+        .arg(&source)
+        .output()?;
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn failed_second_marker_write_removes_the_recorded_swtpm() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let host = FakeHost::qemu(tmp.path())?;
+    build_sleeper(tmp.path())?;
     let swtpm = install(tmp.path(), "fake-swtpm", MARKER_BLOCKING_SWTPM)?;
     let mut handle = host.backend.prepare(&host.spec).await?;
     let marker = handle.runtime_dir.join(".instance.json");
@@ -809,7 +841,8 @@ async fn failed_second_marker_write_removes_the_recorded_swtpm() -> TestResult {
     let error = host.backend.boot(&mut handle, &host.spec).await;
     assert!(
         matches!(error, Err(VmError::Io { op, .. }) if op == "write .instance.json"),
-        "{error:?}"
+        "{error:?}; swtpm: {}",
+        fs::read_to_string(swtpm.with_extension("err")).unwrap_or_default()
     );
     // The first write had recorded swtpm alone.
     let first: serde_json::Value =
