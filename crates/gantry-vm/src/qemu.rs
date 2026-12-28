@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,8 +12,8 @@ use crate::backend::{
     VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    OwnedChildren, STOP_GRACE, abort_boot, build_vmm_launch_argv, socket_wait_timeout,
-    stop_recorded_pid, wait_for_unix_socket_or_exit,
+    OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
+    socket_wait_timeout, stop_recorded_pid, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -426,49 +427,49 @@ impl VmBackend for QemuDesktopBackend {
         let argv: Vec<String> = serde_json::from_slice(&argv_raw)
             .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
 
-        // Check before starting swtpm, which has its own entry.
-        self.children.ensure_vacant(&handle.vm_id).await?;
-        let mut swtpm = None;
-        let tpm_dir = handle.runtime_dir.join("tpm");
-        if tpm_dir.is_dir() {
-            let socket = handle.runtime_dir.join("swtpm.sock");
-            let swtpm_args = [
-                "socket".to_owned(),
-                "--tpm2".to_owned(),
-                "--tpmstate".to_owned(),
-                format!("dir={}", tpm_dir.display()),
-                "--ctrl".to_owned(),
-                format!("type=unixio,path={}", socket.display()),
-            ];
-            let child = self
-                .aux_children
-                .spawn(handle, &socket, &self.swtpm, &swtpm_args)
-                .await?;
-            (handle.aux_pid, handle.aux_pid_start_ticks) = (child.pid, child.start_ticks);
-            if let Err(err) =
-                wait_for_unix_socket_or_exit(&socket, &child, Duration::from_secs(5)).await
-            {
-                return Err(abort_boot(handle, &[(&self.aux_children, &child)], err).await);
+        let mut started = Vec::new();
+        let booted = async {
+            let lock = RuntimeDirLock::for_boot(handle).await?;
+            // Check before starting swtpm, which has its own entry.
+            self.children.ensure_vacant(&handle.vm_id).await?;
+            let tpm_dir = handle.runtime_dir.join("tpm");
+            if tpm_dir.is_dir() {
+                let socket = handle.runtime_dir.join("swtpm.sock");
+                let swtpm_args = [
+                    "socket".to_owned(),
+                    "--tpm2".to_owned(),
+                    "--tpmstate".to_owned(),
+                    format!("dir={}", tpm_dir.display()),
+                    "--ctrl".to_owned(),
+                    format!("type=unixio,path={}", socket.display()),
+                ];
+                let swtpm = self
+                    .aux_children
+                    .spawn(handle, &socket, &self.swtpm, &swtpm_args)
+                    .await?;
+                started.push((&self.aux_children, Arc::clone(&swtpm)));
+                handle.clear_pids();
+                (handle.aux_pid, handle.aux_pid_start_ticks) = (swtpm.pid, swtpm.start_ticks);
+                lock.write_marker(handle)?;
+                wait_for_unix_socket_or_exit(&socket, &swtpm, Duration::from_secs(5)).await?;
             }
-            swtpm = Some(child);
+
+            let (program, launch_args) =
+                build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
+            let vmm = self
+                .children
+                .spawn(handle, &handle.control_socket_path, &program, &launch_args)
+                .await?;
+            started.push((&self.children, Arc::clone(&vmm)));
+            (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
+            lock.write_marker(handle)?;
+            drop(lock);
+
+            let timeout = socket_wait_timeout(spec.admission);
+            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
         }
-        let mut started: Vec<_> = swtpm.iter().map(|c| (&self.aux_children, c)).collect();
-
-        let (program, launch_args) =
-            build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
-        let spawned = self
-            .children
-            .spawn(handle, &handle.control_socket_path, &program, &launch_args)
-            .await;
-        let vmm = match spawned {
-            Ok(vmm) => vmm,
-            Err(err) => return Err(abort_boot(handle, &started, err).await),
-        };
-        (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
-        started.insert(0, (&self.children, &vmm));
-
-        let timeout = socket_wait_timeout(spec.admission);
-        match wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await {
+        .await;
+        match booted {
             Ok(()) => Ok(()),
             Err(err) => Err(abort_boot(handle, &started, err).await),
         }
@@ -512,13 +513,17 @@ impl VmBackend for QemuDesktopBackend {
             stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await
         };
         // Keep the disk and TPM state if either process may still be using them.
-        vmm_stopped?;
-        aux_stopped?;
-        if self.children.has_replaced(handle).await?
-            || self.aux_children.has_replaced(handle).await?
-        {
-            return Ok(());
+        match (vmm_stopped, aux_stopped) {
+            (Ok(()), Ok(())) => {}
+            (Err(err), Ok(())) | (Ok(()), Err(err)) => return Err(err),
+            (Err(vmm), Err(aux)) => {
+                return Err(VmError::ControlProtocol(format!("{vmm}; swtpm: {aux}")));
+            }
         }
+        let owners = [&self.children, &self.aux_children];
+        let Some(lock) = RuntimeDirLock::for_deletion(handle, &owners).await? else {
+            return Ok(());
+        };
         for file in [
             &handle.primary_disk_path,
             &handle.control_socket_path,
@@ -535,7 +540,7 @@ impl VmBackend for QemuDesktopBackend {
         if tpm_dir.exists() {
             let _ = tokio::fs::remove_dir_all(tpm_dir).await;
         }
-        Ok(())
+        lock.remove_marker()
     }
 }
 

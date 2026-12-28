@@ -1,6 +1,8 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -745,38 +747,52 @@ impl LeaseStore {
     }
 }
 
-/// Exclusive OS file lock on the store. The kernel releases it when the holder exits, so a crashed
-/// daemon never blocks the next startup.
+/// Exclusive OS file lock on the store.
 struct StoreLockGuard {
-    _file: File,
+    _lock: FileLock,
 }
 
 impl StoreLockGuard {
     fn acquire(root_dir: &Path) -> Result<Self, VmError> {
-        let path = root_dir.join(".leases.lock");
+        Ok(Self {
+            _lock: FileLock::acquire(&root_dir.join(".leases.lock"), Duration::from_secs(5))?,
+        })
+    }
+}
+
+/// Exclusive OS lock on an open file. The kernel releases it when the holder exits, so a crashed
+/// daemon never blocks the next one.
+#[derive(Debug)]
+pub(crate) struct FileLock {
+    _file: File,
+}
+
+impl FileLock {
+    /// Locks `path`, creating it if needed. Blocks the thread for up to `timeout`.
+    pub(crate) fn acquire(path: &Path, timeout: Duration) -> Result<Self, VmError> {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
+            .open(path)
             .map_err(|source| VmError::Io {
-                op: "open lease store lock",
+                op: "open lock file",
                 source,
             })?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
                     return Err(VmError::ControlProtocol(format!(
-                        "timed out acquiring lease store lock {}",
+                        "timed out acquiring lock {}",
                         path.display()
                     )));
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
                 Err(TryLockError::Error(source)) => {
                     return Err(VmError::Io {
-                        op: "acquire lease store lock",
+                        op: "acquire lock file",
                         source,
                     });
                 }
@@ -809,7 +825,7 @@ pub enum PidCheck {
     /// No such process, or it has fully exited and is a zombie. A process whose main thread has
     /// exited while other threads run is not dead.
     Dead,
-    /// Another process has the PID, or its stat line is malformed.
+    /// Another process or thread has the PID, or a stat line outside `/proc` is malformed.
     Mismatch,
     /// No start time was recorded, so ownership cannot be proven.
     Unverifiable,
@@ -818,8 +834,18 @@ pub enum PidCheck {
 }
 
 /// Checks `pid` against the start time recorded for it, using the procfs at `proc_root`.
+///
+/// On Linux, `/proc` is checked together with a pidfd, which stays bound to one process and shows
+/// when all of its threads have exited. Any other root has only its stat files to go by.
 pub fn check_pid(proc_root: &Path, pid: u32, expected_start_ticks: Option<u64>) -> PidCheck {
     const ESRCH: i32 = 3;
+    #[cfg(target_os = "linux")]
+    if proc_root == Path::new("/proc") {
+        return match open_recorded_process(pid, expected_start_ticks) {
+            Ok(_) => PidCheck::Match,
+            Err(check) => check,
+        };
+    }
     let Some(expected) = expected_start_ticks else {
         return PidCheck::Unverifiable;
     };
@@ -843,6 +869,57 @@ pub fn check_pid(proc_root: &Path, pid: u32, expected_start_ticks: Option<u64>) 
         Some((_, _, start_ticks)) if start_ticks == expected => PidCheck::Match,
         _ => PidCheck::Mismatch,
     }
+}
+
+/// Opens a pidfd for the running process that had `pid` when `expected_start_ticks` was recorded.
+///
+/// Fails with the [`PidCheck`] that explains why there is none, never [`PidCheck::Match`].
+#[cfg(target_os = "linux")]
+pub(crate) fn open_recorded_process(
+    pid: u32,
+    expected_start_ticks: Option<u64>,
+) -> Result<OwnedFd, PidCheck> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    let probe_error = |op, err: &dyn fmt::Display| PidCheck::ProbeError(format!("{op}: {err}"));
+    let Some(raw_pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        // The kernel never assigns such a PID.
+        return Err(PidCheck::Dead);
+    };
+    let opened = match pidfd_open(raw_pid, PidfdFlags::empty()) {
+        Err(Errno::SRCH) => return Err(PidCheck::Dead),
+        opened => opened,
+    };
+    let stat_line = read_proc_stat(Path::new("/proc"), pid);
+    // Poll after reading the stat line. A process that is still running had its PID all along, so
+    // the line is its own.
+    if let Ok(pidfd) = &opened
+        && has_exited(pidfd).map_err(|err| probe_error("poll pidfd", &err))?
+    {
+        return Err(PidCheck::Dead);
+    }
+    let expected = expected_start_ticks.ok_or(PidCheck::Unverifiable)?;
+    let stat_line = stat_line.map_err(|err| probe_error("read stat", &err))?;
+    let start_ticks = parse_proc_stat_start_ticks(&stat_line)
+        .ok_or_else(|| probe_error("malformed stat", &stat_line))?;
+    // Compare before reporting a failed open: the PID may now be a thread of another process,
+    // which has a stat file but no pidfd.
+    if start_ticks != expected {
+        return Err(PidCheck::Mismatch);
+    }
+    opened.map_err(|err| probe_error("pidfd_open", &err))
+}
+
+/// Returns `true` once every thread of the process has exited. The state in `/proc/<pid>/stat`
+/// covers only the main thread, which can be a zombie while other threads still run.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_exited(pidfd: &OwnedFd) -> rustix::io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    poll(&mut fds, Some(&Timespec::default()))?;
+    Ok(fds[0].revents().contains(PollFlags::IN))
 }
 
 /// Returns `true` only if [`check_pid`] on `/proc` gives [`PidCheck::Match`].
