@@ -9,6 +9,9 @@ use crate::backend::{BootSpec, ClonePolicy, DisplaySpec, GuestOs, NetworkSpec, V
 
 /// Declarative description of one disposable VM run (`gantry.run/v1`). Unknown fields are rejected so that a misspelled limit is not silently ignored.
 ///
+/// Serde cannot reject extra fields beside `"mode": "none"` or a display of `"kind": "none"`. They
+/// have no effect.
+///
 /// `Debug` prints only the keys of `secret_env`. Serializing includes the values, so do not write
 /// a serialized spec to a lease, log, or receipt.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,10 +174,16 @@ impl RunSpec {
                 "vsock_cid must be at least 3 and less than 4294967295",
             )?,
             // Drivers put this name in the VMM command line.
-            NetworkSpec::Filtered(tap) => require(
-                is_token(&tap.tap_device, 15),
-                "tap_device must be 1 to 15 ASCII letters, digits, `-`, or `_`",
-            )?,
+            NetworkSpec::Filtered(tap) => {
+                require(
+                    is_token(&tap.tap_device, 15),
+                    "tap_device must be 1 to 15 ASCII letters, digits, `-`, or `_`",
+                )?;
+                require(
+                    tap.cache_proxy_port != Some(0),
+                    "cache_proxy_port must be non-zero when set",
+                )?;
+            }
         }
         self.validate_steps()
     }
@@ -188,15 +197,16 @@ impl RunSpec {
             !is_blank(self.template.as_deref()),
             "template must not be empty",
         )?;
-        let os_matches = match &self.boot {
-            None => true,
-            Some(BootSpec::LinuxDirect { .. }) => self.os == GuestOs::Linux,
-            Some(BootSpec::QemuUefi { .. }) => {
-                matches!(self.os, GuestOs::Linux | GuestOs::Windows)
-            }
-            Some(BootSpec::MacOsVz { .. }) => self.os == GuestOs::MacOs,
+        let (kind, supported): (&str, &[GuestOs]) = match &self.boot {
+            None => return Ok(()),
+            Some(BootSpec::LinuxDirect { .. }) => ("linux-direct", &[GuestOs::Linux]),
+            Some(BootSpec::QemuUefi { .. }) => ("qemu-uefi", &[GuestOs::Linux, GuestOs::Windows]),
+            Some(BootSpec::MacOsVz { .. }) => ("mac-os-vz", &[GuestOs::MacOs]),
         };
-        require(os_matches, "boot kind does not support this os")
+        require(
+            supported.contains(&self.os),
+            &format!("boot kind `{kind}` does not support os {:?}", self.os),
+        )
     }
 
     fn validate_steps(&self) -> Result<(), VmError> {

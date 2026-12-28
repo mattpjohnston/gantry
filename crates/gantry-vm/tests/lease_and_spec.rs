@@ -1,11 +1,11 @@
 use std::error::Error;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::fs;
+use std::path::Path;
 
 use gantry_vm::{
     CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseRecord,
-    LeaseState, LeaseStore, RunSpec, ScreenshotEvidence, ScreenshotSource, check_owner_permission,
-    parse_proc_stat_start_ticks, pid_matches_live_process, read_linux_pid_start_ticks,
+    LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource,
+    check_owner_permission, check_pid, parse_proc_stat_start_ticks, sanitize_guest_output,
 };
 use serde_json::{Value, json};
 
@@ -40,9 +40,11 @@ fn seed(store: &LeaseStore, patch: &Value) -> TestResult<LeaseRecord> {
     Ok(lease)
 }
 
+#[cfg(target_os = "linux")]
 fn own_pid() -> TestResult<(u32, u64)> {
     let pid = std::process::id();
-    let ticks = read_linux_pid_start_ticks(pid).ok_or("no /proc entry for this process")?;
+    let ticks =
+        gantry_vm::read_linux_pid_start_ticks(pid).ok_or("no /proc entry for this process")?;
     Ok((pid, ticks))
 }
 
@@ -59,29 +61,34 @@ fn receipt_json_separates_host_facts_from_guest_claims() -> TestResult {
         (ScreenshotSource::GuestWgc, "guest_wgc"),
         (ScreenshotSource::GuestOther, "guest_other"),
     ];
-    let screenshots = sources.map(|(source, _)| ScreenshotEvidence {
+    let shot = |source| ScreenshotEvidence {
         path: "a.png".into(),
         source,
         captured_at_epoch_s: 1_150,
         width: Some(1280),
         height: None,
-    });
-    let screenshots_json = sources.map(|(_, name)| {
+    };
+    let [host_shot, dxgi, wgc, other] = sources.map(|(_, name)| {
         json!({"path": "a.png", "source": name, "captured_at_epoch_s": 1_150, "width": 1280, "height": null})
     });
+    // The guest claims one real capture and one forged host capture.
     let guest = GuestReportedEvidence {
         exit_code: Some(101),
         stdout_tail: Some("out".to_owned()),
+        screenshots: vec![
+            shot(ScreenshotSource::GuestOther),
+            shot(ScreenshotSource::HostQmp),
+        ],
         ..GuestReportedEvidence::default()
     };
     let receipt = GantryReceipt::from_lease(&released, GantryExitCode::GuestNonZero, "none", 1_190)
         .with_host_details(
             Some("sha256:abc".to_owned()),
             Some("DesktopReady".to_owned()),
-            screenshots.to_vec(),
+            sources.map(|(source, _)| shot(source)).to_vec(),
             Some("run.diff".into()),
         )
-        .with_guest_reported(guest);
+        .with_guest_reported(guest, &[]);
 
     let value = serde_json::to_value(&receipt)?;
     assert_eq!(
@@ -94,16 +101,47 @@ fn receipt_json_separates_host_facts_from_guest_claims() -> TestResult {
                 "effective_memory_mib": 2048, "effective_vcpus": 2, "egress_mode": "none",
                 "image_digest": "sha256:abc", "desktop_state": "DesktopReady",
                 "started_at_epoch_s": 1_000, "finished_at_epoch_s": 1_190,
-                "screenshots": screenshots_json, "diff_path": "run.diff",
+                "screenshots": [host_shot], "diff_path": "run.diff",
                 "artifact_dir": "/artifacts", "destroyed": true, "kept_until_epoch_s": null
             },
             "guest_reported": {
-                "exit_code": 101, "stdout_tail": "out", "stderr_tail": null, "timed_out": false
+                "exit_code": 101, "stdout_tail": "out", "stderr_tail": null, "timed_out": false,
+                "screenshots": [dxgi, wgc, other, other]
             },
             "permitted_next_actions": []
         })
     );
     assert_eq!(serde_json::from_value::<GantryReceipt>(value)?, receipt);
+    Ok(())
+}
+
+#[test]
+fn receipt_hides_secrets_in_guest_output() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let lease = seed(&LeaseStore::open(tmp.path())?, &json!({}))?;
+    let guest = GuestReportedEvidence {
+        stdout_tail: Some("token=CANARY-1 ok".to_owned()),
+        stderr_tail: Some("bad token CANARY-1".to_owned()),
+        ..GuestReportedEvidence::default()
+    };
+    assert!(!format!("{guest:?} {guest:#?}").contains("CANARY"));
+
+    let receipt = GantryReceipt::from_lease(&lease, GantryExitCode::Ok, "none", NOW)
+        .with_guest_reported(guest, &["", "CANARY-1"]);
+    let encoded = serde_json::to_string(&receipt)?;
+    assert!(encoded.contains("token=[REDACTED] ok"));
+    assert!(encoded.contains("bad token [REDACTED]"));
+    assert!(!format!("{encoded} {receipt:?}").contains("CANARY"));
+
+    for (text, secrets, expected) in [
+        ("plain", &["", "x"][..], "plain"),
+        ("abab", &["ab"], "[REDACTED][REDACTED]"),
+        ("key-long!", &["key", "key-long"], "[REDACTED]!"),
+        ("abcdef", &["abcd", "cdef"], "[REDACTED]"),
+        ("é pässwörd é", &["pässwörd"], "é [REDACTED] é"),
+    ] {
+        assert_eq!(sanitize_guest_output(text, secrets), expected);
+    }
     Ok(())
 }
 
@@ -161,19 +199,23 @@ fn proc_stat_parser_handles_hostile_process_names() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pid_match_requires_a_live_process_with_the_same_start_time() -> TestResult {
+    use gantry_vm::{pid_matches_live_process, read_linux_pid_start_ticks};
+    use std::time::{Duration, Instant};
+
     let (me, ticks) = own_pid()?;
     assert!(pid_matches_live_process(me, Some(ticks)));
-    assert!(pid_matches_live_process(me, None));
+    assert!(!pid_matches_live_process(me, None));
     assert!(!pid_matches_live_process(me, Some(ticks + 1)));
-    assert!(!pid_matches_live_process(u32::MAX, None));
+    assert!(!pid_matches_live_process(u32::MAX, Some(ticks)));
 
     // An exited child stays a zombie until this test reaps it.
-    let mut child = Command::new("true").spawn()?;
+    let mut child = std::process::Command::new("true").spawn()?;
     let stat_path = format!("/proc/{}/stat", child.id());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&stat_path)?.contains(") Z ") {
+    while !fs::read_to_string(&stat_path)?.contains(") Z ") {
         assert!(Instant::now() < deadline, "child never became a zombie");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -185,6 +227,82 @@ fn pid_match_requires_a_live_process_with_the_same_start_time() -> TestResult {
     Ok(())
 }
 
+/// Builds a procfs with a live process 10 (start time 987), a zombie 11, a malformed 12, and a
+/// process 13 whose stat file cannot be read.
+fn fake_proc(root: &Path) -> TestResult {
+    let tail = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987 20";
+    for (pid, stat) in [
+        ("self", String::new()),
+        ("10", format!("10 (qemu) S {tail}")),
+        ("11", format!("11 (qemu) Z {tail}")),
+        ("12", "12 (qemu) S".to_owned()),
+    ] {
+        fs::create_dir_all(root.join(pid))?;
+        fs::write(root.join(pid).join("stat"), stat)?;
+    }
+    // Reading a directory fails for every user, including root.
+    fs::create_dir_all(root.join("13/stat"))?;
+    Ok(())
+}
+
+#[test]
+fn pid_check_separates_absence_mismatch_and_read_errors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fake_proc(tmp.path())?;
+    for (pid, ticks, expected) in [
+        (10, Some(987), PidCheck::Match),
+        (10, Some(1), PidCheck::Mismatch),
+        (10, None, PidCheck::Unverifiable),
+        (11, Some(987), PidCheck::Dead),
+        (12, Some(987), PidCheck::Mismatch),
+        (99, Some(987), PidCheck::Dead),
+    ] {
+        assert_eq!(check_pid(tmp.path(), pid, ticks), expected, "{pid}");
+    }
+    let no_procfs = tmp.path().join("missing");
+    for (root, pid) in [(tmp.path(), 13), (&no_procfs, 10)] {
+        let check = check_pid(root, pid, Some(987));
+        assert!(matches!(check, PidCheck::ProbeError(_)), "{check:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unreadable_process_is_never_marked_for_teardown() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let proc_root = tmp.path().join("proc");
+    fake_proc(&proc_root)?;
+    let store = LeaseStore::open(tmp.path())?.with_proc_root(&proc_root);
+    let live = json!({"state": "running", "pid": 10, "pid_start_ticks": 987});
+    for patch in [
+        json!({"pid": 13}),
+        json!({"aux_pid": 13, "aux_pid_start_ticks": 987}),
+    ] {
+        let mut fields = live.clone();
+        merge(&mut fields, &patch);
+        let unreadable = seed(&store, &fields)?;
+        let unverified = seed(&store, &json!({"pid": 10, "aux_pid": 10}))?;
+        let before = store.list(None)?;
+
+        // Startup fails as a whole, before and after expiry.
+        assert!(store.reconcile_on_startup(NOW).is_err());
+        assert!(store.reconcile_on_startup(9_000).is_err());
+        assert_eq!(store.list(None)?, before);
+
+        // Expiry skips the unreadable lease and still reclaims the other one.
+        let expired = store.mark_expired_for_reconciliation(9_000)?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].lease_id, unverified.lease_id);
+        assert_eq!((expired[0].pid, expired[0].aux_pid), (None, None));
+        assert_eq!(store.get(&unreadable.lease_id)?, Some(unreadable.clone()));
+
+        store.mark_released(&unreadable.lease_id, NOW)?;
+        store.mark_released(&unverified.lease_id, NOW)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn startup_reconciliation_reclaims_only_orphaned_leases() -> TestResult {
     let (me, ticks) = own_pid()?;
@@ -204,7 +322,9 @@ fn startup_reconciliation_reclaims_only_orphaned_leases() -> TestResult {
         ["idle", true, {"idle_timeout_secs": 100}],
         ["dead VMM", true, {"pid": dead}],
         ["reused pid", true, {"pid_start_ticks": ticks + 1}],
-        ["dead helper", true, {"aux_pid": dead}],
+        ["dead helper", true, {"aux_pid": dead, "aux_pid_start_ticks": 1}],
+        ["VMM without start time", true, {"pid_start_ticks": null}],
+        ["helper without start time", true, {"aux_pid": me}],
     ]);
     for case in cases.as_array().ok_or("not a table")? {
         let (name, patch) = (&case[0], &case[2]);
@@ -273,8 +393,7 @@ fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
 fn release_clears_live_pids_and_committed_memory() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let store = LeaseStore::open(tmp.path())?;
-    let (me, ticks) = own_pid()?;
-    let tracked = json!({"state": "running", "pid": me, "pid_start_ticks": ticks});
+    let tracked = json!({"state": "running", "pid": 1, "pid_start_ticks": 2});
     let lease = seed(&store, &tracked)?;
     let released = store.mark_released(&lease.lease_id, 1_200)?;
     assert_eq!(released.state, LeaseState::Released);
@@ -287,7 +406,7 @@ fn release_clears_live_pids_and_committed_memory() -> TestResult {
 fn lock_file_left_by_a_crashed_daemon_does_not_block_startup() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let store = LeaseStore::open(tmp.path())?;
-    std::fs::write(tmp.path().join(".leases.lock"), b"")?;
+    fs::write(tmp.path().join(".leases.lock"), b"")?;
     assert_eq!(store.reconcile_on_startup(NOW)?, []);
     Ok(())
 }
@@ -359,7 +478,28 @@ fn run_spec_defaults_roundtrip_and_redact_secrets() -> TestResult {
     assert!(debug.contains("API_TOKEN"));
     assert!(!debug.contains("hunter2"));
 
-    assert!(spec(&json!({"ttl_sec": 60})).is_err());
+    Ok(())
+}
+
+#[test]
+fn run_spec_rejects_misspelled_fields_at_every_level() -> TestResult {
+    let mut boot = linux_boot();
+    merge(&mut boot, &json!({"extra_cmdlin": "quiet"}));
+    let cases = json!([
+        ["ttl_sec", {"ttl_sec": 60}],
+        ["extra_cmdlin", {"os": "linux", "template": null, "boot": boot}],
+        ["service", {"network": {"mode": "mediated", "vsock_cid": 3, "services": [], "service": []}}],
+        ["tap_devic", {"network": {"mode": "filtered", "tap_device": "tap0", "tap_devic": "tap1",
+            "guest_ip": "169.254.100.2", "host_ip": "169.254.100.1", "allow_host_dns": false}}],
+        ["heigth", {"display": {"kind": "virtual-console", "width": 1, "height": 1, "heigth": 1}}],
+        ["timeout_sec", {"steps": [{"kind": "exec", "argv": ["a"], "timeout_secs": 1, "timeout_sec": 1}]}],
+    ]);
+    for case in cases.as_array().ok_or("not a table")? {
+        let field = case[0].as_str().ok_or("not a string")?;
+        let error = spec(&case[1]).err().ok_or("accepted a misspelled field")?;
+        let expected = format!("unknown field `{field}`");
+        assert!(error.to_string().contains(&expected), "{error}");
+    }
     Ok(())
 }
 
@@ -372,11 +512,13 @@ fn run_spec_accepts_only_boot_kinds_that_support_the_os() -> TestResult {
     ] {
         for os in ["linux", "windows", "mac-os"] {
             let run = spec(&json!({"os": os, "template": null, "boot": boot}))?;
-            assert_eq!(
-                run.validate().is_ok(),
-                supported.contains(&os),
-                "{os} {boot}"
-            );
+            let result = run.validate();
+            assert_eq!(result.is_ok(), supported.contains(&os), "{os} {boot}");
+            if let Err(error) = result {
+                let kind = boot["kind"].as_str().ok_or("no kind")?;
+                let named = format!("`{kind}` does not support os {:?}", run.os);
+                assert!(error.to_string().contains(&named), "{error}");
+            }
         }
     }
     Ok(())
@@ -389,7 +531,9 @@ fn run_spec_rejects_each_invalid_field() -> TestResult {
         json!({"mode": "filtered", "tap_device": tap, "guest_ip": "169.254.100.2",
             "host_ip": "169.254.100.1", "cache_proxy_port": null, "allow_host_dns": false})
     };
-    spec(&json!({"network": filtered("gantry0")}))?.validate()?;
+    let mut no_port = filtered("gantry0");
+    spec(&json!({"network": no_port}))?.validate()?;
+    merge(&mut no_port, &json!({"cache_proxy_port": 0}));
     let cases = json!([
         ["schema must be", {"schema": "gantry.run/v2"}],
         ["owner must not be empty", {"owner": " "}],
@@ -408,6 +552,7 @@ fn run_spec_rejects_each_invalid_field() -> TestResult {
         ["tap_device", {"network": filtered("")}],
         ["tap_device", {"network": filtered("tap0,script=/x")}],
         ["tap_device", {"network": filtered("sixteen-chars-xx")}],
+        ["cache_proxy_port", {"network": no_port}],
         ["steps must not be empty", {"steps": []}],
         ["steps[0]: argv", {"steps": [{"kind": "exec", "argv": [], "timeout_secs": 1}]}],
         ["steps[0]: argv", {"steps": [{"kind": "exec", "argv": [""], "timeout_secs": 1}]}],

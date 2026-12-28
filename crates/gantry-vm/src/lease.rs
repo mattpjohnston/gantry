@@ -1,4 +1,6 @@
+use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -86,10 +88,11 @@ pub struct LeaseRecord {
     pub runtime_dir: PathBuf,
     pub pid: Option<u32>,
     pub aux_pid: Option<u32>,
-    /// Start time of `pid` in clock ticks since boot. Detects a reused PID.
+    /// Start time of `pid` in clock ticks since boot. Record it with `pid`: teardown forgets a
+    /// PID that has no start time, and its process keeps running.
     #[serde(default)]
     pub pid_start_ticks: Option<u64>,
-    /// Start time of `aux_pid` in clock ticks since boot.
+    /// Start time of `aux_pid` in clock ticks since boot. Same rule as `pid_start_ticks`.
     #[serde(default)]
     pub aux_pid_start_ticks: Option<u64>,
     /// Host directory holding artifacts exported from this lease.
@@ -130,22 +133,32 @@ impl LeaseRecord {
         }
     }
 
-    fn has_live_processes(&self) -> bool {
-        self.pid
-            .is_some_and(|pid| pid_matches_live_process(pid, self.pid_start_ticks))
-            && self
-                .aux_pid
-                .is_none_or(|pid| pid_matches_live_process(pid, self.aux_pid_start_ticks))
-    }
-
-    /// Moves the lease to `Destroying` and forgets PIDs that no longer belong to it, so teardown
-    /// does not signal an unrelated process.
-    fn begin_teardown(&mut self) {
-        self.state = LeaseState::Destroying;
-        if can_read_proc_stat() {
-            forget_dead_pid(&mut self.pid, &mut self.pid_start_ticks);
-            forget_dead_pid(&mut self.aux_pid, &mut self.aux_pid_start_ticks);
-        }
+    /// Returns this lease in state `Destroying`, holding only PIDs proven to belong to it, so
+    /// teardown does not signal an unrelated process.
+    ///
+    /// Fails if a PID cannot be checked, because its VM may still be running.
+    fn for_teardown(&self, proc_root: &Path) -> Result<Self, VmError> {
+        let verify = |pid: Option<u32>, start_ticks| match pid {
+            None => Ok(None),
+            Some(pid) => match check_pid(proc_root, pid, start_ticks) {
+                PidCheck::Match => Ok(Some(pid)),
+                PidCheck::Dead | PidCheck::Mismatch | PidCheck::Unverifiable => Ok(None),
+                PidCheck::ProbeError(reason) => Err(VmError::MissingCapability(format!(
+                    "cannot check pid {pid} of lease `{}`: {reason}",
+                    self.lease_id
+                ))),
+            },
+        };
+        let pid = verify(self.pid, self.pid_start_ticks)?;
+        let aux_pid = verify(self.aux_pid, self.aux_pid_start_ticks)?;
+        Ok(Self {
+            state: LeaseState::Destroying,
+            pid,
+            aux_pid,
+            pid_start_ticks: self.pid_start_ticks.filter(|_| pid.is_some()),
+            aux_pid_start_ticks: self.aux_pid_start_ticks.filter(|_| aux_pid.is_some()),
+            ..self.clone()
+        })
     }
 
     fn ensure_active(&self, action: &str) -> Result<(), VmError> {
@@ -188,6 +201,13 @@ pub enum ScreenshotSource {
     GuestOther,
 }
 
+impl ScreenshotSource {
+    /// Returns `true` if the host captured the frame without help from the guest.
+    pub const fn is_host(self) -> bool {
+        matches!(self, Self::HostQmp)
+    }
+}
+
 /// A screenshot file saved on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenshotEvidence {
@@ -208,6 +228,7 @@ pub struct HostObservedEvidence {
     pub started_at_epoch_s: u64,
     pub finished_at_epoch_s: u64,
     pub desktop_state: Option<String>,
+    /// Host captures only. Guest captures belong in [`GuestReportedEvidence::screenshots`].
     pub screenshots: Vec<ScreenshotEvidence>,
     pub diff_path: Option<PathBuf>,
     pub artifact_dir: Option<PathBuf>,
@@ -216,12 +237,61 @@ pub struct HostObservedEvidence {
 }
 
 /// Claims made by the guest. A compromised guest can forge every field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` prints only the length of each output tail. Serializing includes the text, so attach
+/// this through [`GantryReceipt::with_guest_reported`], which redacts secrets.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestReportedEvidence {
     pub exit_code: Option<i32>,
     pub stdout_tail: Option<String>,
     pub stderr_tail: Option<String>,
     pub timed_out: bool,
+    /// Frames captured inside the guest.
+    pub screenshots: Vec<ScreenshotEvidence>,
+}
+
+impl fmt::Debug for GuestReportedEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |tail: &Option<String>| {
+            tail.as_ref()
+                .map(|text| format!("<redacted, {} bytes>", text.len()))
+        };
+        f.debug_struct("GuestReportedEvidence")
+            .field("exit_code", &self.exit_code)
+            .field("stdout_tail", &redact(&self.stdout_tail))
+            .field("stderr_tail", &redact(&self.stderr_tail))
+            .field("timed_out", &self.timed_out)
+            .field("screenshots", &self.screenshots)
+            .finish()
+    }
+}
+
+/// Replaces every non-empty value from `secret_values` in `text` with `[REDACTED]`.
+///
+/// Matches exact text only. Redact the full output before cutting a tail from it, because half a
+/// secret does not match. An encoded secret, such as base64, does not match either.
+pub fn sanitize_guest_output(text: &str, secret_values: &[&str]) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for secret in secret_values.iter().filter(|secret| !secret.is_empty()) {
+        for start in 0..text.len() {
+            if text.as_bytes()[start..].starts_with(secret.as_bytes()) {
+                spans.push((start, start + secret.len()));
+            }
+        }
+    }
+    // Overlapping matches share one marker, so no part of either secret is left behind.
+    spans.sort_unstable();
+    let mut clean = String::with_capacity(text.len());
+    let mut done = 0;
+    for (start, end) in spans {
+        if start >= done {
+            clean.push_str(&text[done..start]);
+            clean.push_str("[REDACTED]");
+        }
+        done = done.max(end);
+    }
+    clean.push_str(&text[done..]);
+    clean
 }
 
 /// Run receipt that keeps host observations apart from untrusted guest claims.
@@ -285,13 +355,35 @@ impl GantryReceipt {
     }
 
     /// Attaches what the guest claimed. Leaves the host outcome unchanged.
+    ///
+    /// Pass every workload `secret_env` value in `secret_values`. They are removed from both
+    /// output tails by [`sanitize_guest_output`].
+    ///
+    /// Drops screenshots labelled as host captures, because a guest cannot vouch for one.
     #[must_use]
-    pub fn with_guest_reported(mut self, guest: GuestReportedEvidence) -> Self {
+    pub fn with_guest_reported(
+        mut self,
+        mut guest: GuestReportedEvidence,
+        secret_values: &[&str],
+    ) -> Self {
+        for tail in [&mut guest.stdout_tail, &mut guest.stderr_tail] {
+            *tail = tail
+                .take()
+                .map(|text| sanitize_guest_output(&text, secret_values));
+        }
+        guest.screenshots.retain(|shot| !shot.source.is_host());
+        // Keep guest screenshots already added by `with_host_details`.
+        guest
+            .screenshots
+            .splice(0..0, self.guest_reported.screenshots);
         self.guest_reported = guest;
         self
     }
 
-    /// Attaches the optional facts the host collected during the run.
+    /// Attaches the optional details the host collected during the run.
+    ///
+    /// Sorts `screenshots` by source: host captures go to `host_observed` and guest captures to
+    /// `guest_reported`.
     #[must_use]
     pub fn with_host_details(
         mut self,
@@ -300,10 +392,14 @@ impl GantryReceipt {
         screenshots: Vec<ScreenshotEvidence>,
         diff_path: Option<PathBuf>,
     ) -> Self {
+        let (host, guest): (Vec<_>, Vec<_>) = screenshots
+            .into_iter()
+            .partition(|shot| shot.source.is_host());
         self.host_observed.image_digest = image_digest;
         self.host_observed.desktop_state = desktop_state;
-        self.host_observed.screenshots = screenshots;
+        self.host_observed.screenshots = host;
         self.host_observed.diff_path = diff_path;
+        self.guest_reported.screenshots.extend(guest);
         self
     }
 
@@ -332,10 +428,14 @@ fn next_actions(state: LeaseState, retryable: bool) -> Vec<String> {
         .collect()
 }
 
-/// Filesystem-backed durable lease ledger with atomic lockfile and write-and-rename persistence.
+/// Durable lease ledger on the filesystem.
+///
+/// Writers hold an advisory `flock` on a lock file that is never deleted. Each record is replaced
+/// by write and rename.
 #[derive(Debug, Clone)]
 pub struct LeaseStore {
     root_dir: PathBuf,
+    proc_root: PathBuf,
 }
 
 impl LeaseStore {
@@ -350,7 +450,17 @@ impl LeaseStore {
             op: "create_dir_all(runtime)",
             source,
         })?;
-        Ok(Self { root_dir })
+        Ok(Self {
+            root_dir,
+            proc_root: PathBuf::from("/proc"),
+        })
+    }
+
+    /// Checks PIDs against a procfs mounted somewhere other than `/proc`.
+    #[must_use]
+    pub fn with_proc_root(mut self, proc_root: impl Into<PathBuf>) -> Self {
+        self.proc_root = proc_root.into();
+        self
     }
 
     /// Creates a new lease or returns the existing non-terminal lease matching `(owner, idempotency_key)`.
@@ -574,51 +684,55 @@ impl LeaseStore {
     /// | `Released` | never |
     /// | `KeptForForensics` | its retention has ended |
     /// | `Destroying` | always, because the earlier teardown did not finish |
-    /// | any other | it has expired, it has no `pid`, or its `pid` or `aux_pid` is not the live process it recorded |
+    /// | any other | it has expired, it has no `pid`, or its `pid` or `aux_pid` is not a verified live process |
     ///
     /// The no-`pid` rule covers `Reserved` and `Preparing` leases whose daemon crashed before
-    /// boot. Returned leases keep only PIDs that still match a live process.
+    /// boot. Returned leases hold only PIDs that [`check_pid`] reports as [`PidCheck::Match`].
     ///
-    /// Fails without changing any lease if `/proc` is unavailable, because every VM would look
-    /// dead.
+    /// Returns an error and changes no lease if any PID it needs to check gives
+    /// [`PidCheck::ProbeError`]. Do not start the daemon in that case, because a VM may be
+    /// running that it cannot account for.
     pub fn reconcile_on_startup(&self, now_epoch_s: u64) -> Result<Vec<LeaseRecord>, VmError> {
-        if !can_read_proc_stat() {
-            return Err(VmError::MissingCapability(
-                "startup reconciliation needs Linux /proc".to_owned(),
-            ));
-        }
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let mut orphaned = Vec::new();
-        for mut lease in self.list_unlocked(None)? {
-            let reclaim = match lease.state {
-                LeaseState::Released => false,
-                LeaseState::KeptForForensics => lease.is_expired_at(now_epoch_s),
-                LeaseState::Destroying => true,
-                _ => lease.is_expired_at(now_epoch_s) || !lease.has_live_processes(),
-            };
-            if reclaim {
-                lease.begin_teardown();
-                self.save_unlocked(&lease)?;
-                orphaned.push(lease);
+        for lease in self.list_unlocked(None)? {
+            let expired = lease.is_expired_at(now_epoch_s);
+            if lease.state.is_terminal() && !expired {
+                continue;
             }
+            let teardown = lease.for_teardown(&self.proc_root)?;
+            let alive = teardown.pid.is_some() && teardown.aux_pid == lease.aux_pid;
+            if expired || !alive || lease.state == LeaseState::Destroying {
+                orphaned.push(teardown);
+            }
+        }
+        // Save only after every check succeeded.
+        for lease in &orphaned {
+            self.save_unlocked(lease)?;
         }
         Ok(orphaned)
     }
 
-    /// Moves every expired lease to [`LeaseState::Destroying`] for host teardown and returns them.
+    /// Moves expired leases to [`LeaseState::Destroying`] for host teardown and returns them.
     ///
     /// Covers the hard TTL, the idle timer, and the end of `KeptForForensics` retention.
+    /// Returned leases hold only verified PIDs, as in [`Self::reconcile_on_startup`].
+    ///
+    /// Skips a lease if checking its PIDs gives [`PidCheck::ProbeError`], so that one unreadable
+    /// process does not block the others. That lease is unchanged, and the next call tries again.
     pub fn mark_expired_for_reconciliation(
         &self,
         now_epoch_s: u64,
     ) -> Result<Vec<LeaseRecord>, VmError> {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let mut expired = Vec::new();
-        for mut lease in self.list_unlocked(None)? {
-            if lease.state != LeaseState::Destroying && lease.is_expired_at(now_epoch_s) {
-                lease.begin_teardown();
-                self.save_unlocked(&lease)?;
-                expired.push(lease);
+        for lease in self.list_unlocked(None)? {
+            if lease.state == LeaseState::Destroying || !lease.is_expired_at(now_epoch_s) {
+                continue;
+            }
+            if let Ok(teardown) = lease.for_teardown(&self.proc_root) {
+                self.save_unlocked(&teardown)?;
+                expired.push(teardown);
             }
         }
         Ok(expired)
@@ -687,11 +801,58 @@ pub fn check_owner_permission(lease: &LeaseRecord, caller_owner: &str) -> Result
     Ok(())
 }
 
+/// Result of checking a recorded PID against the process that now has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PidCheck {
+    /// The process is running and started at the recorded time. Only this result permits a signal.
+    Match,
+    /// No such process, or it has exited and is a zombie.
+    Dead,
+    /// Another process has the PID, or its stat line is malformed.
+    Mismatch,
+    /// No start time was recorded, so ownership cannot be proven.
+    Unverifiable,
+    /// The process could not be read. It may still be running.
+    ProbeError(String),
+}
+
+/// Checks `pid` against the start time recorded for it, using the procfs at `proc_root`.
+pub fn check_pid(proc_root: &Path, pid: u32, expected_start_ticks: Option<u64>) -> PidCheck {
+    const ESRCH: i32 = 3;
+    let Some(expected) = expected_start_ticks else {
+        return PidCheck::Unverifiable;
+    };
+    let stat_line = match read_proc_stat(proc_root, pid) {
+        Ok(stat_line) => stat_line,
+        // Without procfs every PID looks absent.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return if proc_root.join("self/stat").exists() {
+                PidCheck::Dead
+            } else {
+                PidCheck::ProbeError(format!("no procfs at {}", proc_root.display()))
+            };
+        }
+        // The process exited between open and read.
+        Err(err) if err.raw_os_error() == Some(ESRCH) => return PidCheck::Dead,
+        Err(err) => return PidCheck::ProbeError(err.to_string()),
+    };
+    match parse_proc_stat(&stat_line) {
+        Some(("Z" | "X" | "x", _)) => PidCheck::Dead,
+        Some((_, start_ticks)) if start_ticks == expected => PidCheck::Match,
+        _ => PidCheck::Mismatch,
+    }
+}
+
+/// Returns `true` only if [`check_pid`] on `/proc` gives [`PidCheck::Match`].
+pub fn pid_matches_live_process(pid: u32, expected_start_ticks: Option<u64>) -> bool {
+    check_pid(Path::new("/proc"), pid, expected_start_ticks) == PidCheck::Match
+}
+
 /// Reads the start time of `pid`, in clock ticks since boot, from `/proc/<pid>/stat`.
 ///
-/// Returns `None` if the process does not exist or the host has no Linux `/proc`.
+/// Returns `None` if the process does not exist or cannot be read.
 pub fn read_linux_pid_start_ticks(pid: u32) -> Option<u64> {
-    parse_proc_stat_start_ticks(&read_proc_stat(pid)?)
+    parse_proc_stat_start_ticks(&read_proc_stat(Path::new("/proc"), pid).ok()?)
 }
 
 /// Parses `starttime` (field 22) from a `/proc/<pid>/stat` line.
@@ -699,35 +860,10 @@ pub fn parse_proc_stat_start_ticks(stat_line: &str) -> Option<u64> {
     parse_proc_stat(stat_line).map(|(_, start_ticks)| start_ticks)
 }
 
-/// Returns `true` if `pid` is running and, when `expected_start_ticks` is set, started at that time.
-///
-/// Zombie and dead processes do not match. Without `expected_start_ticks` a reused PID cannot be
-/// detected. Always returns `false` on hosts without Linux `/proc`.
-pub fn pid_matches_live_process(pid: u32, expected_start_ticks: Option<u64>) -> bool {
-    let Some(stat_line) = read_proc_stat(pid) else {
-        return false;
-    };
-    parse_proc_stat(&stat_line).is_some_and(|(state, start_ticks)| {
-        !matches!(state, "Z" | "X" | "x")
-            && expected_start_ticks.is_none_or(|expected| expected == start_ticks)
-    })
-}
-
-fn forget_dead_pid(pid: &mut Option<u32>, start_ticks: &mut Option<u64>) {
-    if pid.is_some_and(|pid| !pid_matches_live_process(pid, *start_ticks)) {
-        *pid = None;
-        *start_ticks = None;
-    }
-}
-
-fn can_read_proc_stat() -> bool {
-    read_linux_pid_start_ticks(std::process::id()).is_some()
-}
-
-fn read_proc_stat(pid: u32) -> Option<String> {
+fn read_proc_stat(proc_root: &Path, pid: u32) -> io::Result<String> {
     // A process name can hold any bytes, so do not require UTF-8.
-    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    Some(String::from_utf8_lossy(&raw).into_owned())
+    let raw = fs::read(proc_root.join(pid.to_string()).join("stat"))?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Returns the state (field 3) and start time (field 22).

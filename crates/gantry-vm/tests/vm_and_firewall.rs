@@ -297,10 +297,13 @@ fn lease_store_enforces_idempotency_ttl_reconciliation_and_receipts() -> TestRes
 
     let receipt =
         GantryReceipt::from_lease(&expired[0], GantryExitCode::GuestNonZero, "none", 2_200)
-            .with_guest_reported(GuestReportedEvidence {
-                exit_code: Some(101),
-                ..GuestReportedEvidence::default()
-            });
+            .with_guest_reported(
+                GuestReportedEvidence {
+                    exit_code: Some(101),
+                    ..GuestReportedEvidence::default()
+                },
+                &[],
+            );
     assert_eq!(receipt.schema, GantryReceipt::SCHEMA_V1);
     assert_eq!(receipt.exit_code, 1);
     assert_eq!(receipt.guest_reported.exit_code, Some(101));
