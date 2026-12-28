@@ -5,7 +5,7 @@ use gantry_guest_protocol::{
 };
 use std::{collections::BTreeMap, error::Error, time::Duration};
 use tokio::{
-    io::{DuplexStream, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
     time::timeout,
 };
 
@@ -76,6 +76,18 @@ async fn reversed_replies_match_their_callers() -> Result {
     Ok(())
 }
 
+fn exec_start() -> Request {
+    Request::ExecStart {
+        argv: vec!["cat".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        secret_env: SecretEnv::default(),
+        timeout_ms: 100,
+        session: ExecSession::Headless,
+        max_output_bytes: 100,
+    }
+}
+
 #[tokio::test]
 async fn exec_immediate_output_cancel_and_terminal_status() -> Result {
     let (io, mut peer) = duplex(4096);
@@ -112,17 +124,8 @@ async fn exec_immediate_output_cancel_and_terminal_status() -> Result {
         reply(&mut peer, id, exit.clone()).await
     };
     let host = async {
-        let body = Request::ExecStart {
-            argv: vec!["cat".into()],
-            cwd: None,
-            env: BTreeMap::new(),
-            secret_env: SecretEnv::default(),
-            timeout_ms: 100,
-            session: ExecSession::Headless,
-            max_output_bytes: 100,
-        };
         let mut handle = client
-            .call(body, LIMIT)
+            .call(exec_start(), LIMIT)
             .await?
             .stream
             .ok_or("missing exec")?;
@@ -524,5 +527,121 @@ async fn last_handle_flushes_cancel_with_guest_data_in_flight() -> Result {
         timeout(LIMIT, request(&mut peer)).await??.body,
         Request::ExecCancel { stream_id: 5 }
     );
+    Ok(())
+}
+
+async fn flood_starts(peer: &mut DuplexStream, id: u64) -> Result {
+    let frame = Frame::control(&RpcResponse {
+        id,
+        body: Response::ExecStarted {
+            stream_id: 7,
+            initial_window: 1,
+        },
+    })?;
+    // Keep the peer's read side idle until the host closes the connection.
+    for _ in 0..128 {
+        match write_frame(peer, &frame).await {
+            Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Ok(());
+            }
+            result => result?,
+        }
+    }
+    Err("host accepted repeated start replies".into())
+}
+
+#[tokio::test]
+async fn never_issued_start_closes_without_cancel() -> Result {
+    let (io, mut peer) = duplex(256);
+    let client = GuestClient::new(io);
+    timeout(LIMIT, flood_starts(&mut peer, 999_999)).await??;
+    assert!(matches!(
+        client.call(Request::Ping, LIMIT).await,
+        Err(ProtocolError::Invalid)
+    ));
+    assert!(matches!(
+        read_frame(&mut peer).await,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_late_start_cancels_once_then_closes() -> Result {
+    let (io, mut peer) = duplex(256);
+    let client = GuestClient::new(io);
+    assert!(matches!(
+        client.call(exec_start(), Duration::from_millis(20)).await,
+        Err(ProtocolError::Timeout)
+    ));
+    let id = timeout(LIMIT, request(&mut peer)).await??.id;
+    timeout(LIMIT, flood_starts(&mut peer, id)).await??;
+    assert!(matches!(
+        client.call(Request::Ping, LIMIT).await,
+        Err(ProtocolError::Invalid)
+    ));
+    assert_eq!(
+        request(&mut peer).await?.body,
+        Request::ExecCancel { stream_id: 7 }
+    );
+    assert!(matches!(
+        read_frame(&mut peer).await,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_client_drop_bounds_blocked_writer_drain() -> Result {
+    let (read, _to_host) = duplex(1);
+    let (write, mut peer) = duplex(1);
+    let client = GuestClient::new(tokio::io::join(read, write));
+    // Observe the writer starting a frame, then leave it blocked mid-header.
+    tokio::select! {
+        result = client.call(Request::Ping, LIMIT) => return Err(format!("unexpected {result:?}").into()),
+        byte = peer.read_u8() => assert_eq!(byte?, b'G'),
+    }
+    // The unused reverse direction stays full until the transport drops.
+    peer.write_u8(0).await?;
+    drop(client);
+    let error = timeout(Duration::from_millis(500), peer.write_u8(0)).await?;
+    assert!(matches!(error, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_cancel_queue_fails_pending_call() -> Result {
+    let (io, mut peer) = duplex(1);
+    let client = GuestClient::new(io);
+    // Abandon distinct starts after transmission. One cancel can stall
+    // mid-write, 32 can queue, and the next must fail the connection.
+    let mut starts = Vec::new();
+    for stream_id in 1..=34 {
+        tokio::select! {
+            _ = client.call(exec_start(), LIMIT) => return Err("start completed without reply".into()),
+            call = request(&mut peer) => starts.push((call?.id, stream_id)),
+        }
+    }
+    let server = async {
+        assert_eq!(request(&mut peer).await?.body, Request::Ping);
+        for (id, stream_id) in starts {
+            reply(
+                &mut peer,
+                id,
+                Response::ExecStarted {
+                    stream_id,
+                    initial_window: 1,
+                },
+            )
+            .await?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(server, client.call(Request::Ping, LIMIT))
+    })
+    .await?;
+    done?;
+    assert!(matches!(result, Err(ProtocolError::Invalid)));
     Ok(())
 }

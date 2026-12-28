@@ -19,11 +19,17 @@ use tokio::{io::split, time::timeout};
 
 pub const RECEIVE_WINDOW: u32 = 32 * 1024;
 const MAX_ACTIVE: usize = 16;
+const MAX_PENDING: usize = MAX_ACTIVE * 4;
+const MAX_PENDING_CANCELS: usize = MAX_ACTIVE * 2;
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 type Result<T> = std::result::Result<T, ProtocolError>;
-type Call = (bool, oneshot::Sender<Result<Reply>>);
+type Call = (bool, oneshot::Sender<Reply>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pending {
+    cancels: mpsc::Sender<RpcRequest>,
+    // Dropping pending state wakes the driver even during a blocked write.
+    _shutdown: oneshot::Sender<()>,
     calls: HashMap<u64, Call>,
     routes: HashMap<u32, Route>,
 }
@@ -34,7 +40,6 @@ pub struct GuestClient(Arc<Connection>);
 #[derive(Debug)]
 struct Connection {
     out: mpsc::Sender<Frame>,
-    cancels: mpsc::UnboundedSender<RpcRequest>,
     next: AtomicU64,
     pending: Mutex<Option<Pending>>,
     failure: OnceLock<ProtocolError>,
@@ -97,7 +102,10 @@ impl Drop for Stream {
                 .is_some_and(|r| r.request == self.request)
         {
             pending.routes.remove(&self.id);
-            self.client.enqueue_cancel(self.id);
+            if let Err(error) = self.client.enqueue_cancel(pending, self.id) {
+                let _ = self.client.0.failure.set(error);
+                *guard = None;
+            }
         }
     }
 }
@@ -197,12 +205,17 @@ impl Drop for Route {
 impl GuestClient {
     pub fn new(io: impl AsyncIo + 'static) -> Self {
         let (out, mut queue) = mpsc::channel(8);
-        let (cancels, mut cancel_queue) = mpsc::unbounded_channel();
+        let (cancels, mut cancel_queue) = mpsc::channel(MAX_PENDING_CANCELS);
+        let (shutdown, mut stopped) = oneshot::channel();
         let client = Self(Arc::new(Connection {
             out,
-            cancels,
             next: AtomicU64::new(1),
-            pending: Mutex::new(Some(Pending::default())),
+            pending: Mutex::new(Some(Pending {
+                calls: HashMap::new(),
+                routes: HashMap::new(),
+                cancels,
+                _shutdown: shutdown,
+            })),
             failure: OnceLock::new(),
         }));
         let weak = Arc::downgrade(&client.0);
@@ -210,10 +223,13 @@ impl GuestClient {
             let (mut reader, mut writer) = split(io);
             let read = async {
                 loop {
-                    let frame = read_frame(&mut reader).await?;
+                    let frame = tokio::select! {
+                        biased;
+                        _ = &mut stopped => return Ok(()),
+                        frame = read_frame(&mut reader) => frame?,
+                    };
                     let Some(client) = weak.upgrade() else {
-                        // Let the writer drain the last handle's queued cancel.
-                        return std::future::pending::<Result<()>>().await;
+                        return Ok(());
                     };
                     Self(client).dispatch(frame)?;
                 }
@@ -222,26 +238,41 @@ impl GuestClient {
                 loop {
                     let frame = tokio::select! {
                         biased;
-                        Some(cancel) = cancel_queue.recv() => Frame::control(&cancel)?,
+                        cancel = cancel_queue.recv() => match cancel {
+                            Some(cancel) => Frame::control(&cancel)?,
+                            None => return Ok(()),
+                        },
                         Some(frame) = queue.recv() => frame,
-                        else => return Ok(()),
                     };
                     write_frame(&mut writer, &frame).await?;
                 }
             };
             tokio::pin!(read);
-            let (result, write_failed) = tokio::select! {
-                result = &mut read => (result, false),
-                result = write => (result, true),
+            let result: Result<()> = {
+                tokio::pin!(write);
+                tokio::select! {
+                    result = &mut read => {
+                        if let Some(client) = weak.upgrade() {
+                            if let Err(error) = result {
+                                let _ = client.failure.set(error);
+                            }
+                            if let Ok(mut pending) = client.pending.lock() {
+                                *pending = None;
+                            }
+                        }
+                        // Only queued cancels remain eligible after pending drops.
+                        let _ = timeout(DRAIN_TIMEOUT, write).await;
+                        return;
+                    }
+                    result = &mut write => result,
+                }
             };
             if let Some(client) = weak.upgrade() {
                 if let Err(error) = result {
                     let _ = client.failure.set(error);
-                }
-                if write_failed {
                     // A peer can close its input while the final reply is in flight.
                     queue.close();
-                    let _ = timeout(Duration::from_millis(250), read).await;
+                    let _ = timeout(DRAIN_TIMEOUT, read).await;
                 }
                 if let Ok(mut pending) = client.pending.lock() {
                     *pending = None;
@@ -263,10 +294,13 @@ impl GuestClient {
         self.0.pending.lock().map_err(|_| Disconnected)
     }
 
-    fn enqueue_cancel(&self, stream_id: u32) {
+    fn enqueue_cancel(&self, pending: &Pending, stream_id: u32) -> Result<()> {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let body = AgentRequest::ExecCancel { stream_id };
-        let _ = self.0.cancels.send(RpcRequest { id, body });
+        pending
+            .cancels
+            .try_send(RpcRequest { id, body })
+            .map_err(|_| Invalid)
     }
 
     pub async fn call(&self, body: AgentRequest, limit: Duration) -> Result<Reply> {
@@ -285,16 +319,22 @@ impl GuestClient {
             let (tx, rx) = oneshot::channel();
             {
                 let mut guard = self.pending()?;
-                let Pending { calls, routes } = guard.as_mut().ok_or_else(|| self.failure())?;
-                calls.retain(|_, (_, call)| !call.is_closed());
-                let reserved = calls.values().filter(|(opens, _)| *opens).count();
-                if calls.len() >= MAX_ACTIVE || (start && routes.len() + reserved >= MAX_ACTIVE) {
+                let Pending { calls, routes, .. } = guard.as_mut().ok_or_else(|| self.failure())?;
+                // Retain abandoned starts until their one reply, without
+                // reserving a live stream slot for a caller that has gone.
+                calls.retain(|_, (opens, call)| *opens || !call.is_closed());
+                let live = calls.values().filter(|(_, call)| !call.is_closed());
+                let reserved = live.clone().filter(|(opens, _)| *opens).count();
+                if calls.len() >= MAX_PENDING
+                    || live.count() >= MAX_ACTIVE
+                    || (start && routes.len() + reserved >= MAX_ACTIVE)
+                {
                     return Err(ProtocolError::Busy);
                 }
                 calls.insert(id, (start, tx));
             }
             slot.send(frame);
-            rx.await.map_err(|_| self.failure())?
+            rx.await.map_err(|_| self.failure())
         })
         .await
         .map_err(|_| ProtocolError::Timeout)?
@@ -302,8 +342,9 @@ impl GuestClient {
 
     fn dispatch(&self, frame: Frame) -> Result<()> {
         let mut guard = self.pending()?;
-        let Pending { calls, routes } = guard.as_mut().ok_or_else(|| self.failure())?;
+        let pending = guard.as_mut().ok_or_else(|| self.failure())?;
         if frame.kind != FrameKind::Control {
+            let routes = &mut pending.routes;
             let id = frame.stream_id;
             let Some(route) = routes.get(&id) else {
                 return Ok(());
@@ -332,14 +373,14 @@ impl GuestClient {
         }
         let RpcResponse { id, body } =
             serde_json::from_slice(&frame.payload).map_err(|_| Invalid)?;
-        let caller = calls.remove(&id).filter(|(_, call)| !call.is_closed());
-        let stream = self.open(routes, id, &body, caller.as_ref());
-        if let Some((_, call)) = caller {
+        let stream = self.open(pending, id, &body)?;
+        if let Some((_, call)) = pending.calls.remove(&id) {
             // A failed handoff drops the handle, which locks pending to cancel.
             drop(guard);
-            let _ = call.send(stream.map(|stream| Reply { body, stream }));
+            let _ = call.send(Reply { body, stream });
             return Ok(());
         }
+        let routes = &mut pending.routes;
         let stream_id = match body {
             AgentResponse::ExecExit { stream_id, .. }
             | AgentResponse::CopyDone { stream_id, .. } => Some(stream_id),
@@ -359,10 +400,9 @@ impl GuestClient {
 
     fn open(
         &self,
-        routes: &mut HashMap<u32, Route>,
+        pending: &mut Pending,
         request: u64,
         body: &AgentResponse,
-        caller: Option<&Call>,
     ) -> Result<Option<ExecHandle>> {
         use AgentResponse::{CopyAccepted, ExecStarted, ScreenshotReply, TcpForwardStarted};
         use FrameKind::{CopyData, ExecStdin, ExecStdout, StreamData};
@@ -382,14 +422,17 @@ impl GuestClient {
             ScreenshotReply { stream_id, .. } => (stream_id, 0, None, CopyData),
             _ => return Ok(None),
         };
-        if id == 0 || matches!(caller, Some((false, _))) {
-            return Err(Invalid);
-        }
-        let Entry::Vacant(slot) = routes.entry(id) else {
+        let Some((true, call)) = pending.calls.get(&request) else {
             return Err(Invalid);
         };
-        if caller.is_none() {
-            self.enqueue_cancel(id);
+        if id == 0 {
+            return Err(Invalid);
+        }
+        let Entry::Vacant(slot) = pending.routes.entry(id) else {
+            return Err(Invalid);
+        };
+        if call.is_closed() {
+            self.enqueue_cancel(pending, id)?;
             return Ok(None);
         }
         // Even one-byte chunks fit, plus one terminal event. Never await a slow
