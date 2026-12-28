@@ -772,8 +772,8 @@ async fn failed_boot_reports_a_marker_that_it_cannot_restore() -> TestResult {
 
 /// A swtpm that makes the next marker write fail for as long as it runs. Once it is recorded in the
 /// marker, it saves a copy as `<binary>.marker` and becomes the `sleeper` beside it, run from
-/// `.instance.json.tmp`: a running program cannot be opened for writing. Its socket appears only
-/// after that. Errors go to `<binary>.err`, including those of `sleeper`.
+/// `.instance.json.tmp`: a running program cannot be opened for writing. `sleeper` then moves the
+/// socket into place. Errors go to `<binary>.err`, including those of `sleeper`.
 const MARKER_BLOCKING_SWTPM: &str = r#"#!/usr/bin/env python3
 import json, os, re, shutil, signal, socket, sys, time
 os.dup2(os.open(sys.argv[0] + ".err", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), 2)
@@ -793,26 +793,23 @@ s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(path + ".tmp")
 s.listen(4)
 s.set_inheritable(True)
-parent = os.getpid()
-if os.fork() == 0:
-    s.close()
-    try:
-        while not os.path.samefile(f"/proc/{parent}/exe", program):
-            time.sleep(0.005)
-        os.rename(path + ".tmp", path)
-    except OSError:
-        pass  # the parent was killed
-    os._exit(0)
-os.execv(program, [program])
+os.execv(program, [program, path + ".tmp", path])
 "#;
 
-/// Compiles a program that sleeps for a minute. A copy of the system's `sleep` may not run under
-/// another name: the one from uutils, in Ubuntu 26.04, exits.
+/// Compiles a program that renames its first argument to its second and sleeps for a minute. A copy
+/// of the system's `sleep` may not run under another name: the one from uutils, in Ubuntu 26.04,
+/// exits.
 fn build_sleeper(dir: &Path) -> TestResult {
     let source = dir.join("sleeper.rs");
     fs::write(
         &source,
-        "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }",
+        r"fn main() -> std::io::Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    std::fs::rename(&args[1], &args[2])?;
+    std::thread::sleep(std::time::Duration::from_secs(60));
+    Ok(())
+}
+",
     )?;
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let built = Command::new(rustc)
