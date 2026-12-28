@@ -17,7 +17,7 @@ Thin, acyclic Rust workspace (`edition = "2024"`, `#![forbid(unsafe_code)]`, zer
 - **Peer Host Confidentiality:** Without SEV-SNP/TDX, a remote host administrator can inspect VM RAM/disk and forge results. Unprivileged peer scale sets must be separated from trusted scale sets and restricted strictly to public, secret-free, non-required workloads (`cache-mode: none`).
 - **Secrets in Logs:** Registration tokens, Actions admin JWTs, queue access tokens, JIT configs, and `secret_env` values are redacted in `Debug` impls; transport errors strip URLs (`without_url()`).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SECURITY.md](docs/SECURITY.md).
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/VISION.md](docs/VISION.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for scope, contracts, and threat boundaries.
 
 ## Verification
 

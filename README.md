@@ -32,9 +32,19 @@ Not yet implemented (tracked in roadmap):
 - `oap.runner.v2` Unix-socket bridge for OAP Orbs (Milestone 3).
 - End-to-end GitHub Actions CI listener, `gantry-net-helper`, optional Falcondev Cache v2, and public-only peer pilot (Milestone 4).
 
+## Documentation
+
+- [docs/PRODUCT.md](docs/PRODUCT.md): Core promise, non-goals, and evidence rules
+- [docs/VISION.md](docs/VISION.md): Product direction, design principles, and portfolio boundaries
+- [docs/ROADMAP.md](docs/ROADMAP.md): Sequenced milestones (M1 to M4), acceptance criteria, and exclusions
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Multi-OS control plane and driver topology
+- [docs/DESIGN.md](docs/DESIGN.md): CLI, JSON, exit-code, screenshot, and receipt contract
+- [docs/SECURITY.md](docs/SECURITY.md): Threat model, isolation boundaries, and non-guarantees
+- [CONTRIBUTING.md](CONTRIBUTING.md): Local checks and contribution rules
+
 ## Roadmap
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SECURITY.md](docs/SECURITY.md).
+See [docs/ROADMAP.md](docs/ROADMAP.md) for acceptance criteria and exclusions:
 
 1. **M1 — Multi-OS Lease Core + Linux & Windows 11 on Linux KVM:** Durable lease daemon, real Cloud Hypervisor Linux boots, real QEMU `q35`+`swtpm` Windows 11 boots under Cede scopes with Session 1 GUI helper + dual screenshots, replacing `scripts/vm` and `schtasks`.
 2. **M2 — Apple Silicon Driver:** Signed Swift `gantry-vz-helper` using `Virtualization.framework`, macOS 27 `DiskImageKit`, and global 2-VM macOS concurrency cap.
