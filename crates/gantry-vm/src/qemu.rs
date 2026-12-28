@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,16 +5,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::process::Command;
+use uuid::Uuid;
 
 use crate::backend::{
     BootSpec, DisplaySpec, GuestOs, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle,
     VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    build_vmm_launch_argv, is_linux_pid_running, kill_and_reap_child, socket_wait_timeout,
-    terminate_pid, wait_for_unix_socket_or_exit,
+    OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
+    run_to_completion, socket_wait_timeout, stop_recorded_pid, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -277,8 +276,8 @@ pub struct QemuDesktopBackend {
     qemu_img: PathBuf,
     swtpm: PathBuf,
     cede: PathBuf,
-    children: Arc<Mutex<HashMap<String, Child>>>,
-    aux_children: Arc<Mutex<HashMap<String, Child>>>,
+    children: OwnedChildren,
+    aux_children: OwnedChildren,
 }
 
 impl Default for QemuDesktopBackend {
@@ -288,8 +287,8 @@ impl Default for QemuDesktopBackend {
             qemu_img: PathBuf::from("qemu-img"),
             swtpm: PathBuf::from("swtpm"),
             cede: PathBuf::from("cede"),
-            children: Arc::new(Mutex::new(HashMap::new())),
-            aux_children: Arc::new(Mutex::new(HashMap::new())),
+            children: OwnedChildren::default(),
+            aux_children: OwnedChildren::default(),
         }
     }
 }
@@ -306,27 +305,12 @@ impl QemuDesktopBackend {
             qemu_img: qemu_img.into(),
             swtpm: swtpm.into(),
             cede: PathBuf::from("cede"),
-            children: Arc::new(Mutex::new(HashMap::new())),
-            aux_children: Arc::new(Mutex::new(HashMap::new())),
+            children: OwnedChildren::default(),
+            aux_children: OwnedChildren::default(),
         }
     }
-}
 
-#[async_trait]
-impl VmBackend for QemuDesktopBackend {
-    fn name(&self) -> &'static str {
-        "qemu-desktop"
-    }
-
-    fn supported_os(&self) -> GuestOs {
-        GuestOs::Windows
-    }
-
-    fn probe(&self, data_dir: &Path) -> HostReadiness {
-        probe_host_readiness(data_dir)
-    }
-
-    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+    async fn prepare_locked(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
         let BootSpec::QemuUefi {
             base_disk_path,
             base_nvram_path,
@@ -345,6 +329,8 @@ impl VmBackend for QemuDesktopBackend {
                 op: "create_dir_all(qemu runtime_dir)",
                 source,
             })?;
+
+        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir).await?;
 
         let disk_overlay = spec.runtime_dir.join("disk.qcow2");
         let overlay_out = Command::new(&self.qemu_img)
@@ -405,8 +391,9 @@ impl VmBackend for QemuDesktopBackend {
                 source,
             })?;
 
-        Ok(VmHandle {
+        let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
+            instance_id: Some(Uuid::new_v4().to_string()),
             backend: self.name().to_owned(),
             os: spec.os,
             runtime_dir: spec.runtime_dir.clone(),
@@ -414,143 +401,97 @@ impl VmBackend for QemuDesktopBackend {
             control_socket_path: paths.qmp_socket,
             pid: None,
             aux_pid: None,
-        })
+            pid_start_ticks: None,
+            aux_pid_start_ticks: None,
+        };
+        lock.write_marker(&handle)?;
+        Ok(handle)
+    }
+}
+
+#[async_trait]
+impl VmBackend for QemuDesktopBackend {
+    fn name(&self) -> &'static str {
+        "qemu-desktop"
+    }
+
+    fn supported_os(&self) -> GuestOs {
+        GuestOs::Windows
+    }
+
+    fn probe(&self, data_dir: &Path) -> HostReadiness {
+        probe_host_readiness(data_dir)
+    }
+
+    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+        let (backend, spec) = (self.clone(), spec.clone());
+        run_to_completion(async move { backend.prepare_locked(&spec).await }).await
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
-        let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
-            .await
-            .map_err(|source| VmError::Io {
-                op: "read qemu-argv.json",
-                source,
-            })?;
-        let argv: Vec<String> = serde_json::from_slice(&argv_raw)
-            .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
-
-        let mut started_swtpm: Option<Child> = None;
-        let tpm_dir = handle.runtime_dir.join("tpm");
-        if tpm_dir.is_dir() {
-            let swtpm_sock = handle.runtime_dir.join("swtpm.sock");
-            if swtpm_sock.exists() {
-                let _ = tokio::fs::remove_file(&swtpm_sock).await;
-            }
-            let mut swtpm_child = Command::new(&self.swtpm)
-                .arg("socket")
-                .arg("--tpm2")
-                .arg("--tpmstate")
-                .arg(format!("dir={}", tpm_dir.display()))
-                .arg("--ctrl")
-                .arg(format!("type=unixio,path={}", swtpm_sock.display()))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|err| {
-                    VmError::MissingCapability(format!(
-                        "failed to spawn `{}`: {err}",
-                        self.swtpm.display()
-                    ))
-                })?;
-            handle.aux_pid = swtpm_child.id();
-            if let Err(err) =
-                wait_for_unix_socket_or_exit(&swtpm_sock, &mut swtpm_child, Duration::from_secs(5))
-                    .await
-            {
-                let _ = swtpm_child.kill().await;
-                let _ = swtpm_child.wait().await;
-                return Err(err);
-            }
-            started_swtpm = Some(swtpm_child);
-        }
-
-        let (program, full_args) =
-            build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
-        let mut cmd = Command::new(&program);
-        cmd.args(&full_args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                if let Some(mut swtpm_child) = started_swtpm {
-                    let _ = swtpm_child.kill().await;
-                    let _ = swtpm_child.wait().await;
-                }
-                return Err(VmError::MissingCapability(format!(
-                    "failed to spawn `{}`: {err}",
-                    program.display()
-                )));
-            }
-        };
-        handle.pid = child.id();
-
-        let timeout = socket_wait_timeout(spec.admission);
-        if let Err(err) =
-            wait_for_unix_socket_or_exit(&handle.control_socket_path, &mut child, timeout).await
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(mut swtpm_child) = started_swtpm {
-                let _ = swtpm_child.kill().await;
-                let _ = swtpm_child.wait().await;
-            }
-            return Err(err);
-        }
-
-        self.children
-            .lock()
-            .await
-            .insert(handle.vm_id.clone(), child);
-        if let Some(swtpm_child) = started_swtpm {
-            self.aux_children
-                .lock()
+        let (mut started, mut held) = (Vec::new(), None);
+        let booted = async {
+            let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle).await?);
+            let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
                 .await
-                .insert(handle.vm_id.clone(), swtpm_child);
+                .map_err(|source| VmError::Io {
+                    op: "read qemu-argv.json",
+                    source,
+                })?;
+            let argv: Vec<String> = serde_json::from_slice(&argv_raw)
+                .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
+            // Check before starting swtpm, which has its own entry.
+            self.children.ensure_vacant(&handle.vm_id).await?;
+            let tpm_dir = handle.runtime_dir.join("tpm");
+            if tpm_dir.is_dir() {
+                let socket = handle.runtime_dir.join("swtpm.sock");
+                let swtpm_args = [
+                    "socket".to_owned(),
+                    "--tpm2".to_owned(),
+                    "--tpmstate".to_owned(),
+                    format!("dir={}", tpm_dir.display()),
+                    "--ctrl".to_owned(),
+                    format!("type=unixio,path={}", socket.display()),
+                ];
+                let swtpm = self
+                    .aux_children
+                    .spawn(handle, &socket, &self.swtpm, &swtpm_args)
+                    .await?;
+                started.push((&self.aux_children, Arc::clone(&swtpm)));
+                handle.clear_pids();
+                (handle.aux_pid, handle.aux_pid_start_ticks) = (swtpm.pid, swtpm.start_ticks);
+                lock.write_marker(handle)?;
+                wait_for_unix_socket_or_exit(&socket, &swtpm, Duration::from_secs(5)).await?;
+            }
+
+            let (program, launch_args) =
+                build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
+            let vmm = self
+                .children
+                .spawn(handle, &handle.control_socket_path, &program, &launch_args)
+                .await?;
+            started.push((&self.children, Arc::clone(&vmm)));
+            (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
+            lock.write_marker(handle)?;
+            // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
+            held = None;
+
+            let timeout = socket_wait_timeout(spec.admission);
+            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
         }
-        Ok(())
+        .await;
+        match booted {
+            Ok(()) => Ok(()),
+            Err(err) => Err(abort_boot(handle, held, &started, err).await),
+        }
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
-        let mut guard = self.children.lock().await;
-        if let Some(child) = guard.get_mut(&handle.vm_id) {
-            match child.try_wait() {
-                Ok(Some(_)) => return Ok(VmRuntimeState::Stopped),
-                Ok(None) => return Ok(VmRuntimeState::Running),
-                Err(source) => {
-                    return Err(VmError::Io {
-                        op: "try_wait qemu child",
-                        source,
-                    });
-                }
-            }
-        }
-        drop(guard);
-
-        match handle.pid {
-            None => Ok(VmRuntimeState::Prepared),
-            Some(pid) if is_linux_pid_running(pid) => Ok(VmRuntimeState::Running),
-            Some(_) => Ok(VmRuntimeState::Stopped),
-        }
+        self.children.inspect(handle).await
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
-        let owned = self.children.lock().await.remove(&handle.vm_id);
-        let Some(mut child) = owned else {
-            return Err(VmError::MissingCapability(format!(
-                "cannot observe real exit status for unowned QEMU VM `{}` (handle not booted by this process)",
-                handle.vm_id
-            )));
-        };
-        let status = child.wait().await.map_err(|source| VmError::Io {
-            op: "wait qemu child",
-            source,
-        })?;
-        Ok(VmExitStatus {
-            code: status.code().unwrap_or(-1),
-            clean_shutdown: status.success(),
-        })
+        self.children.wait(handle).await
     }
 
     async fn screenshot(&self, handle: &VmHandle, output_path: &Path) -> Result<(), VmError> {
@@ -558,38 +499,53 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
-        if handle.control_socket_path.exists() {
-            let _ = qmp_execute(&handle.control_socket_path, "{\"execute\":\"quit\"}").await;
-        }
-        let owned = self.children.lock().await.remove(&handle.vm_id);
-        if let Some(mut child) = owned {
-            kill_and_reap_child(&mut child).await;
-        } else if let Some(pid) = handle.pid {
-            terminate_pid(pid).await;
-        }
-        let aux = self.aux_children.lock().await.remove(&handle.vm_id);
-        if let Some(mut aux_child) = aux {
-            kill_and_reap_child(&mut aux_child).await;
-        } else if let Some(aux_pid) = handle.aux_pid {
-            terminate_pid(aux_pid).await;
-        }
-        for file in [
-            &handle.primary_disk_path,
-            &handle.control_socket_path,
-            &handle.runtime_dir.join("nvram.qcow2"),
-            &handle.runtime_dir.join("swtpm.sock"),
-            &handle.runtime_dir.join("agent.sock"),
-            &handle.runtime_dir.join("qemu-argv.json"),
-        ] {
-            if file.exists() {
-                let _ = tokio::fs::remove_file(file).await;
+        let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
+        let owned = self
+            .children
+            .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
+            .await;
+        let vmm_stopped = if let Some(vmm) = owned {
+            if vmm.serves_control_socket(lock.as_ref(), handle).await {
+                let _ = qmp_execute(&handle.control_socket_path, "{\"execute\":\"quit\"}").await;
+            }
+            self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await
+        } else {
+            // Send nothing to the socket: another VMM may be listening on it.
+            stop_recorded_pid(handle.pid, handle.pid_start_ticks).await
+        };
+        let owned_aux = self
+            .aux_children
+            .find(&handle.vm_id, handle.aux_pid, handle.aux_pid_start_ticks)
+            .await;
+        let aux_stopped = if let Some(aux) = owned_aux {
+            self.aux_children
+                .stop(&handle.vm_id, &aux, STOP_GRACE)
+                .await
+        } else {
+            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await
+        };
+        // Keep the disk and TPM state if either process may still be using them.
+        match (vmm_stopped, aux_stopped) {
+            (Ok(()), Ok(())) => {}
+            (Err(err), Ok(())) | (Ok(()), Err(err)) => return Err(err),
+            (Err(vmm), Err(aux)) => {
+                return Err(VmError::ControlProtocol(format!("{vmm}; swtpm: {aux}")));
             }
         }
-        let tpm_dir = handle.runtime_dir.join("tpm");
-        if tpm_dir.exists() {
-            let _ = tokio::fs::remove_dir_all(tpm_dir).await;
-        }
-        Ok(())
+        let Some(lock) = lock else {
+            return Ok(());
+        };
+        let files = vec![
+            handle.primary_disk_path.clone(),
+            handle.control_socket_path.clone(),
+            handle.runtime_dir.join("nvram.qcow2"),
+            handle.runtime_dir.join("swtpm.sock"),
+            handle.runtime_dir.join("agent.sock"),
+            handle.runtime_dir.join("qemu-argv.json"),
+            handle.runtime_dir.join("tpm"),
+        ];
+        let owners = [&self.children, &self.aux_children];
+        lock.delete_files(handle, &owners, files).await
     }
 }
 
