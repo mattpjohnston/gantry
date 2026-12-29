@@ -12,13 +12,14 @@ use gantry_vm::{
     GantryExitCode, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence,
     ScreenshotSource, check_owner_permission, now_epoch_secs,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::guest;
 use crate::manager::{Ending, Held, LeaseManager};
 use crate::protocol::{DaemonError, DaemonRequest, DaemonResponse, SCHEMA_V1};
 use crate::run::artifact_dir;
+use crate::server::private_dir;
 use crate::templates::is_safe_name;
 
 /// How long an `Auto` screenshot waits for the guest to connect, and again for its picture. Shorter
@@ -203,13 +204,22 @@ impl LeaseManager {
                         .await?;
                     Ok((guest::gui_launch(&client, request, wait_ms).await, waited))
                 };
-                let (launch, waited) = self.operate(&held, work).await?;
-                if let Some(state) = waited {
-                    held.vm.desktop = Some(state);
+                let (reply, waited) = self.operate(&held, work).await?;
+                match reply {
+                    guest::GuiLaunchReply::Launched { pid, desktop_state } => {
+                        held.vm.desktop = Some(desktop_state);
+                        DaemonResponse::GuiLaunched { pid, desktop_state }
+                    }
+                    guest::GuiLaunchReply::Failed {
+                        error,
+                        desktop_state,
+                    } => {
+                        if let Some(state) = desktop_state.or(waited) {
+                            held.vm.desktop = Some(state);
+                        }
+                        return Err(error);
+                    }
                 }
-                let (pid, desktop_state) = launch?;
-                held.vm.desktop = Some(desktop_state);
-                DaemonResponse::GuiLaunched { pid, desktop_state }
             }
             DaemonRequest::Screenshot {
                 lease_id,
@@ -225,12 +235,20 @@ impl LeaseManager {
                     )));
                 }
                 let mut held = self.acquire_lease_handle(&lease_id, &owner).await?;
+                let deadline = Instant::now() + AUTO_GUEST_LIMIT;
                 let client = match source {
                     ScreenshotCaptureMode::Host => None,
                     ScreenshotCaptureMode::Guest => Some(self.connect(&mut held).await?),
                     ScreenshotCaptureMode::Auto => {
-                        let client = timeout(AUTO_GUEST_LIMIT, self.connect(&mut held)).await;
-                        client.ok().and_then(Result::ok)
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            None
+                        } else {
+                            timeout(rem, self.connect(&mut held))
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
                     }
                 };
                 let work = async {
@@ -239,16 +257,31 @@ impl LeaseManager {
                             self.wait_desktop_ready(&held, client, self.config.ready_timeout)
                                 .await?
                         }
-                        (ScreenshotCaptureMode::Auto, Some(client)) => self
-                            .wait_desktop_ready(&held, client, AUTO_GUEST_LIMIT)
-                            .await
-                            .ok()
-                            .flatten(),
+                        (ScreenshotCaptureMode::Auto, Some(client)) => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                None
+                            } else {
+                                self.wait_desktop_ready(&held, client, rem)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                        }
                         _ => None,
                     };
+                    let guest_limit = (source == ScreenshotCaptureMode::Auto)
+                        .then(|| deadline.saturating_duration_since(Instant::now()));
                     Ok((
-                        self.screenshot(&held, client.as_ref(), &name, source, output_path)
-                            .await,
+                        self.screenshot(
+                            &held,
+                            client.as_ref(),
+                            &name,
+                            source,
+                            output_path,
+                            guest_limit,
+                        )
+                        .await,
                         desktop,
                     ))
                 };
@@ -335,11 +368,16 @@ impl LeaseManager {
         name: &str,
         mode: ScreenshotCaptureMode,
         output_path: Option<PathBuf>,
+        guest_limit: Option<Duration>,
     ) -> Result<ScreenshotEvidence, DaemonError> {
         let artifacts = artifact_dir(held)?;
-        let save_as = |extension| {
-            let default = || artifacts.join(format!("{name}.{extension}"));
-            output_path.clone().unwrap_or_else(default)
+        let save_as = |bucket: &str| -> io::Result<PathBuf> {
+            if let Some(path) = &output_path {
+                return Ok(path.clone());
+            }
+            let dir = artifacts.join(bucket);
+            private_dir(&dir)?;
+            Ok(dir.join(format!("{name}.png")))
         };
         let mut guest_error = None;
         if mode != ScreenshotCaptureMode::Host {
@@ -348,13 +386,16 @@ impl LeaseManager {
                 Some(client) if mode == ScreenshotCaptureMode::Guest => {
                     guest::screenshot(client).await
                 }
-                Some(client) => timeout(AUTO_GUEST_LIMIT, guest::screenshot(client))
-                    .await
-                    .unwrap_or_else(|_| Err(DaemonError::infra("the guest took too long"))),
+                Some(client) => match guest_limit.unwrap_or(AUTO_GUEST_LIMIT) {
+                    limit if limit.is_zero() => Err(DaemonError::infra("the guest took too long")),
+                    limit => timeout(limit, guest::screenshot(client))
+                        .await
+                        .unwrap_or_else(|_| Err(DaemonError::infra("the guest took too long"))),
+                },
             };
             match shot {
                 Ok(shot) => {
-                    let path = save_as("png");
+                    let path = save_as("guest")?;
                     fs::write(&path, &shot.png)?;
                     return Ok(ScreenshotEvidence {
                         path,
@@ -373,7 +414,7 @@ impl LeaseManager {
             }
         }
         // QEMU writes PNG when given a .png path.
-        let path = save_as("png");
+        let path = save_as("host")?;
         let backend = self.backend(&held.lease.backend)?;
         if let Err(err) = backend.screenshot(&held.handle(), &path).await {
             let guest = guest_error.map_or_else(String::new, |err| format!("; guest: {err}"));

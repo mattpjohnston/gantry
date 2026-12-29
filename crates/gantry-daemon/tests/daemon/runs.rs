@@ -57,9 +57,17 @@ async fn run_copies_the_workspace_reports_evidence_and_destroys_the_vm() -> Test
     let artifacts = observed.artifact_dir.as_ref().ok_or("no artifacts")?;
     let saved: GantryReceipt = serde_json::from_slice(&fs::read(artifacts.join("receipt.json"))?)?;
     assert_eq!(saved, receipt);
-    for entry in fs::read_dir(artifacts)? {
-        let raw = fs::read(entry?.path())?;
-        assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let mut pending = vec![artifacts.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let raw = fs::read(path)?;
+                assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+            }
+        }
     }
     let lease = host.only_lease()?;
     assert_eq!(lease.state, LeaseState::Released);
@@ -472,6 +480,144 @@ async fn reused_windows_lease_reports_desktop_locked_after_earlier_ready_state()
         receipt.host_observed.desktop_state.as_deref(),
         Some("desktop_locked")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn windows_auto_screenshot_shares_one_budget_when_guest_stalls() -> TestResult {
+    let guest = FakeGuest::with_delayed_desktop(Duration::from_secs(60))?;
+    let host = Host::start_with(guest, |config| {
+        config.ready_timeout = Duration::from_secs(300);
+    })
+    .await?;
+    host.guest
+        .stall("screenshot_request", Duration::from_secs(60));
+    let mut changes =
+        windows_changes(&json!({"kind": "virtual-console", "width": 1280, "height": 720}));
+    changes["ttl_secs"] = json!(7);
+    changes["idle_timeout_secs"] = json!(7);
+    let begun = Instant::now();
+    let (receipt, _) = host
+        .run(spec(json!([shot("auto-hung", "auto")]), changes))
+        .await?;
+    assert_eq!(receipt.exit_code, 0);
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+    assert!(
+        begun.elapsed() < Duration::from_secs(6),
+        "auto screenshot took {:?} instead of sharing one 4s budget",
+        begun.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_gui_launch_records_failure_reply_desktop_state() -> TestResult {
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let display = json!({"kind": "virtual-console", "width": 1280, "height": 720});
+    let err = host
+        .refused(json!({
+            "type": "run",
+            "spec": spec(
+                json!([{"kind": "gui_launch", "argv": ["lock"], "wait_ms": 0}]),
+                windows_changes(&display),
+            ),
+        }))
+        .await?;
+    assert_eq!(err.exit_code, GantryExitCode::InfraFailed, "{err}");
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("desktop_locked")
+    );
+
+    // Fresh host: closing lease 1 disconnects its shared fake desktop helper.
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let mut changes = windows_changes(&display);
+    changes["idempotency_key"] = json!("win-lock-launch");
+    let (lease, created) = host.create(changes.clone()).await?;
+    assert!(created);
+    let err = host
+        .refused(json!({
+            "type": "gui_launch", "lease_id": lease.lease_id, "owner": OWNER,
+            "argv": ["lock"], "wait_ms": 0,
+        }))
+        .await?;
+    assert_eq!(err.exit_code, GantryExitCode::InfraFailed, "{err}");
+    let (receipt, _) = host.run(spec(json!([sh("true")]), changes)).await?;
+    assert_eq!(receipt.exit_code, 0);
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("desktop_locked")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_name_guest_and_host_screenshots_do_not_overwrite_each_other() -> TestResult {
+    // Reused lease runs share one artifact directory; `RunSpec` forbids duplicate names in one run.
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let key = json!({"idempotency_key": "same-shot-run"});
+    let (_lease, _) = host.create(key.clone()).await?;
+    let (guest_run, _) = host
+        .run(spec(json!([shot("same", "guest")]), key.clone()))
+        .await?;
+    let (host_run, _) = host.run(spec(json!([shot("same", "host")]), key)).await?;
+    assert_eq!((guest_run.exit_code, host_run.exit_code), (0, 0));
+    let [guest_shot] = &guest_run.guest_reported.screenshots[..] else {
+        return Err("expected one guest screenshot".into());
+    };
+    let [host_shot] = &host_run.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_ne!(guest_shot.path, host_shot.path);
+    assert_eq!(
+        guest_shot.path.file_name().and_then(|name| name.to_str()),
+        Some("same.png")
+    );
+    assert_eq!(
+        host_shot.path.file_name().and_then(|name| name.to_str()),
+        Some("same.png")
+    );
+    assert!(fs::read(&guest_shot.path)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(fs::read_to_string(&host_shot.path)?, "P6 host frame");
+
+    let (lease, _) = host.create(json!({})).await?;
+    let DaemonResponse::ScreenshotSaved {
+        screenshot: guest_shot,
+    } = host
+        .request(json!({
+            "type": "screenshot", "lease_id": lease.lease_id, "owner": OWNER,
+            "name": "same", "source": "guest",
+        }))
+        .await?
+    else {
+        return Err("expected guest screenshot".into());
+    };
+    let DaemonResponse::ScreenshotSaved {
+        screenshot: host_shot,
+    } = host
+        .request(json!({
+            "type": "screenshot", "lease_id": lease.lease_id, "owner": OWNER,
+            "name": "same", "source": "host",
+        }))
+        .await?
+    else {
+        return Err("expected host screenshot".into());
+    };
+    assert_ne!(guest_shot.path, host_shot.path);
+    assert_eq!(
+        guest_shot.path.file_name().and_then(|name| name.to_str()),
+        Some("same.png")
+    );
+    assert_eq!(
+        host_shot.path.file_name().and_then(|name| name.to_str()),
+        Some("same.png")
+    );
+    assert!(fs::read(&guest_shot.path)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(fs::read_to_string(&host_shot.path)?, "P6 host frame");
     Ok(())
 }
 

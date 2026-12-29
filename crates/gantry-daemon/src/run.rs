@@ -9,6 +9,7 @@ use gantry_vm::{
     GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
     ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
 };
+use tokio::time::Instant;
 
 use crate::guest::{self, ExecResult};
 use crate::manager::{Ending, Held, LeaseManager, new_receipt, save_receipt};
@@ -259,14 +260,29 @@ impl LeaseManager {
                         secret_env: secret_env.clone(),
                         wait_ms: *wait_ms,
                     };
-                    guest::gui_launch(&client, request, *wait_ms)
-                        .await
-                        .map(|(_, desktop_state)| evidence.desktop = Some(desktop_state))
+                    match guest::gui_launch(&client, request, *wait_ms).await {
+                        guest::GuiLaunchReply::Launched { desktop_state, .. } => {
+                            evidence.desktop = Some(desktop_state);
+                            Ok(())
+                        }
+                        guest::GuiLaunchReply::Failed {
+                            error,
+                            desktop_state,
+                        } => {
+                            if let Some(state) = desktop_state {
+                                evidence.desktop = Some(state);
+                            }
+                            Err(error)
+                        }
+                    }
                 }
                 RunStep::Screenshot { name, source } => {
-                    self.ensure_desktop(held, &client, *source, evidence)
+                    let deadline = Instant::now() + AUTO_GUEST_LIMIT;
+                    self.ensure_desktop(held, &client, *source, deadline, evidence)
                         .await?;
-                    self.screenshot(held, Some(&client), name, *source, None)
+                    let guest_limit = (*source == ScreenshotCaptureMode::Auto)
+                        .then(|| deadline.saturating_duration_since(Instant::now()));
+                    self.screenshot(held, Some(&client), name, *source, None, guest_limit)
                         .await
                         .map(|shot| evidence.screenshots.push(shot))
                 }
@@ -281,11 +297,18 @@ impl LeaseManager {
         held: &Held,
         client: &GuestClient,
         source: ScreenshotCaptureMode,
+        deadline: Instant,
         evidence: &mut Evidence,
     ) -> Result<(), DaemonError> {
         let limit = match source {
             ScreenshotCaptureMode::Guest => self.config.ready_timeout,
-            ScreenshotCaptureMode::Auto => AUTO_GUEST_LIMIT,
+            ScreenshotCaptureMode::Auto => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(());
+                }
+                rem
+            }
             ScreenshotCaptureMode::Host => return Ok(()),
         };
         let waited = self.wait_desktop_ready(held, client, limit).await;

@@ -526,43 +526,62 @@ async fn receive(
     }
 }
 
+pub(crate) enum GuiLaunchReply {
+    Launched {
+        pid: Option<u32>,
+        desktop_state: DesktopState,
+    },
+    Failed {
+        error: DaemonError,
+        desktop_state: Option<DesktopState>,
+    },
+}
+
 /// Sends a `GuiLaunch` request. Errors do not have the values of its `secret_env`, which a guest can
 /// repeat in its replies.
 pub(crate) async fn gui_launch(
     client: &GuestClient,
     request: AgentRequest,
     wait_ms: u64,
-) -> Result<(Option<u32>, DesktopState), DaemonError> {
+) -> GuiLaunchReply {
     let secrets = match &request {
         AgentRequest::GuiLaunch { secret_env, .. } => secret_env.clone(),
         _ => SecretEnv::default(),
     };
-    let launched = launch(client, request, wait_ms).await;
-    launched.map_err(|err| DaemonError {
-        message: redact(err.message.as_bytes(), &secrets, false),
-        ..err
-    })
+    match launch(client, request, wait_ms).await {
+        launched @ GuiLaunchReply::Launched { .. } => launched,
+        GuiLaunchReply::Failed {
+            error,
+            desktop_state,
+        } => GuiLaunchReply::Failed {
+            error: DaemonError {
+                message: redact(error.message.as_bytes(), &secrets, false),
+                ..error
+            },
+            desktop_state,
+        },
+    }
 }
 
-async fn launch(
-    client: &GuestClient,
-    request: AgentRequest,
-    wait_ms: u64,
-) -> Result<(Option<u32>, DesktopState), DaemonError> {
+async fn launch(client: &GuestClient, request: AgentRequest, wait_ms: u64) -> GuiLaunchReply {
     // The agent answers after `wait_ms`, plus up to 10 seconds in its desktop helper.
     let limit = Duration::from_millis(wait_ms).min(DAY) + CALL_TIMEOUT * 3;
-    match client
-        .call(request, limit)
-        .await
-        .map_err(|e| lost(&e))?
-        .body
-    {
+    let body = match client.call(request, limit).await {
+        Ok(reply) => reply.body,
+        Err(err) => {
+            return GuiLaunchReply::Failed {
+                error: lost(&err),
+                desktop_state: None,
+            };
+        }
+    };
+    match body {
         AgentResponse::GuiLaunchReply {
             pid,
             launched: true,
             desktop_state,
             ..
-        } => Ok((pid, desktop_state)),
+        } => GuiLaunchReply::Launched { pid, desktop_state },
         AgentResponse::GuiLaunchReply {
             desktop_state,
             detail,
@@ -575,15 +594,22 @@ async fn launch(
                 GantryExitCode::InfraFailed
             };
             let detail = detail.unwrap_or_else(|| "no detail".to_owned());
-            Err(DaemonError::new(
-                exit_code,
-                format!("GUI launch failed with desktop {desktop_state:?}: {detail}"),
-            ))
+            GuiLaunchReply::Failed {
+                error: DaemonError::new(
+                    exit_code,
+                    format!("GUI launch failed with desktop {desktop_state:?}: {detail}"),
+                ),
+                desktop_state: Some(desktop_state),
+            }
         }
-        AgentResponse::ErrorReply { message, .. } => {
-            Err(DaemonError::infra(format!("GUI launch: {message}")))
-        }
-        _ => Err(unexpected()),
+        AgentResponse::ErrorReply { message, .. } => GuiLaunchReply::Failed {
+            error: DaemonError::infra(format!("GUI launch: {message}")),
+            desktop_state: None,
+        },
+        _ => GuiLaunchReply::Failed {
+            error: unexpected(),
+            desktop_state: None,
+        },
     }
 }
 

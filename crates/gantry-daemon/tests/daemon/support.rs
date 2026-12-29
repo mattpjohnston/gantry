@@ -255,6 +255,13 @@ impl Desktop for ReadyDesktop {
                     desktop_state: DesktopState::DesktopReady,
                     detail: None,
                 }
+            } else if argv == ["lock"] {
+                AgentResponse::GuiLaunchReply {
+                    pid: None,
+                    launched: false,
+                    desktop_state: DesktopState::DesktopLocked,
+                    detail: Some("desktop locked during launch".to_owned()),
+                }
             } else {
                 AgentResponse::GuiLaunchReply {
                     pid: None,
