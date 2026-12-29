@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+cap-fs-ext = "=4.0.3"
 cap-std = "=4.0.3"
 clap.workspace = true
 gantry-guest-protocol = { version = "0.1.0", path = "../gantry-guest-protocol" }

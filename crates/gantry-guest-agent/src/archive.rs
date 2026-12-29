@@ -1,4 +1,5 @@
 use crate::server::{Input, Stream};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use gantry_guest_protocol::{FrameKind, ProtocolError as Error};
 #[cfg(unix)]
@@ -140,7 +141,7 @@ fn open_root(path: &Path) -> io::Result<Dir> {
 /// it for a FIFO, which must not block the open, or for a symlink.
 fn open_file(root: &Dir, path: &Path) -> io::Result<cap_std::fs::File> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
     cap_std::fs::OpenOptionsExt::custom_flags(
         &mut options,
@@ -297,6 +298,10 @@ fn unpack(mut file: File, dest: &Path, mut budget: Budget, size: u64) -> Result<
     // Declared before `undo` so that rollback finishes under the lock.
     let _turn = EXTRACT.lock().unwrap_or_else(PoisonError::into_inner);
     let mut undo = Undo::default();
+    // `members` reserved every entry to cap validation size; refund directory
+    // entries up front so order cannot double-charge created directories.
+    let explicit_dirs = members.iter().filter(|m| m.dir).count();
+    budget.entries = budget.entries.saturating_add(explicit_dirs);
     create_dirs(
         dest,
         &mut budget,
@@ -308,8 +313,6 @@ fn unpack(mut file: File, dest: &Path, mut budget: Budget, size: u64) -> Result<
     for member in members {
         budget.check()?;
         let path = member.path;
-        // `members` already counted this one, and creating it counts it again.
-        budget.entries += usize::from(member.dir);
         let dirs = if member.dir {
             Some(path.as_path())
         } else {

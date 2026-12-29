@@ -1402,19 +1402,64 @@ async fn persistent_partial_frame_expires_from_its_first_byte() -> Result<()> {
         Response::Ready { .. }
     ));
 
-    // Later bytes do not extend the deadline.
-    for byte in &data[..4] {
-        host.write_all(&[*byte]).await?;
-        sleep(PARTIAL_FRAME_TIMEOUT / 4).await;
+    // Later bytes do not extend the deadline: trickle `missing_ping` across
+    // more than PARTIAL_FRAME_TIMEOUT while keeping the last chunk fresh.
+    let step = PARTIAL_FRAME_TIMEOUT / 3;
+    for chunk in [
+        &missing_ping[..42],
+        &missing_ping[42..84],
+        &missing_ping[84..126],
+    ] {
+        host.write_all(chunk).await?;
+        sleep(step).await;
     }
     sleep(Duration::from_millis(10)).await;
-    host.write_all(&data[4..]).await?;
+    host.write_all(&missing_ping[126..]).await?;
+    let sent = tokio::time::Instant::now();
     assert!(matches!(
         rpc(&mut host, 1, Request::Ping).await?,
         Response::Ready { .. }
     ));
+    assert!(sent.elapsed() < Duration::from_millis(10));
+
+    // A nested candidate split across reads keeps the arrival time of its own
+    // first byte when the outer frame expires.
+    let split_outer_and_inner_head = [&data[..30], &data[..15]].concat();
+    host.write_all(&split_outer_and_inner_head).await?;
+    sleep(Duration::from_secs(1)).await;
+    host.write_all(&missing_ping[15..]).await?;
+    sleep(Duration::from_millis(1_350)).await;
+    let sent = tokio::time::Instant::now();
+    let reply = rpc(&mut host, 1, Request::Ping).await?;
+    assert!(matches!(reply, Response::Ready { .. }));
+    assert!(sent.elapsed() < Duration::from_millis(10));
     drop(host);
     timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_in_directory_budget_ignores_archive_order() -> Result<()> {
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let destination = agent.dir.path().join("ordered");
+    fs::create_dir(&destination)?;
+    let mut entries = Vec::with_capacity(10_000);
+    for i in 0..9_999 {
+        entries.push(member(EntryType::Regular, &format!("d/f{i}"), b"")?);
+    }
+    entries.push(member(EntryType::Directory, "d/", b"")?);
+    let archive = archive_of(&entries);
+    assert!(matches!(
+        timeout(
+            Duration::from_secs(30),
+            copy_in(&client, &destination, &archive, true),
+        )
+        .await??,
+        Response::CopyDone { .. }
+    ));
+    assert!(destination.join("d/f0").is_file());
+    assert!(destination.join("d/f9998").is_file());
     Ok(())
 }
 

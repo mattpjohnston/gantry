@@ -1,6 +1,7 @@
 use gantry_guest_protocol::{
     Frame, FrameKind, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError as Error, read_frame,
 };
+use std::collections::VecDeque;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     time::{Duration, Instant, timeout_at},
@@ -14,8 +15,8 @@ pub const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct Decoder {
     bytes: Vec<u8>,
     used: usize,
-    /// When the newest byte in `bytes` arrived.
-    received: Option<Instant>,
+    /// `(byte_count, arrival_time)` chunks covering `bytes` in order.
+    arrivals: VecDeque<(usize, Instant)>,
 }
 
 const PREFIX: &[u8] = &[b'G', b'N', b'T', b'R', PROTOCOL_VERSION];
@@ -34,6 +35,22 @@ impl Decoder {
             .unwrap_or(len);
     }
 
+    fn drop_front(&mut self, mut n: usize) {
+        self.bytes.drain(..n);
+        while n > 0 {
+            let Some((count, _)) = self.arrivals.front_mut() else {
+                break;
+            };
+            if *count <= n {
+                n -= *count;
+                self.arrivals.pop_front();
+            } else {
+                *count -= n;
+                n = 0;
+            }
+        }
+    }
+
     pub(crate) async fn read(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
@@ -42,15 +59,16 @@ impl Decoder {
         if !persistent {
             return read_frame(reader).await;
         }
-        self.bytes.drain(..self.used);
-        self.used = 0;
+        if self.used > 0 {
+            let n = std::mem::take(&mut self.used);
+            self.drop_front(n);
+        }
         let mut checked = 0;
-        // Bytes left over from the last read have already been waiting. Counting
-        // from their arrival means one quiet period expires all of them.
+        // Each retained candidate keeps the arrival time of its own first byte.
         let mut deadline = self
-            .received
-            .filter(|_| !self.bytes.is_empty())
-            .map(|at| at + PARTIAL_FRAME_TIMEOUT);
+            .arrivals
+            .front()
+            .map(|(_, at)| *at + PARTIAL_FRAME_TIMEOUT);
         loop {
             if self.bytes.len() >= PREFIX.len() && !self.bytes.starts_with(PREFIX) {
                 return Err(Error::BadMagic);
@@ -81,6 +99,9 @@ impl Decoder {
                     return read_frame(&mut &self.bytes[..self.used]).await;
                 }
             }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(Error::Timeout);
+            }
             let mut buf = [0; 8192];
             let read = reader.read(&mut buf);
             let n = match deadline {
@@ -94,7 +115,7 @@ impl Decoder {
             // A host can disappear mid-frame without a visible hangup, even
             // inside the header.
             let now = Instant::now();
-            self.received = Some(now);
+            self.arrivals.push_back((n, now));
             deadline.get_or_insert(now + PARTIAL_FRAME_TIMEOUT);
         }
     }
