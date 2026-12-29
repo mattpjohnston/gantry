@@ -1,0 +1,35 @@
+[package]
+name = "gantry-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Unprivileged local lease daemon (gantryd) for Gantry VMs"
+
+[[bin]]
+name = "gantryd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+gantry-guest-protocol = { version = "0.1.0", path = "../gantry-guest-protocol" }
+gantry-policy = { version = "0.1.0", path = "../gantry-policy" }
+gantry-vm = { version = "0.1.0", path = "../gantry-vm" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[dev-dependencies]
+gantry-guest-agent = { version = "0.1.0", path = "../gantry-guest-agent" }
+tempfile.workspace = true

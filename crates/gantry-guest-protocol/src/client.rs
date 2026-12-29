@@ -11,7 +11,7 @@ use crate::{
     WindowTracker, read_frame, write_frame,
 };
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -46,6 +46,8 @@ struct Connection {
     next: AtomicU64,
     pending: Mutex<Option<Pending>>,
     failure: OnceLock<ProtocolError>,
+    // Set by `close`. Shared with the driver, which can outlive the last client.
+    closed: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -182,6 +184,11 @@ impl StreamInput {
         Ok(())
     }
 
+    /// The ID of this stream, for an `ExecCancel` with other limits than `cancel` has.
+    pub fn stream_id(&self) -> u32 {
+        self.stream.id
+    }
+
     pub async fn cancel(&self, limit: Duration) -> Result<Reply> {
         let request = AgentRequest::ExecCancel {
             stream_id: self.stream.id,
@@ -267,6 +274,7 @@ impl GuestClient {
         let (out, mut queue) = mpsc::channel(8);
         let (cancels, mut cancel_queue) = mpsc::channel(MAX_PENDING_CANCELS);
         let (shutdown, mut stopped) = oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false));
         let client = Self(Arc::new(Connection {
             runtime: Handle::current(),
             out,
@@ -278,6 +286,7 @@ impl GuestClient {
                 _shutdown: shutdown,
             })),
             failure: OnceLock::new(),
+            closed: Arc::clone(&closed),
         }));
         let weak = Arc::downgrade(&client.0);
         tokio::spawn(async move {
@@ -322,7 +331,9 @@ impl GuestClient {
                             }
                         }
                         // Only queued cancels remain eligible after pending drops.
-                        let _ = timeout(DRAIN_TIMEOUT, write).await;
+                        if !closed.load(Ordering::Acquire) {
+                            let _ = timeout(DRAIN_TIMEOUT, write).await;
+                        }
                         return;
                     }
                     result = &mut write => result,
@@ -341,6 +352,15 @@ impl GuestClient {
             }
         });
         client
+    }
+
+    /// Closes the connection immediately for all callers and active streams.
+    pub fn close(&self) {
+        self.0.closed.store(true, Ordering::Release);
+        let _ = self.0.failure.set(Disconnected);
+        if let Ok(mut guard) = self.0.pending.lock() {
+            *guard = None;
+        }
     }
 
     async fn reserve(&self) -> Result<mpsc::Permit<'_, Frame>> {

@@ -524,6 +524,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "gantry-daemon"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "gantry-guest-agent",
+ "gantry-guest-protocol",
+ "gantry-policy",
+ "gantry-vm",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "gantry-guest-agent"
 version = "0.1.0"
 dependencies = [

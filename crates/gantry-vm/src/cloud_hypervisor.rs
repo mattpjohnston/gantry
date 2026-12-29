@@ -1,7 +1,9 @@
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
@@ -526,10 +528,14 @@ impl CloudHypervisorBackend {
 
         let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
+        // Never write into a file of an earlier VM, which may have other names.
+        let config_path = spec.runtime_dir.join("vm-config.json");
+        remove_path(&rootfs_clone_path)?;
+        remove_path(&config_path)?;
         let _used_cow =
             clone_rootfs_cow(base_rootfs_path, &rootfs_clone_path, spec.clone_policy).await?;
 
-        tokio::fs::write(spec.runtime_dir.join("vm-config.json"), config_json)
+        tokio::fs::write(config_path, config_json)
             .await
             .map_err(|source| VmError::Io {
                 op: "write vm-config.json",
@@ -539,6 +545,7 @@ impl CloudHypervisorBackend {
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             instance_id: Some(Uuid::new_v4().to_string()),
+            boot_id: None,
             backend: self.name().to_owned(),
             os: GuestOs::Linux,
             runtime_dir: spec.runtime_dir.clone(),
@@ -595,8 +602,9 @@ impl VmBackend for CloudHypervisorBackend {
                     source,
                 })?;
             let cede = self.cede.for_admission(spec.admission);
-            let vmm = launch_vmm(&self.children, lock, handle, &program, &args, cede).await?;
-            started.push((&self.children, Arc::clone(&vmm)));
+            let (children, boot_id) = (&self.children, handle.next_boot_id());
+            let vmm = launch_vmm(children, lock, handle, boot_id, &program, &args, cede).await?;
+            started.push((children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
@@ -656,9 +664,7 @@ impl VmBackend for CloudHypervisorBackend {
                 vmm.stopped_launch(handle)
             }
             // Send nothing to the socket: another VMM may be listening on it.
-            VmmToStop::Recorded { cede_job_id } => {
-                stop_unowned_vmm(&self.cede, handle, cede_job_id).await?
-            }
+            VmmToStop::Recorded(known) => stop_unowned_vmm(&self.cede, &known).await?,
         };
         let Some(lock) = lock else {
             return Ok(());
@@ -739,7 +745,7 @@ pub(crate) struct OwnedChild {
     pub(crate) start_ticks: Option<u64>,
     /// The [`VmHandle::instance_id`] that it was started for.
     instance_id: Option<String>,
-    /// Set for a VMM. See [`InstanceMarker::boot_id`].
+    /// See [`InstanceMarker::boot_id`].
     boot_id: Option<String>,
     runtime_dir: PathBuf,
     child: Mutex<Child>,
@@ -778,6 +784,7 @@ impl OwnedChild {
                 .and_then(CedeClient::known_job_id)
                 .or(own.cede_job_id),
             cede_job_pending: client.is_some(),
+            spawn_pending: true,
             boot_id: self.boot_id.clone(),
             ..own
         }
@@ -1248,14 +1255,51 @@ pub(crate) async fn record_cede_job(
 
 const JOB_ID_NEVER_RECEIVED: &str =
     "it was launched through Cede, but its job ID was never received";
+const SPAWN_NEVER_RECORDED: &str =
+    "one of its processes was about to be started, and nothing records whether it was";
 
 /// The error for a VM whose records do not show what would prove that it has stopped.
 fn unproven_stop(handle: &VmHandle, reason: &str) -> VmError {
     VmError::ControlProtocol(format!(
-        "VM `{}` may still be running: {reason}; check `cede status`, then delete {} by hand",
+        "VM `{}` may still be running: {reason}; check `cede status` and `ps`, then delete {} by hand",
         handle.vm_id,
         handle.runtime_dir.display()
     ))
+}
+
+/// Completes a `handle` that a daemon recorded before a boot during which it died, with what the
+/// marker of that same boot says about it. Any other handle is only checked: see [`recorded_job`].
+///
+/// Fails if a process may have been started that neither of them names.
+fn recover_launch(handle: &VmHandle, marker: Option<&InstanceMarker>) -> Result<VmHandle, VmError> {
+    let own = InstanceMarker::of(handle);
+    let mut known = handle.clone();
+    if let Some(marker) = marker.filter(|marker| marker.is_of_same_boot(&own)) {
+        if own.aux_pid.is_none() {
+            (known.aux_pid, known.aux_pid_start_ticks) = marker.aux_process();
+        }
+        if own.pid.is_none() && own.cede_job_id.is_none() {
+            // The handle has the launch mode that was planned.
+            known.launch_mode = marker.launch_mode;
+            (known.pid, known.pid_start_ticks) = (marker.pid, marker.pid_start_ticks);
+            known.cede_job_id.clone_from(&marker.cede_job_id);
+        }
+    }
+    known.cede_job_id = recorded_job(&known, marker)?;
+    Ok(known)
+}
+
+/// Completes a handle that a daemon recorded before a boot during which it died, from the driver's own
+/// record of that boot. `destroy` does the same, but deletes that record. So save the result first,
+/// or nothing can prove any more that the VMM has stopped.
+///
+/// Stops nothing. Fails if a process may have been started that no record names.
+pub async fn resolve_recorded_launch(handle: &VmHandle) -> Result<VmHandle, VmError> {
+    let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
+    let marker = lock
+        .as_ref()
+        .map_or(Ok(None), RuntimeDirLock::read_marker)?;
+    recover_launch(handle, marker.as_ref())
 }
 
 /// Finds the Cede job that runs the VMM of `handle`, from the handle and the marker of its runtime
@@ -1274,6 +1318,9 @@ fn recorded_job(
     if let Some(marker) = marker {
         own.check_consistent(marker, handle)?;
         marker.check_known_launch(handle)?;
+        if marker.spawn_pending {
+            return Err(unproven_stop(handle, SPAWN_NEVER_RECORDED));
+        }
         // It may be the reservation of a later boot, which the job in the handle says nothing about.
         if marker.lacks_job_id() && !marker.has_same_vmm(&own) {
             return Err(unproven_stop(handle, JOB_ID_NEVER_RECEIVED));
@@ -1298,26 +1345,22 @@ fn recorded_job(
 pub(crate) enum VmmToStop {
     /// Started by this process.
     Owned(Arc<OwnedChild>),
-    /// Known only from the handle and the marker.
-    Recorded { cede_job_id: Option<String> },
+    /// Known only from the handle and the marker, which completed this copy of the handle.
+    Recorded(Box<VmHandle>),
 }
 
-/// Stops the VMM of a `handle` that this process did not boot, and returns what it proved to have
-/// stopped. Fails if the VMM may still be running. `cede_job_id` is from [`VmmToStop::Recorded`].
+/// Stops the VMM of a VM that this process did not boot, and returns what it proved to have stopped.
+/// Fails if the VMM may still be running. `known` is from [`VmmToStop::Recorded`].
 pub(crate) async fn stop_unowned_vmm(
     cede: &CedeCli,
-    handle: &VmHandle,
-    cede_job_id: Option<String>,
+    known: &VmHandle,
 ) -> Result<InstanceMarker, VmError> {
-    if let Some(job_id) = &cede_job_id {
+    if let Some(job_id) = &known.cede_job_id {
         cede.cancel_and_confirm(job_id).await?;
     }
     // Under Cede this is only the client, whose job has ended.
-    stop_recorded_pid(handle.pid, handle.pid_start_ticks).await?;
-    Ok(InstanceMarker {
-        cede_job_id,
-        ..InstanceMarker::of(handle)
-    })
+    stop_recorded_pid(known.pid, known.pid_start_ticks).await?;
+    Ok(InstanceMarker::of(known))
 }
 
 /// Why [`OwnedChildren::spawn`] returned no child.
@@ -1337,47 +1380,53 @@ impl From<SpawnError> for VmError {
     }
 }
 
-/// Starts the VMM of `handle` and sets its launch mode. Pass `cede` if `program` is `cede run`.
+/// Starts the VMM of `handle` and sets its launch mode and boot ID. Pass `cede` if `program` is
+/// `cede run`.
 ///
-/// A job can start before anything about its client is recorded. So the marker first gets a pending
-/// Cede job, which protects the disk if this daemon dies or cannot write the marker again. It stays
-/// if a client was started but lost. If nothing was started, the handle and the marker name no VMM.
+/// The VMM can run before anything about it is recorded. So the marker first reserves the launch,
+/// which protects the disk if this daemon dies or cannot write the marker again. The reservation
+/// stays if a `cede run` client was started but lost, and the handle then matches it. If nothing was
+/// started, the handle names no VMM, and no boot unless its helper process is from this one.
 pub(crate) async fn launch_vmm(
     children: &OwnedChildren,
     lock: &RuntimeDirLock,
     handle: &mut VmHandle,
+    boot_id: String,
     program: &Path,
     args: &[String],
     cede: Option<&CedeCli>,
 ) -> Result<Arc<OwnedChild>, VmError> {
-    let boot_id = Uuid::new_v4().to_string();
     children.ensure_vacant(&handle.vm_id).await?;
+    // Forget an earlier boot, or a retry after a failure below would use its ID again. A copy of the
+    // handle from that boot would then name the VMM of the retry.
+    let has_current_aux =
+        handle.aux_pid.is_some() && handle.boot_id.as_deref() == Some(boot_id.as_str());
+    if !has_current_aux {
+        handle.boot_id = None;
+        (handle.aux_pid, handle.aux_pid_start_ticks) = (None, None);
+    }
     (handle.pid, handle.pid_start_ticks, handle.cede_job_id) = (None, None, None);
     handle.launch_mode = LaunchMode::Unknown;
-    if cede.is_some() {
-        lock.write_pending_cede_marker(handle, &boot_id)?;
-    }
+    let launch_mode = match cede {
+        Some(_) => LaunchMode::Cede,
+        None => LaunchMode::Direct,
+    };
+    lock.reserve_launch(handle, &boot_id, launch_mode)?;
     let socket = &handle.control_socket_path;
+    let boot = Some(boot_id.clone());
     let spawned = children
-        .spawn(handle, socket, program, args, cede, Some(boot_id))
+        .spawn(handle, socket, program, args, cede, boot)
         .await;
     match spawned {
         Ok(vmm) => {
-            handle.launch_mode = match cede {
-                Some(_) => LaunchMode::Cede,
-                None => LaunchMode::Direct,
-            };
+            (handle.boot_id, handle.launch_mode) = (Some(boot_id), launch_mode);
             Ok(vmm)
         }
-        Err(SpawnError::NotStarted(err)) if cede.is_some() => {
-            Err(match lock.write_marker(handle) {
-                Ok(()) => err,
-                Err(marker_err) => VmError::ControlProtocol(format!(
-                    "{err}; restoring .instance.json failed: {marker_err}"
-                )),
-            })
+        Err(SpawnError::NotStarted(err)) => Err(lock.give_up_reservation(handle, err)),
+        Err(SpawnError::LostClient(err)) => {
+            (handle.boot_id, handle.launch_mode) = (Some(boot_id), launch_mode);
+            Err(err)
         }
-        Err(err) => Err(err.into()),
     }
 }
 
@@ -1393,7 +1442,7 @@ impl OwnedChildren {
     }
 
     /// Starts `program` for `handle`, after removing a stale file at `socket`. Pass `cede` if
-    /// `program` is `cede run`, and `boot_id` if it runs the VMM.
+    /// `program` is `cede run`.
     ///
     /// Does not use Tokio's `Command::spawn`, which can also fail after it created the process and
     /// does not say so. Here only the stderr pipe of a `cede run` client can fail after that.
@@ -1500,8 +1549,8 @@ impl OwnedChildren {
             vmm.check_records(handle, marker)?;
             return Ok(VmmToStop::Owned(vmm));
         }
-        let cede_job_id = recorded_job(handle, marker)?;
-        Ok(VmmToStop::Recorded { cede_job_id })
+        let known = recover_launch(handle, marker)?;
+        Ok(VmmToStop::Recorded(Box::new(known)))
     }
 
     /// Stops and reaps `owned`: `SIGTERM`, then `SIGKILL` after `grace`. Skips `SIGTERM` if
@@ -1537,7 +1586,7 @@ impl OwnedChildren {
         // rename, so it is never read half-written.
         let marker = read_marker_file(&handle.runtime_dir.join(MARKER_FILE))?;
         let (state, job_id) = match self.identify_with(marker.as_ref(), handle).await? {
-            VmmToStop::Recorded { cede_job_id } => (inspect_recorded_pid(handle)?, cede_job_id),
+            VmmToStop::Recorded(known) => (inspect_recorded_pid(&known)?, known.cede_job_id),
             VmmToStop::Owned(vmm) => match (vmm.exited_within(Duration::ZERO).await?, &vmm.cede) {
                 (None, _) => return Ok(VmRuntimeState::Running),
                 (Some(status), Some(client)) if !reports_job_end(status) => {
@@ -1609,8 +1658,8 @@ impl OwnedChildren {
 pub(crate) struct InstanceMarker {
     #[serde(default)]
     instance_id: Option<String>,
-    /// Unique to each start of a VMM, unlike `instance_id`: copies of a handle can be booted one
-    /// after another. `None` before that, and in markers of older versions.
+    /// Unique to each boot, unlike `instance_id`: copies of a handle can be booted one after another.
+    /// `None` before that, and in markers of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_id: Option<String>,
     pid: Option<u32>,
@@ -1623,24 +1672,69 @@ pub(crate) struct InstanceMarker {
     /// nothing in the marker can prove that its job has stopped. `pid` is the client, if known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cede_job_pending: bool,
+    /// A process other than a `cede run` client was about to be started, and may be running. Nothing
+    /// names it: this is cleared once its PID is recorded, or if it was not started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    spawn_pending: bool,
     #[serde(default)]
     launch_mode: LaunchMode,
 }
 
 impl InstanceMarker {
-    /// What `handle` records. It does not know its boot ID.
+    /// What `handle` records.
     fn of(handle: &VmHandle) -> Self {
         Self {
             instance_id: handle.instance_id.clone(),
-            boot_id: None,
+            boot_id: handle.boot_id.clone(),
             pid: handle.pid,
             pid_start_ticks: handle.pid_start_ticks,
             aux_pid: handle.aux_pid,
             aux_pid_start_ticks: handle.aux_pid_start_ticks,
             cede_job_id: handle.cede_job_id.clone(),
             cede_job_pending: false,
+            spawn_pending: false,
             launch_mode: handle.launch_mode,
         }
+    }
+
+    /// The helper process and its start time.
+    pub(crate) fn aux_process(&self) -> (Option<u32>, Option<u64>) {
+        (self.aux_pid, self.aux_pid_start_ticks)
+    }
+
+    /// Returns `true` if this marker shows that nothing was started: it is as `prepare` wrote it, or
+    /// as a boot that failed and stopped everything restored it.
+    fn is_clean_prepared(&self) -> bool {
+        self.boot_id.is_none()
+            && self.pid.is_none()
+            && self.aux_pid.is_none()
+            && self.cede_job_id.is_none()
+            && self.launch_mode == LaunchMode::Unknown
+            && !self.cede_job_pending
+            && !self.spawn_pending
+    }
+
+    /// Returns `true` if this marker is proven to be from the boot that `own` was recorded for, so
+    /// that what it names can be stopped for `own`.
+    ///
+    /// Until the VMM is reserved, the marker has no launch mode to compare: that boot has only come
+    /// to its helper process. A clean marker names no boot at all. It still answers for one that was
+    /// only planned, because a boot reserves the marker before it starts anything.
+    fn is_of_same_boot(&self, own: &Self) -> bool {
+        let same_instance = self.instance_id.is_some() && self.instance_id == own.instance_id;
+        let same_boot = self.boot_id.is_some() && self.boot_id == own.boot_id;
+        let precedes_vmm = self.launch_mode == LaunchMode::Unknown
+            && self.pid.is_none()
+            && self.cede_job_id.is_none()
+            && !self.cede_job_pending;
+        let clean_prepared_for_planned_boot = own.boot_id.is_some()
+            && own.pid.is_none()
+            && own.aux_pid.is_none()
+            && own.cede_job_id.is_none()
+            && self.is_clean_prepared();
+        same_instance
+            && ((same_boot && (self.launch_mode == own.launch_mode || precedes_vmm))
+                || clean_prepared_for_planned_boot)
     }
 
     /// Returns `true` if both are proven to name the same VMM process. A PID without a start time
@@ -1725,48 +1819,66 @@ impl InstanceMarker {
         self.instance_id.is_some() && self.instance_id != own.instance_id
     }
 
+    /// Returns `true` if this marker is proven to be for the VM and the boot of `own`. Either record
+    /// can lack the boot ID if an older version wrote it. They must then name the same VMM.
+    fn is_proven_for(&self, own: &Self) -> bool {
+        self.instance_id.is_some()
+            && self.instance_id == own.instance_id
+            && match (&self.boot_id, &own.boot_id) {
+                (Some(boot), Some(own_boot)) => boot == own_boot,
+                (None, None) => true,
+                _ => self.has_same_vmm(own),
+            }
+    }
+
     /// Returns `true` if this marker is for the VM of `own`. Without instance IDs, they must have a
     /// process in common.
     fn is_same_vm(&self, own: &Self) -> bool {
         if self.instance_id.is_some() || own.instance_id.is_some() {
             return self.instance_id == own.instance_id;
         }
-        self == own
+        (self.boot_id.is_some() && self.boot_id == own.boot_id)
+            || self == own
             || self.has_same_vmm(own)
-            || (self.aux_pid.is_some()
-                && (self.aux_pid, self.aux_pid_start_ticks)
-                    == (own.aux_pid, own.aux_pid_start_ticks))
+            || (self.aux_pid.is_some() && self.aux_process() == own.aux_process())
     }
 
     /// Returns `true` if a process or Cede job named here may be running, ignoring those also in
     /// `stopped`. Counts any other job as running: see [`Self::stopped_job`].
     ///
     /// `stopped` has a pending job only if the `cede run` client that this process owned proved that
-    /// its launch is over. That says nothing about a pending job of any other boot.
+    /// its launch is over, and a pending spawn only if this process reaped whatever it started. That
+    /// says nothing about any other boot.
     fn may_be_running(&self, stopped: &Self) -> bool {
         // The same client PID never vouches for a job.
-        let pending_ended = stopped.cede_job_pending
-            && self.instance_id.is_some()
-            && self.instance_id == stopped.instance_id
+        let same_launch = self.instance_id == stopped.instance_id
             && self.boot_id.is_some()
             && self.boot_id == stopped.boot_id
             && (self.pid.is_none() || self.names_same_pid(stopped));
+        let job_ended = stopped.cede_job_pending && same_launch && self.instance_id.is_some();
+        let spawn_ended = stopped.spawn_pending && same_launch;
         let other_job = self.cede_job_id.is_some() && self.cede_job_id != stopped.cede_job_id;
-        if other_job || self.has_unknown_launch() || (self.lacks_job_id() && !pending_ended) {
+        if other_job
+            || self.has_unknown_launch()
+            || (self.lacks_job_id() && !job_ended)
+            || (self.spawn_pending && !spawn_ended)
+        {
             return true;
         }
         let vmm = |m: &Self| (m.pid, m.pid_start_ticks);
-        let aux = |m: &Self| (m.aux_pid, m.aux_pid_start_ticks);
-        [(vmm(self), vmm(stopped)), (aux(self), aux(stopped))]
-            .into_iter()
-            .filter(|(recorded, stopped)| recorded != stopped)
-            .filter_map(|((pid, start_ticks), _)| Some((pid?, start_ticks)))
-            .any(|(pid, start_ticks)| {
-                !matches!(
-                    check_pid(Path::new("/proc"), pid, start_ticks),
-                    PidCheck::Dead | PidCheck::Mismatch
-                )
-            })
+        [
+            (vmm(self), vmm(stopped)),
+            (self.aux_process(), stopped.aux_process()),
+        ]
+        .into_iter()
+        .filter(|(recorded, stopped)| recorded != stopped)
+        .filter_map(|((pid, start_ticks), _)| Some((pid?, start_ticks)))
+        .any(|(pid, start_ticks)| {
+            !matches!(
+                check_pid(Path::new("/proc"), pid, start_ticks),
+                PidCheck::Dead | PidCheck::Mismatch
+            )
+        })
     }
 }
 
@@ -1798,12 +1910,34 @@ impl RuntimeDirLock {
         })
     }
 
-    /// Locks the directory, or returns `None` if it does not exist.
+    /// Locks the directory, or returns `None` if it does not exist. Fails if that cannot be told.
     pub(crate) async fn acquire_existing(runtime_dir: &Path) -> Result<Option<Self>, VmError> {
-        if !runtime_dir.exists() {
+        let exists = runtime_dir.try_exists().map_err(|source| VmError::Io {
+            op: "find runtime directory",
+            source,
+        })?;
+        if !exists {
             return Ok(None);
         }
         Self::acquire(runtime_dir).await.map(Some)
+    }
+
+    /// Runs `work` on a blocking thread that keeps the lock until `work` ends, even if the caller is
+    /// cancelled. All blocking work under the lock goes through here.
+    async fn run_blocking<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&Self) -> Result<T, VmError> + Send + 'static,
+    ) -> Result<T, VmError> {
+        tokio::task::spawn_blocking(move || {
+            // Moves in the whole guard. A closure that names only one of its fields captures only
+            // that one, and the lock would stay with the caller.
+            let lock = self;
+            let result = work(&lock);
+            drop(lock);
+            result
+        })
+        .await
+        .map_err(|err| VmError::ControlProtocol(format!("runtime directory task: {err}")))?
     }
 
     /// Locks the directory for a new VM. Fails if another VM may be running in it.
@@ -1874,8 +2008,7 @@ impl RuntimeDirLock {
         {
             stopped.cede_job_id = Some(job_id);
         }
-        // The blocking task owns the lock, so cancelling the caller cannot release it halfway.
-        tokio::task::spawn_blocking(move || {
+        self.run_blocking(move |lock| {
             if in_use || other_id || marker.may_be_running(&stopped) {
                 let same_id = marker.instance_id.is_some() && !other_id;
                 if !same_id && (own.pid.is_some() || (other_id && own.instance_id.is_some())) {
@@ -1893,10 +2026,9 @@ impl RuntimeDirLock {
             // Try every path. If one fails, keep the marker so that `destroy` can be repeated.
             let results: Vec<_> = paths.iter().map(|path| remove_path(path)).collect();
             results.into_iter().collect::<Result<(), _>>()?;
-            self.remove_marker()
+            remove_path(&lock.marker_path)
         })
         .await
-        .map_err(|err| VmError::ControlProtocol(format!("runtime file removal: {err}")))?
     }
 
     fn read_marker(&self) -> Result<Option<InstanceMarker>, VmError> {
@@ -1908,15 +2040,33 @@ impl RuntimeDirLock {
         self.write(&InstanceMarker::of(handle))
     }
 
-    /// Records that a `cede run` client is about to be started for `handle`, whose launch mode is
-    /// still [`LaunchMode::Unknown`].
-    fn write_pending_cede_marker(&self, handle: &VmHandle, boot_id: &str) -> Result<(), VmError> {
+    /// Records that a process is about to be started for `handle`: its VMM with `launch_mode`, or
+    /// with [`LaunchMode::Unknown`] its helper process.
+    pub(crate) fn reserve_launch(
+        &self,
+        handle: &VmHandle,
+        boot_id: &str,
+        launch_mode: LaunchMode,
+    ) -> Result<(), VmError> {
+        let through_cede = launch_mode == LaunchMode::Cede;
         self.write(&InstanceMarker {
             boot_id: Some(boot_id.to_owned()),
-            cede_job_pending: true,
-            launch_mode: LaunchMode::Cede,
+            cede_job_pending: through_cede,
+            spawn_pending: !through_cede,
+            launch_mode,
             ..InstanceMarker::of(handle)
         })
+    }
+
+    /// Withdraws [`Self::reserve_launch`] after `err` kept the process from being started. Returns
+    /// the error to report.
+    pub(crate) fn give_up_reservation(&self, handle: &VmHandle, err: VmError) -> VmError {
+        match self.write_marker(handle) {
+            Ok(()) => err,
+            Err(marker_err) => VmError::ControlProtocol(format!(
+                "{err}; restoring .instance.json failed: {marker_err}"
+            )),
+        }
     }
 
     /// Records `handle` after `vmm` was started for it. If that is a `cede run` client, its job is
@@ -1962,12 +2112,277 @@ impl RuntimeDirLock {
             })
     }
 
-    fn remove_marker(&self) -> Result<(), VmError> {
-        remove_path(&self.marker_path)
+    /// See [`preserve_runtime_files_for_forensics`].
+    fn preserve_files(&self, handle: &VmHandle, subdir: &str) -> Result<(), VmError> {
+        let refuse = |reason: String| {
+            let vm_id = &handle.vm_id;
+            VmError::InvalidSpec(format!("cannot keep the files of VM `{vm_id}`: {reason}"))
+        };
+        let own = InstanceMarker::of(handle);
+        let marker = self.read_marker()?;
+        if marker.as_ref().is_some_and(|m| !m.is_proven_for(&own)) {
+            let reason = "its runtime directory is recorded for another VM or another boot";
+            return Err(refuse(reason.to_owned()));
+        }
+        let dir = &handle.runtime_dir;
+        let disk_name = handle.primary_disk_path.file_name().and_then(OsStr::to_str);
+        let (Some(instance_id), Some(disk_name)) = (&handle.instance_id, disk_name) else {
+            return Err(refuse("its handle does not identify it".to_owned()));
+        };
+        // Missing if an earlier teardown got as far as deleting it.
+        let disk = regular_file(&dir.join(disk_name))?.map(|meta| file_id(&meta));
+        let kept = dir.join(subdir);
+        if let Some(meta) = metadata_if_exists(&kept)? {
+            let (copy, anchor, record) = if meta.is_dir() {
+                (
+                    regular_file(&kept.join(disk_name))?,
+                    regular_file(&kept.join(KEPT_ANCHOR_FILE))?,
+                    KeptProvenance::read(&kept)?,
+                )
+            } else {
+                (None, None, None)
+            };
+            let is_own = |(copy, record): (std::fs::Metadata, KeptProvenance)| {
+                let source = (record.source_disk_dev, record.source_disk_ino);
+                record.instance_id == *instance_id
+                    && record.boot_id == handle.boot_id
+                    && record.disk_name == disk_name
+                    && file_id(&copy) == (record.kept_disk_dev, record.kept_disk_ino)
+                    && copy.len() == record.kept_disk_len
+                    // Without it, a file that replaced the copy could have got the same inode.
+                    && anchor.is_some_and(|anchor| file_id(&anchor) == file_id(&copy))
+                    // Whoever writes to a shared file changes the evidence.
+                    && file_id(&copy) != source
+                    && disk.is_none_or(|disk| disk == source)
+            };
+            return copy
+                .zip(record)
+                .is_some_and(is_own)
+                .then_some(())
+                .ok_or_else(|| refuse(format!("{} is not a copy of its disk", kept.display())));
+        }
+        if marker.is_none() {
+            return Err(refuse(
+                "no .instance.json shows that they are its own".to_owned(),
+            ));
+        }
+        let Some(source_disk) = disk else {
+            return Err(refuse(format!("{disk_name} is missing")));
+        };
+        let partial = dir.join(partial_name(subdir));
+        remove_path(&partial)?;
+        let copy = || {
+            let failed = |source| VmError::Io {
+                op: "keep runtime files",
+                source,
+            };
+            copy_tree(dir, &partial, &[&kept, &partial]).map_err(failed)?;
+            let copy = partial.join(disk_name);
+            let kept_disk = regular_file(&copy)?
+                .filter(|meta| file_id(meta) != source_disk)
+                .ok_or_else(|| refuse(format!("{disk_name} was not copied")))?;
+            std::fs::hard_link(&copy, partial.join(KEPT_ANCHOR_FILE)).map_err(failed)?;
+            // Against writing to it by accident. Only its owner may read it, because the disk it was
+            // copied from can be private. It can still be deleted with its directory.
+            #[cfg(unix)]
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400))
+                .map_err(failed)?;
+            let record = KeptProvenance {
+                instance_id: instance_id.clone(),
+                boot_id: handle.boot_id.clone(),
+                disk_name: disk_name.to_owned(),
+                source_disk_dev: source_disk.0,
+                source_disk_ino: source_disk.1,
+                kept_disk_dev: kept_disk.dev(),
+                kept_disk_ino: kept_disk.ino(),
+                kept_disk_len: kept_disk.len(),
+            };
+            record.write(&partial).map_err(failed)?;
+            std::fs::rename(&partial, &kept).map_err(failed)
+        };
+        copy().inspect_err(|_| {
+            // An incomplete copy only takes up space.
+            let _ = remove_path(&partial);
+        })
     }
 }
 
+/// A second name for the kept disk, beside it. While it exists, no other file can get the inode in
+/// [`KeptProvenance`], even if the kept disk is deleted.
+const KEPT_ANCHOR_FILE: &str = ".gantry-kept.anchor";
+
+/// Recorded in a directory of kept files, so that no other directory is taken for one. The device
+/// number of some filesystems changes when they are mounted again. The files are then still there,
+/// but not accepted any more.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptProvenance {
+    instance_id: String,
+    boot_id: Option<String>,
+    disk_name: String,
+    /// The disk of the VM, which teardown deletes.
+    source_disk_dev: u64,
+    source_disk_ino: u64,
+    /// The private copy of it beside this record.
+    kept_disk_dev: u64,
+    kept_disk_ino: u64,
+    kept_disk_len: u64,
+}
+
+impl KeptProvenance {
+    const FILE: &str = ".gantry-kept.json";
+
+    /// Returns `None` if `dir` has no valid record.
+    fn read(dir: &Path) -> Result<Option<Self>, VmError> {
+        let path = dir.join(Self::FILE);
+        if regular_file(&path)?.is_none() {
+            return Ok(None);
+        }
+        let raw = std::fs::read(path).map_err(|source| VmError::Io {
+            op: "read .gantry-kept.json",
+            source,
+        })?;
+        Ok(serde_json::from_slice(&raw).ok())
+    }
+
+    fn write(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::write(dir.join(Self::FILE), serde_json::to_vec(self)?)
+    }
+}
+
+fn metadata_if_exists(path: &Path) -> Result<Option<std::fs::Metadata>, VmError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(VmError::Io {
+            op: "read metadata of runtime file",
+            source,
+        }),
+    }
+}
+
+/// The metadata of a regular file. `None` if there is no file, or if it is something else, such as a
+/// symlink.
+fn regular_file(path: &Path) -> Result<Option<std::fs::Metadata>, VmError> {
+    Ok(metadata_if_exists(path)?.filter(std::fs::Metadata::is_file))
+}
+
+/// The device and inode, which no two files have at the same time.
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// Where the files for `subdir` are collected until they are complete.
+fn partial_name(subdir: &str) -> String {
+    format!("{subdir}.tmp")
+}
+
+/// Copies the regular files below `from`, except hidden ones and those below `skip`.
+fn copy_tree(from: &Path, to: &Path, skip: &[&Path]) -> std::io::Result<()> {
+    let entries: Vec<_> = std::fs::read_dir(from)?.collect::<Result<_, _>>()?;
+    std::fs::create_dir(to)?;
+    for entry in entries {
+        let (path, name, kind) = (entry.path(), entry.file_name(), entry.file_type()?);
+        if skip.contains(&path.as_path()) {
+            continue;
+        }
+        if kind.is_dir() {
+            copy_tree(&path, &to.join(name), skip)?;
+        } else if kind.is_file() && !name.as_encoded_bytes().starts_with(b".") {
+            copy_regular_file(&path, &to.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `src` to the new file `dst`, with its permissions. Never a hard link: a later VM in the same
+/// runtime directory could write through it. Shares the blocks if the filesystem can.
+fn copy_regular_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let not_a_file = || {
+        let problem = format!("{} is not a regular file", src.display());
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, problem)
+    };
+    // Opening anything else, such as a FIFO, could block.
+    if !std::fs::symlink_metadata(src)?.is_file() {
+        return Err(not_a_file());
+    }
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(src)?;
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(meta.mode() & 0o777)
+        .open(dst)?;
+    std::io::copy(&mut source, &mut copy).map(drop)
+}
+
 const MARKER_FILE: &str = ".instance.json";
+
+/// Copies the files of a VM into `subdir` of its runtime directory, under the lock of that directory.
+/// The copies outlive `destroy`, which is the only way to stop a VMM and deletes its disk, and a later
+/// VM in the same directory. A guest that still runs can write to its disk meanwhile, so power it off
+/// first if it answers.
+///
+/// Can be repeated. `subdir` appears only once it is complete, with a record of the VM and its disk.
+/// An existing one is accepted only if that record matches, also after `destroy` has deleted the disk.
+///
+/// Fails, and changes nothing, if the directory is not recorded for the VM and boot of `handle`.
+pub async fn preserve_runtime_files_for_forensics(
+    handle: &VmHandle,
+    subdir: &str,
+) -> Result<(), VmError> {
+    check_subdir(subdir)?;
+    let Some(lock) = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await? else {
+        return Err(VmError::InvalidSpec(format!(
+            "cannot keep the files of VM `{}`: {} is missing",
+            handle.vm_id,
+            handle.runtime_dir.display()
+        )));
+    };
+    let (handle, subdir) = (handle.clone(), subdir.to_owned());
+    lock.run_blocking(move |lock| lock.preserve_files(&handle, &subdir))
+        .await
+}
+
+/// Deletes `subdir` of a runtime directory whose VM was destroyed, under the lock of that directory,
+/// and what an interrupted [`preserve_runtime_files_for_forensics`] left of it. Succeeds if there is
+/// none.
+///
+/// Deletes nothing if a VM is recorded in the directory: it then belongs to that VM. Never touches
+/// anything else.
+pub async fn remove_kept_subdir_if_vacant(runtime_dir: &Path, subdir: &str) -> Result<(), VmError> {
+    check_subdir(subdir)?;
+    let Some(lock) = RuntimeDirLock::acquire_existing(runtime_dir).await? else {
+        return Ok(());
+    };
+    let paths = [subdir, &partial_name(subdir)].map(|name| runtime_dir.join(name));
+    lock.run_blocking(move |lock| {
+        if metadata_if_exists(&lock.marker_path)?.is_some() {
+            return Ok(());
+        }
+        paths.iter().try_for_each(|path| remove_path(path))
+    })
+    .await
+}
+
+/// Fails unless `subdir` is a single, visible path component.
+fn check_subdir(subdir: &str) -> Result<(), VmError> {
+    if subdir.is_empty()
+        || subdir.starts_with('.')
+        || subdir.contains("..")
+        || subdir.contains(['/', '\\'])
+    {
+        return Err(VmError::InvalidSpec(format!(
+            "invalid runtime subdirectory {subdir:?}"
+        )));
+    }
+    Ok(())
+}
 
 fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
     match std::fs::read(path) {
@@ -1983,7 +2398,7 @@ fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
 }
 
 /// Removes a file or a directory tree. Succeeds if there is none.
-fn remove_path(path: &Path) -> Result<(), VmError> {
+pub(crate) fn remove_path(path: &Path) -> Result<(), VmError> {
     let removed = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
@@ -2050,6 +2465,8 @@ pub(crate) async fn abort_boot(
             boot_id: started.iter().find_map(|(_, owned)| owned.boot_id.clone()),
             cede_job_id: handle.cede_job_id.take().or_else(late_job_id),
             cede_job_pending: started.iter().any(|(_, owned)| owned.cede.is_some()),
+            // A process that is not a `cede run` client either is in `started` or never ran.
+            spawn_pending: true,
             ..InstanceMarker::of(handle)
         };
         handle.clear_pids();

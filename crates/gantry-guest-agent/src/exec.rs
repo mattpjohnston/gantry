@@ -121,8 +121,18 @@ pub(crate) async fn run(
     stream: &Stream,
     body: AgentRequest,
     input: Input,
-    stop: oneshot::Receiver<()>,
+    mut stop: oneshot::Receiver<()>,
 ) -> Result<AgentResponse, ProtocolError> {
+    // A cancel that came first must not let the program run even briefly.
+    if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(AgentResponse::ExecExit {
+            stream_id: stream.id,
+            code: None,
+            signal: None,
+            timed_out: false,
+            truncated: true,
+        });
+    }
     let AgentRequest::ExecStart {
         argv,
         cwd,

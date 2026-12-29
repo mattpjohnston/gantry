@@ -5,7 +5,8 @@ use std::path::Path;
 use gantry_vm::{
     CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LaunchMode,
     LeaseRecord, LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource,
-    VmError, check_owner_permission, check_pid, parse_proc_stat_start_ticks, sanitize_guest_output,
+    VmError, check_owner_permission, check_pid, parse_proc_stat_start_ticks, remove_dir_if_exists,
+    sanitize_guest_output,
 };
 use serde_json::{Value, json};
 
@@ -594,6 +595,94 @@ fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
 }
 
 #[test]
+fn retention_marked_beforehand_can_be_completed_during_teardown() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    for state in ["running", "destroying"] {
+        let marked = json!({"state": state, "retain_for_forensics": true, "instance_id": "i",
+            "boot_id": "b", "image_digest": "d", "egress_mode": "none", "config_fingerprint": "f"});
+        let lease = seed(&store, &marked)?;
+        let kept = store.complete_forensic_retention(&lease.lease_id, 1_500)?;
+        assert_eq!(kept.kept_until_epoch_s(), Some(5_100));
+        assert!(!kept.retain_for_forensics);
+        assert_eq!((&kept.instance_id, &kept.boot_id), (&None, &None));
+        // What the VM was stays known for receipts.
+        assert_eq!(
+            (
+                &kept.image_digest,
+                &kept.egress_mode,
+                &kept.config_fingerprint
+            ),
+            (
+                &lease.image_digest,
+                &lease.egress_mode,
+                &lease.config_fingerprint
+            )
+        );
+        // Keeping it again must not extend retention.
+        let again = store.complete_forensic_retention(&lease.lease_id, 2_000);
+        assert!(again.is_err());
+    }
+    for refused in [
+        json!({"state": "destroying"}),
+        json!({"state": "destroying", "retain_for_forensics": true, "keep_on_fail_secs": null}),
+        json!({"state": "destroying", "retain_for_forensics": true, "keep_on_fail_secs": 0}),
+        json!({"state": "released", "retain_for_forensics": true}),
+    ] {
+        let lease = seed(&store, &refused)?;
+        let kept = store.complete_forensic_retention(&lease.lease_id, NOW);
+        assert!(kept.is_err(), "{refused}");
+        assert_eq!(store.get(&lease.lease_id)?, Some(lease));
+    }
+    Ok(())
+}
+
+type Reconcile = fn(&LeaseStore) -> Result<Vec<LeaseRecord>, VmError>;
+
+#[test]
+fn only_the_end_of_retention_marks_artifacts_for_deletion() -> TestResult {
+    let reconcile: [Reconcile; 2] = [
+        |store| store.reconcile_on_startup(NOW),
+        |store| store.mark_expired_for_reconciliation(NOW),
+    ];
+    for reconcile in reconcile {
+        let tmp = tempfile::tempdir()?;
+        let store = LeaseStore::open(tmp.path())?;
+        let kept = seed(
+            &store,
+            &json!({"state": "kept_for_forensics", "keep_on_fail_secs": 1}),
+        )?;
+        let expired = seed(
+            &store,
+            &json!({"state": "running", "idle_timeout_secs": 1,
+            "retain_for_forensics": true}),
+        )?;
+        assert_eq!(reconcile(&store)?.len(), 2);
+        let load = |lease: &LeaseRecord| -> TestResult<LeaseRecord> {
+            Ok(store.get(&lease.lease_id)?.ok_or("lease missing")?)
+        };
+        let flags = |lease: LeaseRecord| {
+            (
+                lease.state,
+                lease.cleanup_artifacts_on_release,
+                lease.retain_for_forensics,
+            )
+        };
+        assert_eq!(flags(load(&kept)?), (LeaseState::Destroying, true, false));
+        assert_eq!(
+            flags(load(&expired)?),
+            (LeaseState::Destroying, false, true)
+        );
+        // Another restart does not lose the mark. The release does.
+        store.reconcile_on_startup(NOW)?;
+        assert_eq!(flags(load(&kept)?), (LeaseState::Destroying, true, false));
+        let released = store.mark_released(&kept.lease_id, NOW)?;
+        assert_eq!(flags(released), (LeaseState::Released, false, false));
+    }
+    Ok(())
+}
+
+#[test]
 fn release_clears_live_pids_and_committed_memory() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let store = LeaseStore::open(tmp.path())?;
@@ -605,6 +694,40 @@ fn release_clears_live_pids_and_committed_memory() -> TestResult {
     assert_eq!((released.pid, released.pid_start_ticks), (None, None));
     assert_eq!(released.launch_mode, LaunchMode::Unknown);
     assert_eq!(store.total_committed_memory_mib()?, 0);
+    Ok(())
+}
+
+#[test]
+fn directory_that_cannot_be_reached_is_not_reported_as_removed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let (sealed, file) = (tmp.path().join("sealed"), tmp.path().join("file"));
+    let artifacts = sealed.join("artifacts");
+    fs::create_dir_all(artifacts.join("run"))?;
+    fs::write(&file, "")?;
+    remove_dir_if_exists(&tmp.path().join("missing"))?;
+
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000))?;
+    let unreachable = remove_dir_if_exists(&artifacts);
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700))?;
+    let not_a_dir = remove_dir_if_exists(&file.join("artifacts"));
+    for result in [unreachable, not_a_dir] {
+        assert!(matches!(result, Err(VmError::Io { .. })), "{result:?}");
+    }
+    remove_dir_if_exists(&artifacts)?;
+    assert!(!artifacts.exists());
+    Ok(())
+}
+
+#[test]
+fn lease_that_cannot_be_read_is_not_reported_as_missing() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let lease = seed(&store, &json!({}))?;
+    let leases = tmp.path().join("leases");
+    fs::rename(&leases, tmp.path().join("moved"))?;
+    fs::write(&leases, "")?;
+    assert!(store.get(&lease.lease_id).is_err());
     Ok(())
 }
 

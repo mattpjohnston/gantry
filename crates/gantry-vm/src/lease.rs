@@ -116,6 +116,36 @@ pub struct LeaseRecord {
     /// reacquired, but it counts toward committed memory until it is torn down.
     #[serde(default)]
     pub superseded: bool,
+    /// The `VmHandle::instance_id` of its VM. Record it before boot: teardown compares it with the
+    /// driver's own record of the runtime directory.
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    /// The `VmHandle::boot_id` of its VM. Record it before boot, with `instance_id` and
+    /// `launch_mode`: if the daemon dies during the boot, teardown finds the VMM by these three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    /// The VM failed and its disk is to be kept. Record it before teardown starts, which then ends
+    /// with [`LeaseStore::complete_forensic_retention`] however often it is retried.
+    #[serde(default)]
+    pub retain_for_forensics: bool,
+    /// Retention has ended. Teardown must delete the kept disk and `artifact_dir` before
+    /// [`LeaseStore::mark_released`].
+    #[serde(default)]
+    pub cleanup_artifacts_on_release: bool,
+    /// Digest of the image that the VM was created from, if it is known.
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    /// Network mode that the VM was created with.
+    #[serde(default)]
+    pub egress_mode: Option<String>,
+    /// Canonical form of the boot and network configuration that the VM was created with. A request
+    /// with another one cannot reuse the lease.
+    #[serde(default)]
+    pub config_fingerprint: Option<String>,
+    /// Total time for which Cede had paused the VM when `last_active_epoch_s` was last set. Only
+    /// pauses after that extend the idle timer.
+    #[serde(default)]
+    pub pause_total_ms_baseline: u64,
 }
 
 impl LeaseRecord {
@@ -156,6 +186,9 @@ impl LeaseRecord {
     /// Keeps an unverifiable PID, with no start time. Teardown refuses to signal it and keeps the
     /// disk. Always keeps the Cede job ID and the launch mode, because the job can outlive its
     /// client. Fails if a PID cannot be checked, because its VM may still be running.
+    ///
+    /// For a `KeptForForensics` lease this ends the retention, so it records that the kept files
+    /// are to be deleted: the new state no longer shows that.
     fn for_teardown(&self, proc_root: &Path) -> Result<Self, VmError> {
         let verify = |pid: Option<u32>, start_ticks| match pid {
             None => Ok(None),
@@ -170,8 +203,11 @@ impl LeaseRecord {
         };
         let pid = verify(self.pid, self.pid_start_ticks)?;
         let aux_pid = verify(self.aux_pid, self.aux_pid_start_ticks)?;
+        let was_kept = self.state == LeaseState::KeptForForensics;
         Ok(Self {
             state: LeaseState::Destroying,
+            cleanup_artifacts_on_release: self.cleanup_artifacts_on_release || was_kept,
+            retain_for_forensics: self.retain_for_forensics && !was_kept,
             pid,
             aux_pid,
             pid_start_ticks: self.pid_start_ticks.filter(|_| pid.is_some()),
@@ -553,6 +589,14 @@ impl LeaseStore {
             artifact_dir: None,
             revision: 0,
             superseded: false,
+            instance_id: None,
+            boot_id: None,
+            retain_for_forensics: false,
+            cleanup_artifacts_on_release: false,
+            image_digest: None,
+            egress_mode: None,
+            config_fingerprint: None,
+            pause_total_ms_baseline: 0,
         };
         Ok((self.save_unlocked(record)?, true))
     }
@@ -560,14 +604,16 @@ impl LeaseStore {
     /// Loads a lease by ID.
     pub fn get(&self, lease_id: &str) -> Result<Option<LeaseRecord>, VmError> {
         validate_lease_id(lease_id)?;
-        let path = self.lease_path(lease_id);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read(&path).map_err(|source| VmError::Io {
-            op: "read lease record",
-            source,
-        })?;
+        let raw = match fs::read(self.lease_path(lease_id)) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(VmError::Io {
+                    op: "read lease record",
+                    source,
+                });
+            }
+        };
         let parsed = serde_json::from_slice(&raw).map_err(|err| {
             VmError::ControlProtocol(format!("corrupt lease `{lease_id}`: {err}"))
         })?;
@@ -712,6 +758,29 @@ impl LeaseStore {
         self.retire(lease, LeaseState::KeptForForensics, now_epoch_s)
     }
 
+    /// Like [`Self::mark_kept_for_forensics`], but also for a lease that is being torn down.
+    ///
+    /// Rejects a lease that was not marked with `retain_for_forensics` beforehand, because its disk
+    /// may be gone.
+    pub fn complete_forensic_retention(
+        &self,
+        lease_id: &str,
+        now_epoch_s: u64,
+    ) -> Result<LeaseRecord, VmError> {
+        let _guard = StoreLockGuard::acquire(&self.root_dir)?;
+        let lease = self.require(lease_id)?;
+        if lease.state.is_terminal()
+            || !lease.retain_for_forensics
+            || lease.keep_on_fail_secs.is_none_or(|secs| secs == 0)
+        {
+            return Err(VmError::InvalidSpec(format!(
+                "lease `{lease_id}` in state {:?} is not marked to be kept",
+                lease.state
+            )));
+        }
+        self.retire(lease, LeaseState::KeptForForensics, now_epoch_s)
+    }
+
     /// Records that teardown finished. Releasing a released lease changes nothing.
     ///
     /// Destroy the VM first: this clears its PIDs and Cede job from the lease.
@@ -738,12 +807,19 @@ impl LeaseStore {
         lease.aux_pid_start_ticks = None;
         lease.cede_job_id = None;
         lease.launch_mode = LaunchMode::Unknown;
+        lease.instance_id = None;
+        lease.boot_id = None;
+        lease.retain_for_forensics = false;
+        if state == LeaseState::Released {
+            lease.cleanup_artifacts_on_release = false;
+        }
         self.save_unlocked(lease)
     }
 
     /// Finds leases left over from an earlier daemon and moves them to
     /// [`LeaseState::Destroying`]. The caller must tear each one down, then call
-    /// [`Self::mark_released`].
+    /// [`Self::mark_released`], or [`Self::complete_forensic_retention`] if the lease is marked with
+    /// `retain_for_forensics`.
     ///
     /// Call this once at daemon startup, before accepting requests. A lease that another process
     /// is still preparing has no PID yet and would be reclaimed.
@@ -1050,13 +1126,13 @@ pub fn now_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Removes a directory recursively if it exists.
+/// Removes a directory recursively if it exists. Fails if that cannot be told.
 pub fn remove_dir_if_exists(path: &Path) -> Result<(), VmError> {
-    if path.exists() {
-        fs::remove_dir_all(path).map_err(|source| VmError::Io {
+    match fs::remove_dir_all(path) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(VmError::Io {
             op: "remove_dir_all",
             source,
-        })?;
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }

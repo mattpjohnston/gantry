@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::num::NonZeroU32;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,8 @@ use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
     GuestWorkload, LaunchMode, NetworkSpec, PidCheck, QemuDesktopBackend, TerminateOutcome,
     VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_pid, parse_proc_stat_start_ticks,
-    read_linux_pid_start_ticks, terminate_verified_pid,
+    preserve_runtime_files_for_forensics, read_linux_pid_start_ticks, remove_kept_subdir_if_vacant,
+    terminate_verified_pid,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -68,6 +69,7 @@ fn unowned_handle(dir: &Path, pid: u32, pid_start_ticks: Option<u64>) -> TestRes
     Ok(VmHandle {
         vm_id: "vm-1".to_owned(),
         instance_id: None,
+        boot_id: None,
         backend: "test".to_owned(),
         os: GuestOs::Linux,
         runtime_dir: dir.to_path_buf(),
@@ -104,6 +106,360 @@ fn backends() -> [Box<dyn VmBackend>; 2] {
         Box::new(CloudHypervisorBackend::default()),
         Box::new(QemuDesktopBackend::default()),
     ]
+}
+
+#[tokio::test]
+async fn kept_files_are_deleted_only_from_a_vacant_runtime_directory() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("runtime");
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    assert!(!dir.exists());
+
+    let kept = dir.join("kept/tpm");
+    fs::create_dir_all(&kept)?;
+    fs::write(kept.join("state"), "old")?;
+    fs::create_dir(dir.join("kept.tmp"))?;
+    let handle = unowned_handle(&dir, 1, None)?;
+    fs::write(dir.join("rootfs.raw"), "disk of another VM")?;
+    fs::write(dir.join(".instance.json"), "{}")?;
+    fs::write(tmp.path().join("outside"), "")?;
+    for name in [
+        "",
+        ".",
+        "..",
+        ".instance.json",
+        "../outside",
+        "kept/tpm",
+        "a\\b",
+        "a..b",
+        "/etc",
+    ] {
+        let removed = remove_kept_subdir_if_vacant(&dir, name).await;
+        assert!(matches!(removed, Err(VmError::InvalidSpec(_))), "{name:?}");
+        let kept = preserve_runtime_files_for_forensics(&handle, name).await;
+        assert!(matches!(kept, Err(VmError::InvalidSpec(_))), "{name:?}");
+    }
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    assert!(kept.join("state").exists(), "another VM owns the directory");
+
+    fs::remove_file(dir.join(".instance.json"))?;
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    assert!(!dir.join("kept").exists() && !dir.join("kept.tmp").exists());
+    assert!(dir.join("rootfs.raw").exists() && dir.join(".runtime.lock").exists());
+    // Repeating it changes nothing.
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_removal_of_kept_files_keeps_the_runtime_lock_until_it_ends() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("runtime");
+    let kept = dir.join("kept");
+    fs::create_dir_all(&kept)?;
+    // Enough files for the removal to still be running when it is cancelled.
+    let names: Vec<_> = (0..20_000).map(|n| kept.join(n.to_string())).collect();
+    for name in &names {
+        fs::write(name, b"")?;
+    }
+    let removing = tokio::spawn({
+        let dir = dir.clone();
+        async move { remove_kept_subdir_if_vacant(&dir, "kept").await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Files are removed in the order in which the directory lists them.
+    let first = fs::read_dir(&kept)?.next().ok_or("no files")??.path();
+    while first.exists() {
+        assert!(Instant::now() < deadline, "removal never started");
+        tokio::task::yield_now().await;
+    }
+    removing.abort();
+    let _ = removing.await;
+
+    let lock_file = fs::File::open(dir.join(".runtime.lock"))?;
+    // Otherwise the removal was over before it could be cancelled, and this would prove nothing.
+    assert!(matches!(
+        lock_file.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    lock_file.lock()?;
+    assert!(!kept.exists(), "the lock was free during the removal");
+    Ok(())
+}
+
+/// A VM that never booted, with its marker, some files and a disk called `disk_name`.
+fn prepared_vm(dir: &Path, disk_name: &str) -> TestResult<VmHandle> {
+    fs::create_dir_all(dir.join("tpm"))?;
+    fs::write(dir.join("tpm/state"), "tpm")?;
+    let disk = dir.join(disk_name);
+    fs::write(&disk, "guest disk")?;
+    let handle = VmHandle {
+        instance_id: Some("instance".to_owned()),
+        boot_id: Some("boot".to_owned()),
+        primary_disk_path: disk,
+        ..unbooted(&unowned_handle(dir, 1, None)?)
+    };
+    fs::write(dir.join(".instance.json"), serde_json::to_vec(&handle)?)?;
+    Ok(handle)
+}
+
+#[tokio::test]
+async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestResult {
+    for disk_name in ["rootfs.raw", "disk.qcow2"] {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let handle = prepared_vm(dir, disk_name)?;
+        fs::set_permissions(dir.join(disk_name), fs::Permissions::from_mode(0o600))?;
+        // An earlier attempt was interrupted.
+        fs::create_dir(dir.join("kept.tmp"))?;
+        fs::write(dir.join("kept.tmp/partial"), "")?;
+        preserve_runtime_files_for_forensics(&handle, "kept").await?;
+
+        let kept = dir.join("kept");
+        let (disk, copy) = (
+            fs::metadata(dir.join(disk_name))?,
+            fs::metadata(kept.join(disk_name))?,
+        );
+        assert_ne!((copy.dev(), copy.ino()), (disk.dev(), disk.ino()));
+        // The second name of the copy keeps its inode from being used again.
+        let anchor = fs::metadata(kept.join(".gantry-kept.anchor"))?;
+        assert_eq!((copy.nlink(), disk.nlink()), (2, 1));
+        assert_eq!((anchor.dev(), anchor.ino()), (copy.dev(), copy.ino()));
+        assert_eq!(copy.permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::read_to_string(kept.join("tpm/state"))?, "tpm");
+        assert!(!kept.join("partial").exists() && !dir.join("kept.tmp").exists());
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(kept.join(".gantry-kept.json"))?)?;
+        assert_eq!(
+            record,
+            serde_json::json!({"instance_id": "instance", "boot_id": "boot",
+                "disk_name": disk_name,
+                "source_disk_dev": disk.dev(), "source_disk_ino": disk.ino(),
+                "kept_disk_dev": copy.dev(), "kept_disk_ino": copy.ino(),
+                "kept_disk_len": "guest disk".len()})
+        );
+
+        // Also after a teardown has deleted the disk, and then the marker.
+        preserve_runtime_files_for_forensics(&handle, "kept").await?;
+        for deleted in [disk_name, ".instance.json"] {
+            fs::remove_file(dir.join(deleted))?;
+            preserve_runtime_files_for_forensics(&handle, "kept").await?;
+        }
+        assert_eq!(fs::read_to_string(kept.join(disk_name))?, "guest disk");
+
+        // Without them there is nothing to show that a VM was here.
+        remove_kept_subdir_if_vacant(dir, "kept").await?;
+        assert!(!kept.exists(), "the read-only copy or its anchor was left");
+        let missing = preserve_runtime_files_for_forensics(&handle, "kept").await;
+        assert!(missing.is_err() && !kept.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResult {
+    for disk_name in ["rootfs.raw", "disk.qcow2"] {
+        for spoof in [
+            "no record",
+            "hard link",
+            "other disk",
+            "renamed disk",
+            "grown disk",
+            "missing anchor",
+            "symlinked anchor",
+            "other boot",
+            "symlinked disk",
+            "symlinked record",
+            "symlink",
+            "file",
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path();
+            let handle = prepared_vm(dir, disk_name)?;
+            preserve_runtime_files_for_forensics(&handle, "kept").await?;
+            let (kept, elsewhere) = (dir.join("kept"), dir.join("elsewhere"));
+            let (copy, record) = (kept.join(disk_name), kept.join(".gantry-kept.json"));
+            let anchor = kept.join(".gantry-kept.anchor");
+            match spoof {
+                "no record" => fs::remove_file(record)?,
+                "hard link" => spoof_with_hard_link(&handle, &kept)?,
+                // As long as the original, and it would get the same inode if that was free.
+                "other disk" => {
+                    fs::remove_file(&copy)?;
+                    fs::write(&copy, "other disk")?;
+                }
+                "renamed disk" => {
+                    fs::write(&elsewhere, "other disk")?;
+                    fs::rename(&elsewhere, &copy)?;
+                }
+                "grown disk" => {
+                    fs::set_permissions(&copy, fs::Permissions::from_mode(0o600))?;
+                    fs::write(&copy, "guest disk and more")?;
+                }
+                "missing anchor" => fs::remove_file(anchor)?,
+                "symlinked anchor" => {
+                    fs::remove_file(&anchor)?;
+                    symlink(&copy, &anchor)?;
+                }
+                "other boot" => {
+                    fs::write(
+                        &record,
+                        fs::read_to_string(&record)?.replace("boot\"", "2\""),
+                    )?;
+                }
+                "symlinked disk" => {
+                    fs::remove_file(&copy)?;
+                    symlink(dir.join(disk_name), &copy)?;
+                }
+                "symlinked record" => {
+                    fs::rename(&record, &elsewhere)?;
+                    symlink(&elsewhere, &record)?;
+                }
+                "symlink" => {
+                    fs::rename(&kept, &elsewhere)?;
+                    symlink(&elsewhere, &kept)?;
+                }
+                _ => {
+                    fs::remove_dir_all(&kept)?;
+                    fs::write(&kept, "")?;
+                }
+            }
+            let refused = preserve_runtime_files_for_forensics(&handle, "kept").await;
+            assert!(matches!(refused, Err(VmError::InvalidSpec(_))), "{spoof}");
+            let disk = fs::read_to_string(&handle.primary_disk_path)?;
+            assert_eq!(disk, "guest disk", "{spoof}");
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the kept disk with a hard link to the disk of the VM, and makes the anchor and the record
+/// match.
+fn spoof_with_hard_link(handle: &VmHandle, kept: &Path) -> TestResult {
+    let disk = &handle.primary_disk_path;
+    let copy = kept.join(disk.file_name().ok_or("no disk name")?);
+    for name in [copy, kept.join(".gantry-kept.anchor")] {
+        fs::remove_file(&name)?;
+        fs::hard_link(disk, &name)?;
+    }
+    let path = kept.join(".gantry-kept.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let shared = fs::metadata(disk)?;
+    assert_eq!(record["source_disk_ino"], shared.ino());
+    record["kept_disk_dev"] = shared.dev().into();
+    record["kept_disk_ino"] = shared.ino().into();
+    Ok(fs::write(path, record.to_string())?)
+}
+
+#[tokio::test]
+async fn hard_linked_evidence_is_refused_also_once_the_disk_is_gone() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let handle = prepared_vm(tmp.path(), "rootfs.raw")?;
+    preserve_runtime_files_for_forensics(&handle, "kept").await?;
+    spoof_with_hard_link(&handle, &tmp.path().join("kept"))?;
+    fs::remove_file(&handle.primary_disk_path)?;
+    let refused = preserve_runtime_files_for_forensics(&handle, "kept").await;
+    assert!(matches!(refused, Err(VmError::InvalidSpec(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_vm_in_the_same_directory_cannot_change_kept_files() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for (dir, host, names) in [
+        (
+            ch_dir.path(),
+            FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+            &["rootfs.raw", "vm-config.json"][..],
+        ),
+        (
+            qemu_dir.path(),
+            FakeHost::qemu(qemu_dir.path())?,
+            &["disk.qcow2", "nvram.qcow2", "tpm/state", "qemu-argv.json"],
+        ),
+    ] {
+        let run_dir = &host.spec.runtime_dir;
+        let prepare = async |bytes: &str| -> TestResult<VmHandle> {
+            fs::create_dir_all(dir.join("base-tpm"))?;
+            for base in ["base.raw", "nvram.fd", "base-tpm/state"] {
+                fs::write(dir.join(base), bytes)?;
+            }
+            let handle = host.backend.prepare(&host.spec).await?;
+            // The fake `qemu-img` creates an empty disk. This writes to it as a guest would.
+            fs::write(&handle.primary_disk_path, bytes)?;
+            Ok(handle)
+        };
+        let read = |dir: &Path| -> TestResult<Vec<(Vec<u8>, u64)>> {
+            let file = |name: &&str| {
+                Ok((
+                    fs::read(dir.join(name))?,
+                    fs::metadata(dir.join(name))?.ino(),
+                ))
+            };
+            names.iter().map(file).collect()
+        };
+        let first = prepare("vm1-bytes").await?;
+        preserve_runtime_files_for_forensics(&first, "kept").await?;
+        let kept = read(&run_dir.join("kept"))?;
+        // Files with another name must not change either, whatever gave them that name.
+        let linked = dir.join("linked");
+        fs::create_dir_all(linked.join("tpm"))?;
+        for name in names {
+            fs::hard_link(run_dir.join(name), linked.join(name))?;
+        }
+        let links = read(&linked)?;
+
+        let second = prepare("vm2-bytes").await?;
+        let active = read(run_dir)?;
+        host.backend.destroy(&first).await?;
+        assert_eq!(read(&run_dir.join("kept"))?, kept);
+        assert_eq!(read(&linked)?, links);
+        assert_eq!(read(run_dir)?, active);
+        for (index, name) in names.iter().enumerate() {
+            assert_ne!(kept[index].1, active[index].1, "{name}");
+            // The driver writes the same configuration for both VMs.
+            if !["vm-config.json", "qemu-argv.json"].contains(name) {
+                assert_eq!(kept[index].0, b"vm1-bytes", "{name}");
+                assert_eq!(active[index].0, b"vm2-bytes", "{name}");
+            }
+        }
+        // The kept files are not those of the second VM.
+        let refused = preserve_runtime_files_for_forensics(&second, "kept").await;
+        assert!(matches!(refused, Err(VmError::InvalidSpec(_))));
+        host.backend.destroy(&second).await?;
+        assert_eq!(read(&run_dir.join("kept"))?, kept);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_handle_cannot_keep_the_files_of_another_vm() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let current = prepared_vm(dir, "rootfs.raw")?;
+    fs::create_dir(dir.join("kept.tmp"))?;
+    fs::write(dir.join("kept.tmp/of-current"), "")?;
+    for (instance_id, boot_id) in [
+        (Some("older"), Some("boot")),
+        (Some("older"), None),
+        (Some("instance"), Some("older boot")),
+        (Some("instance"), None),
+        (None, None),
+    ] {
+        let stale = VmHandle {
+            instance_id: instance_id.map(str::to_owned),
+            boot_id: boot_id.map(str::to_owned),
+            ..current.clone()
+        };
+        let refused = preserve_runtime_files_for_forensics(&stale, "kept").await;
+        assert!(
+            matches!(refused, Err(VmError::InvalidSpec(_))),
+            "{refused:?}"
+        );
+        assert!(dir.join("kept.tmp/of-current").exists() && !dir.join("kept").exists());
+        assert_eq!(fs::metadata(&current.primary_disk_path)?.nlink(), 1);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -330,6 +686,7 @@ while True:
 /// The handle as it was before boot.
 fn unbooted(handle: &VmHandle) -> VmHandle {
     VmHandle {
+        boot_id: None,
         pid: None,
         pid_start_ticks: None,
         aux_pid: None,

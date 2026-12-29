@@ -14,8 +14,8 @@ use crate::backend::{
 };
 use crate::cloud_hypervisor::{
     CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
-    build_vmm_launch_argv, launch_vmm, record_cede_job, run_to_completion, socket_wait_timeout,
-    stop_recorded_pid, stop_unowned_vmm, wait_for_unix_socket_or_exit,
+    build_vmm_launch_argv, launch_vmm, record_cede_job, remove_path, run_to_completion,
+    socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -351,6 +351,14 @@ impl QemuDesktopBackend {
         let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
         let disk_overlay = spec.runtime_dir.join("disk.qcow2");
+        let nvram_clone = spec.runtime_dir.join("nvram.qcow2");
+        let argv_path = spec.runtime_dir.join("qemu-argv.json");
+        // Never write into a file of an earlier VM, which may have other names. Its TPM must not
+        // reach a VM without one either.
+        let tpm_path = spec.runtime_dir.join("tpm");
+        for stale in [&disk_overlay, &nvram_clone, &tpm_path, &argv_path] {
+            remove_path(stale)?;
+        }
         let overlay_out = Command::new(&self.qemu_img)
             .arg("create")
             .arg("-q")
@@ -375,7 +383,6 @@ impl QemuDesktopBackend {
             });
         }
 
-        let nvram_clone = spec.runtime_dir.join("nvram.qcow2");
         tokio::fs::copy(base_nvram_path, &nvram_clone)
             .await
             .map_err(|source| VmError::Io {
@@ -384,9 +391,8 @@ impl QemuDesktopBackend {
             })?;
 
         let (tpm_dir, swtpm_socket) = if let Some(src_tpm) = base_tpm_dir {
-            let dst_tpm = spec.runtime_dir.join("tpm");
-            copy_dir_recursive(src_tpm, &dst_tpm).await?;
-            (Some(dst_tpm), Some(spec.runtime_dir.join("swtpm.sock")))
+            copy_dir_recursive(src_tpm, &tpm_path).await?;
+            (Some(tpm_path), Some(spec.runtime_dir.join("swtpm.sock")))
         } else {
             (None, None)
         };
@@ -402,7 +408,7 @@ impl QemuDesktopBackend {
         let argv = build_qemu_argv(spec, &paths)?;
         let argv_bytes = serde_json::to_vec_pretty(&argv)
             .map_err(|err| VmError::InvalidSpec(err.to_string()))?;
-        tokio::fs::write(spec.runtime_dir.join("qemu-argv.json"), argv_bytes)
+        tokio::fs::write(argv_path, argv_bytes)
             .await
             .map_err(|source| VmError::Io {
                 op: "write qemu-argv.json",
@@ -412,6 +418,7 @@ impl QemuDesktopBackend {
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             instance_id: Some(Uuid::new_v4().to_string()),
+            boot_id: None,
             backend: self.name().to_owned(),
             os: spec.os,
             runtime_dir: spec.runtime_dir.clone(),
@@ -460,8 +467,11 @@ impl VmBackend for QemuDesktopBackend {
                 })?;
             let argv: Vec<String> = serde_json::from_slice(&argv_raw)
                 .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
-            // Check before starting swtpm, which has its own entry.
+            // Check before starting swtpm, which has its own entry, and before the handle forgets one
+            // that was not reaped, also if this boot has no TPM.
             self.children.ensure_vacant(&handle.vm_id).await?;
+            self.aux_children.ensure_vacant(&handle.vm_id).await?;
+            let boot_id = handle.next_boot_id();
             let tpm_dir = handle.runtime_dir.join("tpm");
             if tpm_dir.is_dir() {
                 let socket = handle.runtime_dir.join("swtpm.sock");
@@ -473,14 +483,19 @@ impl VmBackend for QemuDesktopBackend {
                     "--ctrl".to_owned(),
                     format!("type=unixio,path={}", socket.display()),
                 ];
-                // Never through Cede, whose job covers only the VMM.
-                let swtpm = self
-                    .aux_children
-                    .spawn(handle, &socket, &self.swtpm, &swtpm_args, None, None)
-                    .await?;
-                started.push((&self.aux_children, Arc::clone(&swtpm)));
                 handle.clear_pids();
+                lock.reserve_launch(handle, &boot_id, LaunchMode::Unknown)?;
+                // Never through Cede, whose job covers only the VMM.
+                let (swtpm_bin, boot) = (&self.swtpm, Some(boot_id.clone()));
+                let spawned = self
+                    .aux_children
+                    .spawn(handle, &socket, swtpm_bin, &swtpm_args, None, boot)
+                    .await;
+                let swtpm = spawned.map_err(|err| lock.give_up_reservation(handle, err.into()))?;
+                started.push((&self.aux_children, Arc::clone(&swtpm)));
+                handle.boot_id = Some(boot_id.clone());
                 (handle.aux_pid, handle.aux_pid_start_ticks) = (swtpm.pid, swtpm.start_ticks);
+                // This also ends the reservation: the VMM gets its own.
                 lock.write_marker(handle)?;
                 wait_for_unix_socket_or_exit(&socket, &swtpm, Duration::from_secs(5)).await?;
             }
@@ -488,8 +503,16 @@ impl VmBackend for QemuDesktopBackend {
             let (program, launch_args) =
                 build_vmm_launch_argv(self.cede.binary(), spec.admission, &self.qemu, &argv);
             let cede = self.cede.for_admission(spec.admission);
-            let vmm =
-                launch_vmm(&self.children, lock, handle, &program, &launch_args, cede).await?;
+            let vmm = launch_vmm(
+                &self.children,
+                lock,
+                handle,
+                boot_id,
+                &program,
+                &launch_args,
+                cede,
+            )
+            .await?;
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;
@@ -537,21 +560,20 @@ impl VmBackend for QemuDesktopBackend {
                 vmm.stopped_launch(handle)
             }
             // Send nothing to the socket: another VMM may be listening on it.
-            VmmToStop::Recorded { cede_job_id } => {
-                stop_unowned_vmm(&self.cede, handle, cede_job_id).await?
-            }
+            VmmToStop::Recorded(known) => stop_unowned_vmm(&self.cede, &known).await?,
         };
         // Keep swtpm running while the VMM may still be using it.
+        let (aux_pid, aux_ticks) = stopped.aux_process();
         let owned_aux = self
             .aux_children
-            .find(&handle.vm_id, handle.aux_pid, handle.aux_pid_start_ticks)
+            .find(&handle.vm_id, aux_pid, aux_ticks)
             .await;
         if let Some(aux) = owned_aux {
             self.aux_children
                 .stop(&handle.vm_id, &aux, STOP_GRACE)
                 .await?;
         } else {
-            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await?;
+            stop_recorded_pid(aux_pid, aux_ticks).await?;
         }
         let Some(lock) = lock else {
             return Ok(());
