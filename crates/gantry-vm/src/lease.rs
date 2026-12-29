@@ -97,6 +97,10 @@ pub struct LeaseRecord {
     /// Start time of `aux_pid` in clock ticks since boot. Same rule as `pid_start_ticks`.
     #[serde(default)]
     pub aux_pid_start_ticks: Option<u64>,
+    /// Cede job that runs the VMM, or `None` if it was launched directly. Record it with `pid`:
+    /// the job can outlive that process, so teardown needs it to prove that the VMM has stopped.
+    #[serde(default)]
+    pub cede_job_id: Option<String>,
     /// Host directory holding artifacts exported from this lease.
     #[serde(default)]
     pub artifact_dir: Option<PathBuf>,
@@ -146,7 +150,7 @@ impl LeaseRecord {
     /// Returns this lease in state `Destroying`, without the PIDs proven not to belong to it.
     ///
     /// Keeps an unverifiable PID, with no start time. Teardown refuses to signal it and keeps the
-    /// disk. Fails if a PID cannot be checked, because its VM may still be running.
+    /// disk. Always keeps the Cede job ID, because the job can outlive its client. Fails if a PID cannot be checked, because its VM may still be running.
     fn for_teardown(&self, proc_root: &Path) -> Result<Self, VmError> {
         let verify = |pid: Option<u32>, start_ticks| match pid {
             None => Ok(None),
@@ -539,6 +543,7 @@ impl LeaseStore {
             aux_pid: None,
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
+            cede_job_id: None,
             artifact_dir: None,
             revision: 0,
             superseded: false,
@@ -682,7 +687,7 @@ impl LeaseStore {
 
     /// Records that a failed VM is stopped and its disk is kept for `keep_on_fail_secs`.
     ///
-    /// Stop the VMM and helper processes first: this clears their PIDs from the lease. Rejects
+    /// Stop the VMM and helper processes first: this clears their PIDs and Cede job from the lease. Rejects
     /// leases without a positive `keep_on_fail_secs`, and leases already being torn down, kept,
     /// or released.
     pub fn mark_kept_for_forensics(
@@ -703,7 +708,7 @@ impl LeaseStore {
 
     /// Records that teardown finished. Releasing a released lease changes nothing.
     ///
-    /// Destroy the VM first: this clears its PIDs from the lease.
+    /// Destroy the VM first: this clears its PIDs and Cede job from the lease.
     pub fn mark_released(&self, lease_id: &str, now_epoch_s: u64) -> Result<LeaseRecord, VmError> {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let lease = self.require(lease_id)?;
@@ -725,6 +730,7 @@ impl LeaseStore {
         lease.aux_pid = None;
         lease.pid_start_ticks = None;
         lease.aux_pid_start_ticks = None;
+        lease.cede_job_id = None;
         self.save_unlocked(lease)
     }
 

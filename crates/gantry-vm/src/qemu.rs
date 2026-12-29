@@ -13,8 +13,9 @@ use crate::backend::{
     VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
-    run_to_completion, socket_wait_timeout, stop_recorded_pid, wait_for_unix_socket_or_exit,
+    CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
+    record_cede_job, run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
+    wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -275,7 +276,7 @@ pub struct QemuDesktopBackend {
     qemu: PathBuf,
     qemu_img: PathBuf,
     swtpm: PathBuf,
-    cede: PathBuf,
+    cede: CedeCli,
     children: OwnedChildren,
     aux_children: OwnedChildren,
 }
@@ -286,7 +287,7 @@ impl Default for QemuDesktopBackend {
             qemu: PathBuf::from("qemu-system-x86_64"),
             qemu_img: PathBuf::from("qemu-img"),
             swtpm: PathBuf::from("swtpm"),
-            cede: PathBuf::from("cede"),
+            cede: CedeCli::default(),
             children: OwnedChildren::default(),
             aux_children: OwnedChildren::default(),
         }
@@ -304,10 +305,22 @@ impl QemuDesktopBackend {
             qemu: qemu.into(),
             qemu_img: qemu_img.into(),
             swtpm: swtpm.into(),
-            cede: PathBuf::from("cede"),
+            cede: CedeCli::default(),
             children: OwnedChildren::default(),
             aux_children: OwnedChildren::default(),
         }
+    }
+
+    /// Overrides the `cede` binary used for [`crate::AdmissionWrapper::Cede`].
+    #[must_use]
+    pub fn with_cede_binary(mut self, cede_binary: impl Into<PathBuf>) -> Self {
+        self.cede = CedeCli::new(cede_binary);
+        self
+    }
+
+    /// Returns `true` if the installed `cede run` accepts `flag`, and `false` if Cede is absent.
+    pub async fn cede_run_supports(&self, flag: &str) -> bool {
+        self.cede.run_supports(flag).await
     }
 
     async fn prepare_locked(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
@@ -330,7 +343,7 @@ impl QemuDesktopBackend {
                 source,
             })?;
 
-        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir).await?;
+        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
         let disk_overlay = spec.runtime_dir.join("disk.qcow2");
         let overlay_out = Command::new(&self.qemu_img)
@@ -403,6 +416,7 @@ impl QemuDesktopBackend {
             aux_pid: None,
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
+            cede_job_id: None,
         };
         lock.write_marker(&handle)?;
         Ok(handle)
@@ -431,7 +445,7 @@ impl VmBackend for QemuDesktopBackend {
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
         let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
-            let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle).await?);
+            let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle, &self.cede).await?);
             let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
                 .await
                 .map_err(|source| VmError::Io {
@@ -453,9 +467,10 @@ impl VmBackend for QemuDesktopBackend {
                     "--ctrl".to_owned(),
                     format!("type=unixio,path={}", socket.display()),
                 ];
+                // Never through Cede, whose job covers only the VMM.
                 let swtpm = self
                     .aux_children
-                    .spawn(handle, &socket, &self.swtpm, &swtpm_args)
+                    .spawn(handle, &socket, &self.swtpm, &swtpm_args, None)
                     .await?;
                 started.push((&self.aux_children, Arc::clone(&swtpm)));
                 handle.clear_pids();
@@ -465,16 +480,20 @@ impl VmBackend for QemuDesktopBackend {
             }
 
             let (program, launch_args) =
-                build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
+                build_vmm_launch_argv(self.cede.binary(), spec.admission, &self.qemu, &argv);
+            let cede = self.cede.for_admission(spec.admission);
+            let qmp_socket = &handle.control_socket_path;
             let vmm = self
                 .children
-                .spawn(handle, &handle.control_socket_path, &program, &launch_args)
+                .spawn(handle, qmp_socket, &program, &launch_args, cede)
                 .await?;
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
-            lock.write_marker(handle)?;
+            handle.cede_job_id = None;
+            lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
             held = None;
+            record_cede_job(handle, &vmm).await?;
 
             let timeout = socket_wait_timeout(spec.admission);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
@@ -487,7 +506,7 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
-        self.children.inspect(handle).await
+        self.children.inspect(handle, &self.cede).await
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
@@ -511,7 +530,7 @@ impl VmBackend for QemuDesktopBackend {
             self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await
         } else {
             // Send nothing to the socket: another VMM may be listening on it.
-            stop_recorded_pid(handle.pid, handle.pid_start_ticks).await
+            stop_unowned_vmm(&self.cede, lock.as_ref(), handle).await
         };
         let owned_aux = self
             .aux_children
@@ -545,7 +564,7 @@ impl VmBackend for QemuDesktopBackend {
             handle.runtime_dir.join("tpm"),
         ];
         let owners = [&self.children, &self.aux_children];
-        lock.delete_files(handle, &owners, files).await
+        lock.delete_files(handle, &self.cede, &owners, files).await
     }
 }
 

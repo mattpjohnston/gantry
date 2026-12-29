@@ -75,6 +75,7 @@ fn unowned_handle(dir: &Path, pid: u32, pid_start_ticks: Option<u64>) -> TestRes
         aux_pid: None,
         pid_start_ticks,
         aux_pid_start_ticks: None,
+        cede_job_id: None,
     })
 }
 
