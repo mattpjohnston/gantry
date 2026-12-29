@@ -1,6 +1,7 @@
 //! Commands that work on this host or GitHub directly, without gantryd.
 
 use std::env;
+use std::fmt::{Display, Write as _};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use gantry_daemon::DaemonError;
 use gantry_policy::{
     GantryConfig, PolitenessConfig, TrustTier, evaluate_capacity, sample_linux_pressure,
 };
-use gantry_scaleset::{GitHubConfigUrl, ScaleSetAuth, ScaleSetClient};
+use gantry_scaleset::{GitHubConfigUrl, ScaleSetAuth, ScaleSetClient, ScaleSetError};
 use gantry_vm::{
     CreateLeaseRequest, EgressPolicy, FirewallSpec, GantryExitCode, GuestOs, LeaseStore, VmError,
     now_epoch_secs, probe_host_readiness, render_nftables_ruleset,
@@ -19,6 +20,7 @@ use gantry_vm::{
 use serde::Serialize;
 
 use crate::args::CliGuestOs;
+use crate::format::{print, print_json};
 use crate::request::usage;
 
 #[derive(Debug, Subcommand)]
@@ -233,25 +235,27 @@ fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
             pressure,
             fallback_capacity,
         };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+        return Ok(print_json(&report)?);
     }
 
-    println!(
+    let mut text = String::new();
+    writeln!(
+        text,
         "Gantry host readiness ({}/{}) — linux: {}, windows: {}, macos: {}",
         readiness.os,
         readiness.arch,
         yes_no(readiness.ready_for_linux_microvms),
         yes_no(readiness.ready_for_windows_desktop),
         yes_no(readiness.ready_for_macos_guests),
-    );
+    )?;
     for check in &readiness.checks {
         let badge = if check.ok { "OK  " } else { "MISS" };
-        println!("  [{badge}] {:<18} {}", check.name, check.detail);
+        writeln!(text, "  [{badge}] {:<18} {}", check.name, check.detail)?;
     }
 
     if let (Some(sample), Some(decision)) = (pressure, fallback_capacity) {
-        println!(
+        writeln!(
+            text,
             "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB committed={} MiB -> {} fallback slot(s) ({})",
             sample.cpu.some_avg10,
             sample.io.some_avg10,
@@ -268,10 +272,10 @@ fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
                     gantry_policy::HoldReason::MemoryPressure => "hold: memory_pressure",
                     gantry_policy::HoldReason::LowMemoryHeadroom => "hold: low_memory_headroom",
                 })
-        );
+        )?;
     }
 
-    Ok(())
+    Ok(print(&text)?)
 }
 
 fn run_lease(state_dir: &Path, action: LeaseAction) -> Result<()> {
@@ -280,16 +284,19 @@ fn run_lease(state_dir: &Path, action: LeaseAction) -> Result<()> {
         LeaseAction::List { owner, json } => {
             let leases = store.list(owner.as_deref())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&leases)?);
+                print_json(&leases)?;
             } else if leases.is_empty() {
-                println!("No leases recorded in {}", state_dir.display());
+                print(&format!("No leases recorded in {}\n", state_dir.display()))?;
             } else {
+                let mut text = String::new();
                 for lease in leases {
-                    println!(
+                    writeln!(
+                        text,
                         "{}  owner={}  os={:?}  state={:?}  mem={}MiB",
                         lease.lease_id, lease.owner, lease.os, lease.state, lease.memory_mib
-                    );
+                    )?;
                 }
+                print(&text)?;
             }
         }
         LeaseAction::Create {
@@ -322,30 +329,30 @@ fn run_lease(state_dir: &Path, action: LeaseAction) -> Result<()> {
                 now_epoch_s: now_epoch_secs(),
             })?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "created": created,
-                        "lease": lease,
-                    }))?
-                );
+                print_json(&serde_json::json!({
+                    "created": created,
+                    "lease": lease,
+                }))?;
             } else {
-                println!(
-                    "{} lease {} (owner={}, os={:?}, backend={})",
+                print(&format!(
+                    "{} lease {} (owner={}, os={:?}, backend={})\n",
                     if created { "Created" } else { "Reused" },
                     lease.lease_id,
                     lease.owner,
                     lease.os,
                     lease.backend
-                );
+                ))?;
             }
         }
         LeaseAction::Reconcile { json } => {
             let expired = store.mark_expired_for_reconciliation(now_epoch_secs())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&expired)?);
+                print_json(&expired)?;
             } else {
-                println!("Marked {} expired lease(s) for teardown", expired.len());
+                print(&format!(
+                    "Marked {} expired lease(s) for teardown\n",
+                    expired.len()
+                ))?;
             }
         }
     }
@@ -375,8 +382,7 @@ fn run_init(
             .with_context(|| format!("creating directory {}", parent.display()))?;
     }
     fs::write(output, rendered).with_context(|| format!("writing {}", output.display()))?;
-    println!("Wrote {}", output.display());
-    Ok(())
+    Ok(print(&format!("Wrote {}\n", output.display()))?)
 }
 
 fn run_config_check(path: &Path, json: bool) -> Result<()> {
@@ -384,10 +390,10 @@ fn run_config_check(path: &Path, json: bool) -> Result<()> {
     let raw = fs::read_to_string(path).map_err(|err| usage(format!("reading {shown}: {err}")))?;
     let cfg = GantryConfig::from_toml_str(&raw).map_err(|err| usage(format!("{shown}: {err}")))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&cfg)?);
+        print_json(&cfg)?;
     } else {
-        println!(
-            "Valid config: host={} admission={:?} trust_tier={:?} slots={} ({} vCPU, {} MiB/slot) repos={}",
+        print(&format!(
+            "Valid config: host={} admission={:?} trust_tier={:?} slots={} ({} vCPU, {} MiB/slot) repos={}\n",
             cfg.host.name,
             cfg.host.admission_mode,
             cfg.host.trust_tier,
@@ -395,7 +401,7 @@ fn run_config_check(path: &Path, json: bool) -> Result<()> {
             cfg.host.vcpus_per_slot,
             cfg.host.memory_mib_per_slot,
             cfg.repositories.len()
-        );
+        ))?;
     }
     Ok(())
 }
@@ -422,8 +428,7 @@ fn run_firewall_preview(
         allow_host_dns: !offline,
         policy,
     })?;
-    print!("{ruleset}");
-    Ok(())
+    Ok(print(&ruleset)?)
 }
 
 async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
@@ -434,29 +439,58 @@ async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
         })?;
 
     let config_url = if target.contains("://") {
-        GitHubConfigUrl::parse(target).map_err(|err| usage(err.to_string()))?
+        GitHubConfigUrl::parse(target)
     } else {
-        GitHubConfigUrl::from_repo_slug(target).map_err(|err| usage(err.to_string()))?
-    };
+        GitHubConfigUrl::from_repo_slug(target)
+    }
+    .map_err(|err| usage(scrub_target_error(target, &err)))?;
 
-    let client = ScaleSetClient::new(config_url, ScaleSetAuth::PersonalAccessToken(token))?;
-    let probe = client.probe_connectivity().await?;
+    let failed = |err: ScaleSetError| {
+        let err = anyhow::Error::new(err);
+        let message = scrub_target_error(target, &format_args!("{err:#}"));
+        DaemonError::new(GantryExitCode::InfraFailed, message)
+    };
+    let client = ScaleSetClient::new(config_url, ScaleSetAuth::PersonalAccessToken(token))
+        .map_err(failed)?;
+    let probe = client.probe_connectivity().await.map_err(failed)?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&probe)?);
+        print_json(&probe)?;
     } else {
-        println!("Target:                {}", probe.target);
-        println!("Actions service host:  {}", probe.actions_service_host);
-        println!(
-            "Default runner group:  {}",
+        print(&format!(
+            "Target:                {}\n\
+             Actions service host:  {}\n\
+             Default runner group:  {}\n\
+             Runner groups visible: {}\n\
+             Existing scale sets:   {}\n",
+            probe.target,
+            probe.actions_service_host,
             probe
                 .default_runner_group_id
-                .map_or_else(|| "none".to_owned(), |id| id.to_string())
-        );
-        println!("Runner groups visible: {}", probe.runner_groups.len());
-        println!("Existing scale sets:   {}", probe.scale_sets.len());
+                .map_or_else(|| "none".to_owned(), |id| id.to_string()),
+            probe.runner_groups.len(),
+            probe.scale_sets.len()
+        ))?;
     }
     Ok(())
+}
+
+/// Removes URL queries and fragments from an error, because people paste URLs with tokens in them.
+/// First the whole target, whose query may contain any character, then what is left of others.
+fn scrub_target_error(target: &str, err: &dyn Display) -> String {
+    let public = target.split(['?', '#']).next().unwrap_or("");
+    let text = err.to_string().replace(target, public);
+    let mut in_suffix = false;
+    text.chars()
+        .filter(|&c| {
+            if matches!(c, '?' | '#') {
+                in_suffix = true;
+            } else if c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')') {
+                in_suffix = false;
+            }
+            !in_suffix
+        })
+        .collect()
 }
 
 const fn yes_no(value: bool) -> &'static str {

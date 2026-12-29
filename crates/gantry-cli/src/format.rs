@@ -3,7 +3,7 @@
 use std::fmt::{Display, Write as _};
 use std::io::{self, Write as _};
 
-use gantry_daemon::{DaemonError, DaemonResponse, ExecResult};
+use gantry_daemon::{DaemonError, DaemonRequest, DaemonResponse, ExecResult};
 use gantry_vm::{
     GantryExitCode, GantryReceipt, LeaseRecord, LeaseState, ScreenshotEvidence, now_epoch_secs,
 };
@@ -30,7 +30,14 @@ pub(crate) fn diagnose(problem: impl Display) {
 }
 
 /// Prints the response and returns the exit code.
-pub(crate) fn respond(response: DaemonResponse, json: bool) -> Result<u8, DaemonError> {
+pub(crate) fn respond(
+    request: &DaemonRequest,
+    response: DaemonResponse,
+    json: bool,
+) -> Result<u8, DaemonError> {
+    if !answers(request, &response) {
+        return Err(unexpected());
+    }
     match response {
         DaemonResponse::RunFinished { receipt, message } => {
             if let Some(message) = message {
@@ -57,14 +64,53 @@ pub(crate) fn respond(response: DaemonResponse, json: bool) -> Result<u8, Daemon
         }
         response => {
             let text = describe(&response)?;
-            if json {
-                print_json(&response)?;
+            let printed = if json {
+                print_json(&response)
             } else {
-                print(&text)?;
-            }
-            Ok(GantryExitCode::Ok as u8)
+                print(&text)
+            };
+            let code = match &response {
+                DaemonResponse::Reconciled { pending, .. } if !pending.is_empty() => {
+                    diagnose(format_args!(
+                        "leases still pending: {}; gantryd will retry them",
+                        pending.len()
+                    ));
+                    GantryExitCode::Undetermined
+                }
+                _ => GantryExitCode::Ok,
+            };
+            exit_with(code as u8, printed)
         }
     }
+}
+
+/// Whether the response is of the kind that the request asks for.
+fn answers(request: &DaemonRequest, response: &DaemonResponse) -> bool {
+    use {DaemonRequest as Req, DaemonResponse as Res};
+    matches!(
+        (request, response),
+        (Req::Ping, Res::Pong { .. })
+            | (Req::Run { .. }, Res::RunFinished { .. })
+            | (Req::CreateLease { .. }, Res::LeaseCreated { .. })
+            | (Req::ListLeases { .. }, Res::Leases { .. })
+            | (Req::InspectLease { .. }, Res::Lease { .. })
+            | (Req::SyncIn { .. } | Req::SyncOut { .. }, Res::Synced { .. })
+            | (Req::Diff { .. }, Res::DiffReady { .. })
+            | (Req::Exec(_), Res::ExecFinished(_))
+            | (Req::GuiLaunch { .. }, Res::GuiLaunched { .. })
+            | (Req::Screenshot { .. }, Res::ScreenshotSaved { .. })
+            | (Req::DestroyLease { .. }, Res::LeaseDestroyed { .. })
+            | (Req::Reconcile, Res::Reconciled { .. })
+            | (Req::Shutdown, Res::ShuttingDown)
+    )
+}
+
+/// The request may have been carried out all the same.
+fn unexpected() -> DaemonError {
+    DaemonError::new(
+        GantryExitCode::Undetermined,
+        "unexpected response from gantryd",
+    )
 }
 
 /// Output that cannot be written is a failure, unless the command failed already. Reporting that as
@@ -161,13 +207,7 @@ fn describe(response: &DaemonResponse) -> Result<String, DaemonError> {
             fields.0
         }
         DaemonResponse::ShuttingDown => "gantryd is shutting down\n".to_owned(),
-        // The request may have been carried out all the same.
-        _ => {
-            return Err(DaemonError::new(
-                GantryExitCode::Undetermined,
-                "unexpected response from gantryd",
-            ));
-        }
+        _ => return Err(unexpected()),
     })
 }
 
@@ -189,6 +229,22 @@ pub(crate) fn summarize(receipt: &GantryReceipt) -> String {
         let left = until.saturating_sub(now_epoch_secs());
         fields.add("kept_until", format_args!("{until} (for {left} s)"));
     }
+    fields.add("vcpus", host.effective_vcpus);
+    fields.add("memory", format_args!("{} MiB", host.effective_memory_mib));
+    fields.add("egress", &host.egress_mode);
+    if let Some(digest) = &host.image_digest {
+        fields.add("image_digest", digest);
+    }
+    let (started, finished) = (host.started_at_epoch_s, host.finished_at_epoch_s);
+    let elapsed = finished.saturating_sub(started);
+    fields.add("started_at", started);
+    fields.add(
+        "finished_at",
+        format_args!("{finished} (after {elapsed} s)"),
+    );
+    if let Some(state) = &host.desktop_state {
+        fields.add("desktop_state", state);
+    }
     if let Some(dir) = &host.artifact_dir {
         fields.add("artifact_dir", dir.display());
     }
@@ -197,6 +253,9 @@ pub(crate) fn summarize(receipt: &GantryReceipt) -> String {
     }
     if let Some(path) = &host.diff_path {
         fields.add("diff_path", path.display());
+    }
+    if !receipt.permitted_next_actions.is_empty() {
+        fields.add("next_actions", list(&receipt.permitted_next_actions));
     }
     let mut text = fields.0;
     for (stream, tail) in [
@@ -252,11 +311,11 @@ fn shot(screenshot: &ScreenshotEvidence) -> String {
     }
 }
 
-fn list(ids: &[String]) -> String {
-    if ids.is_empty() {
+fn list(items: &[String]) -> String {
+    if items.is_empty() {
         return "none".to_owned();
     }
-    ids.join(", ")
+    items.join(", ")
 }
 
 /// The name of a unit variant in the JSON output.

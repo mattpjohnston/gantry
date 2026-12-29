@@ -175,8 +175,9 @@ async fn secrets_come_from_the_environment_and_are_not_shown() -> TestResult {
     let err: DaemonError = refused.json()?;
     assert!(err.message.contains("[REDACTED]"), "{err}");
 
-    for command in ["exec", "gui-launch"] {
-        let missing = format!("{command} {on} --secret-env-from-env NOT_SET_ANYWHERE --json -- x");
+    for operation in ["exec", "gui-launch"] {
+        let missing =
+            format!("{operation} {on} --secret-env-from-env NOT_SET_ANYWHERE --json -- x");
         let mut command = host.gantry(missing.split_whitespace());
         command.env("API_KEY", "hunter2-canary");
         let done = finish(&mut command, "").await?.exits(2);
@@ -184,6 +185,23 @@ async fn secrets_come_from_the_environment_and_are_not_shown() -> TestResult {
         let err: DaemonError = done.json()?;
         assert_eq!(err.exit_code, GantryExitCode::Usage);
         assert!(err.message.contains("NOT_SET_ANYWHERE"), "{err}");
+
+        for name in ["KEY=SAMPLE_MARKER", "=SAMPLE_MARKER", ""] {
+            for options in [&["--json"][..], &[]] {
+                let mut command = host.gantry([operation, "--lease", &id, "--owner", OWNER]);
+                command
+                    .args(["--secret-env-from-env", name])
+                    .args(options)
+                    .args(["--", "x"]);
+                let done = finish(&mut command, "").await?.exits(2);
+                assert!(!format!("{done:?}").contains("SAMPLE_MARKER"), "{done:?}");
+                assert!(done.stderr.contains("not KEY=VALUE"), "{done:?}");
+                if !options.is_empty() {
+                    let err: DaemonError = done.json()?;
+                    assert_eq!(err.exit_code, GantryExitCode::Usage);
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -39,7 +39,7 @@ pub(crate) async fn call(
 
 /// Does what the `gantryd` program does.
 pub(crate) async fn serve(args: ServeArgs) -> Result<(), DaemonError> {
-    let mut config = DaemonConfig::new(absolute(&args.target.state_dir)?);
+    let mut config = DaemonConfig::new(absolute(args.target.state_dir())?);
     let socket = absolute(args.target.socket())?;
     if let Some(dir) = args.templates_dir {
         config.templates_dir = dir;

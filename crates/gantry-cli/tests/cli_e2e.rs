@@ -193,6 +193,89 @@ fn host_commands_tell_usage_errors_from_host_failures() -> TestResult {
 }
 
 #[test]
+fn probe_scaleset_errors_omit_the_query_and_fragment_of_the_target() -> TestResult {
+    for (target, code, shown) in [
+        (
+            "https://github.com/a/b/c?key=SAMPLE_MARKER",
+            2,
+            "`https://github.com/a/b/c`",
+        ),
+        (
+            "https://github.com/a/b/c#SAMPLE_MARKER",
+            2,
+            "`https://github.com/a/b/c`",
+        ),
+        // The query contains what ends a URL in a message.
+        (
+            "https://github.com/a/b/c?x=` ') SAMPLE_MARKER",
+            2,
+            "`https://github.com/a/b/c`",
+        ),
+        ("a/b?key=SAMPLE_MARKER", 2, "`a/b`"),
+        // A valid target, at a port where nothing listens.
+        ("http://127.0.0.1:1/a/b?key=SAMPLE_MARKER", 70, "127.0.0.1"),
+    ] {
+        for options in [&["--json"][..], &[]] {
+            let out = Command::new(gantry_bin())
+                .args(["probe-scaleset", target])
+                .args(options)
+                .env("GH_TOKEN", "dummy")
+                .output()?;
+            let (stdout, stderr) = (
+                String::from_utf8(out.stdout)?,
+                String::from_utf8(out.stderr)?,
+            );
+            assert_eq!(out.status.code(), Some(code), "{target}: {stderr}");
+            assert!(!stdout.contains("SAMPLE_MARKER"), "{target}: {stdout}");
+            assert!(!stderr.contains("SAMPLE_MARKER"), "{target}: {stderr}");
+            assert!(stderr.contains(shown), "{target}: {stderr}");
+            if options.is_empty() {
+                assert!(stdout.is_empty(), "{target}: {stdout}");
+            } else {
+                let err: serde_json::Value = serde_json::from_str(&stdout)?;
+                assert!(err["outcome_kind"].is_string(), "{err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_closed_stdout_is_an_error_and_not_a_panic() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let gantry = |line: &str| {
+        let mut command = Command::new(gantry_bin());
+        command.args(line.split(' ')).current_dir(tmp.path());
+        command
+    };
+    assert!(gantry("init a/b").output()?.status.success());
+    for line in [
+        "doctor --json",
+        "doctor",
+        "config check --json",
+        "config check",
+        "firewall preview",
+        "lease --state-dir s list --json",
+        "lease --state-dir s list",
+        "lease --state-dir s create --owner o --json",
+        "lease --state-dir s create --owner o",
+        "lease --state-dir s list",
+        "lease --state-dir s reconcile --json",
+        "lease --state-dir s reconcile",
+        "init a/b --force",
+    ] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let out = gantry(line).stdout(writer).output()?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(70), "{line}: {stderr}");
+        assert!(stderr.contains("Broken pipe"), "{line}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{line}: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn help_and_version_exit_0() -> TestResult {
     for args in [&["--help"][..], &["--version"], &["exec", "--help"]] {
         let out = Command::new(gantry_bin()).args(args).output()?;

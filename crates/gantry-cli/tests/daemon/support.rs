@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gantry_daemon::{
-    Backends, DaemonClient, DaemonConfig, DaemonRequest, DaemonServer, LeaseManager,
-    SocketConnector,
+    Backends, DaemonClient, DaemonConfig, DaemonRequest, DaemonResponse, DaemonServer,
+    LeaseManager, SocketConnector, read_message, write_message,
 };
 use gantry_guest_agent::session_broker::{
     BootToken, Desktop, DesktopReply, SessionBroker, serve_helper,
@@ -366,6 +366,22 @@ pub(crate) async fn finish(command: &mut Command, stdin: &str) -> TestResult<Fin
         stdout: String::from_utf8(output.stdout)?,
         stderr: String::from_utf8(output.stderr)?,
     })
+}
+
+/// A daemon that gives every request the answer that `reply` makes up.
+pub(crate) fn stand_in(
+    socket: &Path,
+    reply: impl Fn(&DaemonRequest) -> DaemonResponse + Send + 'static,
+) -> io::Result<()> {
+    let listener = UnixListener::bind(socket)?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if let Ok(request) = read_message(&mut stream, None).await {
+                let _ = write_message(&mut stream, &reply(&request)).await;
+            }
+        }
+    });
+    Ok(())
 }
 
 /// A daemon in this process, on a real socket.

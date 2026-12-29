@@ -1,5 +1,6 @@
 //! The command line.
 
+use std::env;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
@@ -50,19 +51,45 @@ pub(crate) enum Commands {
 /// Where gantryd is.
 #[derive(Debug, Args)]
 pub(crate) struct DaemonTarget {
-    /// Directory where gantryd keeps leases, VM disks and artifacts.
-    #[arg(long, env = "GANTRY_STATE_DIR", default_value = "/var/tmp/gantry")]
-    pub(crate) state_dir: PathBuf,
-    /// Socket of gantryd. Defaults to `gantryd.sock` in the state directory.
-    #[arg(long, env = "GANTRY_SOCKET")]
-    pub(crate) socket: Option<PathBuf>,
+    /// Directory where gantryd keeps leases, VM disks and artifacts. Defaults to the environment
+    /// variable `GANTRY_STATE_DIR`, or else to `/var/tmp/gantry`.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Socket of gantryd. Defaults to `gantryd.sock` in `--state-dir` if that is given, or else to
+    /// the environment variable `GANTRY_SOCKET`, or else to `gantryd.sock` in the default state
+    /// directory.
+    #[arg(long)]
+    socket: Option<PathBuf>,
 }
 
+// Clap's `env` would hide whether a value was typed or inherited, and only a typed `--state-dir` may
+// win over `GANTRY_SOCKET`.
 impl DaemonTarget {
-    pub(crate) fn socket(&self) -> PathBuf {
-        let default = || self.state_dir.join("gantryd.sock");
-        self.socket.clone().unwrap_or_else(default)
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .or_else(|| inherited("GANTRY_STATE_DIR"))
+            .unwrap_or_else(|| PathBuf::from("/var/tmp/gantry"))
     }
+
+    pub(crate) fn socket(&self) -> PathBuf {
+        if let Some(socket) = &self.socket {
+            return socket.clone();
+        }
+        let from_env = if self.state_dir.is_none() {
+            inherited("GANTRY_SOCKET")
+        } else {
+            None
+        };
+        from_env.unwrap_or_else(|| self.state_dir().join("gantryd.sock"))
+    }
+}
+
+/// A path from the environment. An empty variable counts as unset.
+fn inherited(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 #[derive(Debug, Args)]

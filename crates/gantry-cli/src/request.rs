@@ -1,6 +1,5 @@
 //! Turns the command line into `gantry.daemon/v1` requests.
 
-use std::collections::BTreeMap;
 use std::env::{self, VarError};
 use std::fs;
 use std::io::{self, Read};
@@ -9,8 +8,6 @@ use std::path::{Path, PathBuf};
 use gantry_daemon::{DaemonError, DaemonRequest, ExecRequest};
 use gantry_guest_protocol::SecretEnv;
 use gantry_vm::{BootSpec, GantryExitCode, NetworkSpec, RunSpec};
-use serde::Deserialize;
-use serde_json::Value;
 
 use crate::args::{Connection, CreateArgs, LeaseCommand, Network, SyncAction};
 
@@ -146,13 +143,20 @@ fn create(args: CreateArgs) -> Result<(Connection, DaemonRequest), DaemonError> 
 
 /// Reads and checks a run spec, so that mistakes show even if gantryd is not running.
 fn run_spec(path: &Path) -> Result<RunSpec, DaemonError> {
+    const SECRETS: &[u8] = b"secret_env";
     let raw = read_input(path)?;
     let invalid =
         |err: &dyn std::fmt::Display| usage(format!("run spec {}: {err}", path.display()));
     let mut spec: RunSpec = serde_json::from_slice(&raw).map_err(|err| {
-        // The error can quote the value that it rejects.
-        if has_malformed_secrets(&raw) {
-            invalid(&"secret_env must be an object with string values")
+        // The error can quote the value that it rejects. Look at the bytes, because a spec that does
+        // not parse cannot tell which of its values are secret.
+        if raw.windows(SECRETS.len()).any(|part| part == SECRETS) {
+            invalid(&format_args!(
+                "invalid JSON or schema at line {}, column {} (details redacted because the spec \
+                 contains secret_env)",
+                err.line(),
+                err.column()
+            ))
         } else {
             invalid(&err)
         }
@@ -168,12 +172,6 @@ fn run_spec(path: &Path) -> Result<RunSpec, DaemonError> {
         absolutize_boot(boot)?;
     }
     Ok(spec)
-}
-
-fn has_malformed_secrets(raw: &[u8]) -> bool {
-    let spec: Value = serde_json::from_slice(raw).unwrap_or_default();
-    spec.get("secret_env")
-        .is_some_and(|env| BTreeMap::<String, String>::deserialize(env).is_err())
 }
 
 fn boot_spec(path: &Path) -> Result<BootSpec, DaemonError> {
@@ -229,6 +227,15 @@ fn absolutize_boot(boot: &mut BootSpec) -> Result<(), DaemonError> {
 
 /// Reads secrets from the environment, because other processes can see the command line.
 fn secrets(names: Vec<String>) -> Result<SecretEnv, DaemonError> {
+    // Someone who typed `KEY=VALUE` must not find the value in a log.
+    if names
+        .iter()
+        .any(|name| name.is_empty() || name.contains(['=', '\0']))
+    {
+        return Err(usage(
+            "--secret-env-from-env expects an environment variable name, not KEY=VALUE",
+        ));
+    }
     let read = |name: String| match env::var(&name) {
         Ok(value) => Ok((name, value)),
         Err(VarError::NotPresent) => Err(usage(format!(

@@ -51,7 +51,7 @@ async fn run(command: Commands) -> Result<u8, DaemonError> {
         Commands::Lease(command) => command.into_request()?,
     };
     let response = daemon::call(&connection.target, &request).await?;
-    format::respond(response, connection.json)
+    format::respond(&request, response, connection.json)
 }
 
 /// Prints help, the version, or what is wrong with the command line.

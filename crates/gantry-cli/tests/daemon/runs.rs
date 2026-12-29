@@ -2,11 +2,11 @@ use std::fs;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use gantry_daemon::DaemonError;
+use gantry_daemon::{DaemonError, DaemonResponse};
 use gantry_vm::{GantryExitCode, GantryReceipt};
 use serde_json::json;
 
-use crate::support::{Host, TestResult, eventually, finish, gantry, sh, spec};
+use crate::support::{Host, TestResult, eventually, finish, gantry, sh, spec, stand_in};
 
 #[tokio::test]
 async fn a_spec_file_runs_and_reports_a_receipt() -> TestResult {
@@ -119,8 +119,13 @@ async fn a_success_whose_teardown_is_unproven_exits_3() -> TestResult {
     assert!(!receipt.host_observed.destroyed);
     assert!(done.stderr.contains("the VMM did not stop"), "{done:?}");
 
-    let listed = host.run("daemon reconcile").await?.exits(0).stdout;
-    assert!(listed.contains(&receipt.lease_id), "{listed}");
+    let listed = host.run("daemon reconcile").await?.exits(3);
+    assert!(listed.stdout.contains(&receipt.lease_id), "{listed:?}");
+    assert!(listed.stderr.contains("pending: 1"), "{listed:?}");
+    let listed = host.run("daemon reconcile --json").await?.exits(3);
+    let listed: serde_json::Value = listed.json()?;
+    assert_eq!(listed["type"], "reconciled");
+    assert_eq!(listed["pending"], json!([receipt.lease_id]));
     host.vmm.fail_destroy.store(false, Ordering::Relaxed);
     let reconciled = host.run("daemon reconcile --json").await?.exits(0);
     let reconciled: serde_json::Value = reconciled.json()?;
@@ -205,14 +210,28 @@ async fn a_bad_spec_exits_2_without_a_daemon() -> TestResult {
         (with("steps", json!([])), "steps must not be empty"),
         (with("compute_diff", json!(true)), "compute_diff requires"),
         (with("workspace_in", json!("")), "host path"),
-        (with("secret_env", json!("hunter2")), "secret_env must be"),
+        (with("secret_env", json!("SAMPLE_MARKER")), "redacted"),
         (
-            with("secret_env", json!({"KEY": ["hunter2"]})),
-            "secret_env must be",
+            with("secret_env", json!({"KEY": ["SAMPLE_MARKER"]})),
+            "redacted",
+        ),
+        (with("secret_env", json!({"KEY": 77_123_456})), "redacted"),
+        (
+            r#"{"secret_env":"SAMPLE_MARKER",}"#.to_owned(),
+            "at line 1, column ",
         ),
         (
-            with("secret_env", json!({"KEY": 77_123_456})),
-            "secret_env must be",
+            r#"{"secret_env":{"KEY":"v"},"secret_env":"SAMPLE_MARKER"}"#.to_owned(),
+            "redacted",
+        ),
+        (
+            r#"{"secret_env":"SAMPLE_MARKER","secret_env":{}}"#.to_owned(),
+            "redacted",
+        ),
+        // The mistake is elsewhere.
+        (
+            r#"{"secret_env":{"KEY":"v"},"steps":"SAMPLE_MARKER"}"#.to_owned(),
+            "redacted",
         ),
     ] {
         let mut command = gantry(dir.path());
@@ -222,7 +241,7 @@ async fn a_bad_spec_exits_2_without_a_daemon() -> TestResult {
         assert_eq!(err.exit_code, GantryExitCode::Usage);
         assert!(err.message.contains(problem), "{err}");
         assert!(done.stderr.contains(problem), "{done:?}");
-        for secret in ["hunter2", "77123456"] {
+        for secret in ["SAMPLE_MARKER", "77123456"] {
             assert!(!format!("{done:?}").contains(secret), "{done:?}");
         }
     }
@@ -231,5 +250,58 @@ async fn a_bad_spec_exits_2_without_a_daemon() -> TestResult {
     command.args(["run", "--spec", "missing.json"]);
     let done = finish(&mut command, "").await?.exits(2);
     assert!(done.stdout.is_empty() && done.stderr.contains("missing.json"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_receipt_for_people_has_the_facts_of_the_json_receipt() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let receipt: GantryReceipt = serde_json::from_value(json!({
+        "schema": "gantry.receipt/v1", "lease_id": "lease-9", "owner": "run-1", "os": "windows",
+        "backend": "qemu-desktop", "outcome_kind": "guest_nonzero", "exit_code": 1,
+        "retryable": false,
+        "host_observed": {
+            "effective_memory_mib": 8192, "effective_vcpus": 6, "egress_mode": "mediated",
+            "image_digest": "sha256:abc", "started_at_epoch_s": 1_700_000_000,
+            "finished_at_epoch_s": 1_700_000_032, "desktop_state": "desktop_locked",
+            "screenshots": [], "diff_path": null, "artifact_dir": null, "destroyed": false,
+            "kept_until_epoch_s": null,
+        },
+        "guest_reported": {
+            "exit_code": 7, "stdout_tail": null, "stderr_tail": null, "timed_out": false,
+            "screenshots": [],
+        },
+        "permitted_next_actions": ["inspect", "destroy"],
+    }))?;
+    stand_in(&dir.path().join("d.sock"), move |_| {
+        DaemonResponse::RunFinished {
+            receipt: Box::new(receipt.clone()),
+            message: Some("steps[0]: exited with 7".to_owned()),
+        }
+    })?;
+    let mut command = gantry(dir.path());
+    command.args(["run", "--spec", "-", "--socket", "d.sock"]);
+    let text = spec(json!([sh("exit 7")])).to_string();
+    let done = finish(&mut command, &text).await?.exits(1);
+    let fields: Vec<(&str, &str)> = done
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, value)| (name, value.trim()))
+        .collect();
+    for field in [
+        ("destroyed", "false"),
+        ("guest_exit_code", "7"),
+        ("vcpus", "6"),
+        ("memory", "8192 MiB"),
+        ("egress", "mediated"),
+        ("image_digest", "sha256:abc"),
+        ("started_at", "1700000000"),
+        ("finished_at", "1700000032 (after 32 s)"),
+        ("desktop_state", "desktop_locked"),
+        ("next_actions", "inspect, destroy"),
+    ] {
+        assert!(fields.contains(&field), "no {field:?} in {}", done.stdout);
+    }
     Ok(())
 }
