@@ -4,15 +4,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use gantry_guest_protocol::{AgentRequest, ExecSession, GuestClient, SecretEnv};
+use gantry_guest_protocol::{AgentRequest, DesktopState, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
     GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
-    ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
+    ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
 };
+use tokio::time::Instant;
 
 use crate::guest::{self, ExecResult};
-use crate::manager::{Ending, Held, LeaseManager, new_receipt, save_receipt};
-use crate::ops::{absolute, empty_dir};
+use crate::manager::{DesktopWait, Ending, Held, LeaseManager, new_receipt, save_receipt};
+use crate::ops::{AUTO_GUEST_LIMIT, ScreenshotCall, absolute, empty_dir};
 use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_output_bytes};
 
 /// How much of each output goes into the receipt. The artifact directory has the rest.
@@ -40,6 +41,7 @@ struct Evidence {
     guest: GuestReportedEvidence,
     screenshots: Vec<ScreenshotEvidence>,
     diff_path: Option<PathBuf>,
+    desktop: Option<DesktopState>,
 }
 
 impl LeaseManager {
@@ -114,6 +116,9 @@ impl LeaseManager {
         let id = held.lease.lease_id.clone();
         held.lease = self.update(&id, |lease| lease.state = LeaseState::Running)?;
         let outcome = self.bounded(held, self.steps(held, spec, evidence)).await;
+        if let Some(state) = evidence.desktop {
+            held.vm.desktop = Some(state);
+        }
         if is_unconfirmed(held, &outcome) {
             // A command may still run. The guest ends it when its connection closes.
             close_client(held);
@@ -242,6 +247,13 @@ impl LeaseManager {
                     env,
                     wait_ms,
                 } => {
+                    self.wait_desktop_ready(
+                        held,
+                        &client,
+                        DesktopWait::Unpaused(self.config.ready_timeout),
+                        &mut evidence.desktop,
+                    )
+                    .await?;
                     let request = AgentRequest::GuiLaunch {
                         argv: argv.clone(),
                         cwd: cwd(dir),
@@ -249,16 +261,85 @@ impl LeaseManager {
                         secret_env: secret_env.clone(),
                         wait_ms: *wait_ms,
                     };
-                    guest::gui_launch(&client, request, *wait_ms)
-                        .await
-                        .map(drop)
+                    match guest::gui_launch(&client, request, *wait_ms).await {
+                        guest::GuiLaunchReply::Launched { desktop_state, .. } => {
+                            evidence.desktop = Some(desktop_state);
+                            Ok(())
+                        }
+                        guest::GuiLaunchReply::Failed {
+                            error,
+                            desktop_state,
+                        } => {
+                            if let Some(state) = desktop_state {
+                                evidence.desktop = Some(state);
+                            }
+                            Err(error)
+                        }
+                    }
                 }
-                RunStep::Screenshot { name, source } => self
-                    .screenshot(held, Some(&client), name, *source, None)
-                    .await
-                    .map(|shot| evidence.screenshots.push(shot)),
+                RunStep::Screenshot { name, source } => {
+                    self.capture_step(held, &client, name, *source, evidence)
+                        .await
+                }
             };
             result.map_err(|err| err.context(&format!("steps[{index}]")))?;
+        }
+        Ok(())
+    }
+
+    async fn capture_step(
+        &self,
+        held: &Held,
+        client: &GuestClient,
+        name: &str,
+        source: ScreenshotCaptureMode,
+        evidence: &mut Evidence,
+    ) -> Result<(), DaemonError> {
+        let deadline = Instant::now() + AUTO_GUEST_LIMIT;
+        self.ensure_desktop(held, client, source, deadline, evidence)
+            .await?;
+        let guest_limit = (source == ScreenshotCaptureMode::Auto)
+            .then(|| deadline.saturating_duration_since(Instant::now()));
+        let shot = self
+            .screenshot(
+                held,
+                Some(client),
+                ScreenshotCall {
+                    name,
+                    mode: source,
+                    output_path: None,
+                    guest_limit,
+                },
+                &mut evidence.desktop,
+            )
+            .await?;
+        evidence.screenshots.push(shot);
+        Ok(())
+    }
+
+    async fn ensure_desktop(
+        &self,
+        held: &Held,
+        client: &GuestClient,
+        source: ScreenshotCaptureMode,
+        deadline: Instant,
+        evidence: &mut Evidence,
+    ) -> Result<(), DaemonError> {
+        let wait = match source {
+            ScreenshotCaptureMode::Guest => DesktopWait::Unpaused(self.config.ready_timeout),
+            ScreenshotCaptureMode::Auto => {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                DesktopWait::WallClock(deadline)
+            }
+            ScreenshotCaptureMode::Host => return Ok(()),
+        };
+        let waited = self
+            .wait_desktop_ready(held, client, wait, &mut evidence.desktop)
+            .await;
+        if source == ScreenshotCaptureMode::Guest {
+            waited?;
         }
         Ok(())
     }

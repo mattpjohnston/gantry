@@ -479,30 +479,60 @@ pub(crate) struct GuestScreenshot {
     pub backend: String,
 }
 
-pub(crate) async fn screenshot(client: &GuestClient) -> Result<GuestScreenshot, DaemonError> {
+fn desktop_state_from_error_code(code: ProtocolErrorCode) -> Option<DesktopState> {
+    match code {
+        ProtocolErrorCode::DesktopLocked => Some(DesktopState::DesktopLocked),
+        ProtocolErrorCode::SecureDesktopActive => Some(DesktopState::SecureDesktopActive),
+        _ => None,
+    }
+}
+
+pub(crate) async fn screenshot(
+    client: &GuestClient,
+    observed_desktop: &mut Option<DesktopState>,
+) -> Result<GuestScreenshot, DaemonError> {
     let request = AgentRequest::ScreenshotRequest {
         format: ScreenshotFormat::Png,
     };
-    let (started, stream) = open(client, request).await?;
-    let AgentResponse::ScreenshotReply {
-        width,
-        height,
-        backend,
-        ..
-    } = started
-    else {
-        return Err(unexpected());
-    };
-    let (png, end) = receive(stream, MAX_PNG_BYTES).await?;
-    if !matches!(end, StreamEvent::Closed) || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(DaemonError::infra("the guest sent no complete PNG"));
+    let reply = client
+        .call(request, CALL_TIMEOUT)
+        .await
+        .map_err(|err| lost(&err))?;
+    match reply {
+        Reply {
+            body:
+                AgentResponse::ScreenshotReply {
+                    width,
+                    height,
+                    backend,
+                    desktop_state,
+                    ..
+                },
+            stream: Some(stream),
+        } => {
+            *observed_desktop = Some(desktop_state);
+            let (png, end) = receive(stream, MAX_PNG_BYTES).await?;
+            if !matches!(end, StreamEvent::Closed) || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(DaemonError::infra("the guest sent no complete PNG"));
+            }
+            Ok(GuestScreenshot {
+                png,
+                width,
+                height,
+                backend,
+            })
+        }
+        Reply {
+            body: AgentResponse::ErrorReply { code, message },
+            ..
+        } => {
+            if let Some(state) = desktop_state_from_error_code(code) {
+                *observed_desktop = Some(state);
+            }
+            Err(DaemonError::infra(format!("the guest refused: {message}")))
+        }
+        _ => Err(unexpected()),
     }
-    Ok(GuestScreenshot {
-        png,
-        width,
-        height,
-        backend,
-    })
 }
 
 /// Reads a stream until the guest ends it. Fails if it sends more than `limit` bytes.
@@ -526,43 +556,62 @@ async fn receive(
     }
 }
 
+pub(crate) enum GuiLaunchReply {
+    Launched {
+        pid: Option<u32>,
+        desktop_state: DesktopState,
+    },
+    Failed {
+        error: DaemonError,
+        desktop_state: Option<DesktopState>,
+    },
+}
+
 /// Sends a `GuiLaunch` request. Errors do not have the values of its `secret_env`, which a guest can
 /// repeat in its replies.
 pub(crate) async fn gui_launch(
     client: &GuestClient,
     request: AgentRequest,
     wait_ms: u64,
-) -> Result<(Option<u32>, DesktopState), DaemonError> {
+) -> GuiLaunchReply {
     let secrets = match &request {
         AgentRequest::GuiLaunch { secret_env, .. } => secret_env.clone(),
         _ => SecretEnv::default(),
     };
-    let launched = launch(client, request, wait_ms).await;
-    launched.map_err(|err| DaemonError {
-        message: redact(err.message.as_bytes(), &secrets, false),
-        ..err
-    })
+    match launch(client, request, wait_ms).await {
+        launched @ GuiLaunchReply::Launched { .. } => launched,
+        GuiLaunchReply::Failed {
+            error,
+            desktop_state,
+        } => GuiLaunchReply::Failed {
+            error: DaemonError {
+                message: redact(error.message.as_bytes(), &secrets, false),
+                ..error
+            },
+            desktop_state,
+        },
+    }
 }
 
-async fn launch(
-    client: &GuestClient,
-    request: AgentRequest,
-    wait_ms: u64,
-) -> Result<(Option<u32>, DesktopState), DaemonError> {
+async fn launch(client: &GuestClient, request: AgentRequest, wait_ms: u64) -> GuiLaunchReply {
     // The agent answers after `wait_ms`, plus up to 10 seconds in its desktop helper.
     let limit = Duration::from_millis(wait_ms).min(DAY) + CALL_TIMEOUT * 3;
-    match client
-        .call(request, limit)
-        .await
-        .map_err(|e| lost(&e))?
-        .body
-    {
+    let body = match client.call(request, limit).await {
+        Ok(reply) => reply.body,
+        Err(err) => {
+            return GuiLaunchReply::Failed {
+                error: lost(&err),
+                desktop_state: None,
+            };
+        }
+    };
+    match body {
         AgentResponse::GuiLaunchReply {
             pid,
             launched: true,
             desktop_state,
             ..
-        } => Ok((pid, desktop_state)),
+        } => GuiLaunchReply::Launched { pid, desktop_state },
         AgentResponse::GuiLaunchReply {
             desktop_state,
             detail,
@@ -575,13 +624,38 @@ async fn launch(
                 GantryExitCode::InfraFailed
             };
             let detail = detail.unwrap_or_else(|| "no detail".to_owned());
-            Err(DaemonError::new(
-                exit_code,
-                format!("GUI launch failed with desktop {desktop_state:?}: {detail}"),
-            ))
+            GuiLaunchReply::Failed {
+                error: DaemonError::new(
+                    exit_code,
+                    format!("GUI launch failed with desktop {desktop_state:?}: {detail}"),
+                ),
+                desktop_state: Some(desktop_state),
+            }
         }
+        AgentResponse::ErrorReply { code, message } => GuiLaunchReply::Failed {
+            error: DaemonError::infra(format!("GUI launch: {message}")),
+            desktop_state: desktop_state_from_error_code(code),
+        },
+        _ => GuiLaunchReply::Failed {
+            error: unexpected(),
+            desktop_state: None,
+        },
+    }
+}
+
+/// Queries the guest agent's current desktop state without resetting the active Windows session.
+pub(crate) async fn desktop_state(
+    client: &GuestClient,
+    probe: &PauseProbe,
+) -> Result<DesktopState, DaemonError> {
+    match call_unpaused(client, AgentRequest::DesktopStateQuery, CALL_TIMEOUT, probe)
+        .await
+        .map_err(|err| lost(&err))?
+        .body
+    {
+        AgentResponse::DesktopStateReply { state, .. } => Ok(state),
         AgentResponse::ErrorReply { message, .. } => {
-            Err(DaemonError::infra(format!("GUI launch: {message}")))
+            Err(DaemonError::infra(format!("desktop state: {message}")))
         }
         _ => Err(unexpected()),
     }

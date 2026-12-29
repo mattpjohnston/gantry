@@ -24,9 +24,8 @@ use gantry_guest_protocol::{
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
     AdmissionWrapper, BootSpec, GantryReceipt, GuestOs, HostReadiness, LaunchMode, LeaseRecord,
-    LeaseState, LeaseStore, QemuDesktopBackend, RunSpec, VmBackend, VmError, VmExitStatus,
-    VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process, probe_host_readiness,
-    read_linux_pid_start_ticks,
+    LeaseState, LeaseStore, RunSpec, VmBackend, VmError, VmExitStatus, VmHandle, VmRuntimeState,
+    VmSpec, pid_matches_live_process, probe_host_readiness, read_linux_pid_start_ticks,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -57,6 +56,7 @@ pub(crate) struct FakeBackend {
     /// Once `boot` ends, the leases in this state directory cannot be read or saved any more.
     pub(crate) lose_ledger: Mutex<Option<PathBuf>>,
     pub(crate) no_display: AtomicBool,
+    pub(crate) screenshot_delay: Mutex<Option<Duration>>,
 }
 
 #[async_trait]
@@ -159,6 +159,10 @@ impl VmBackend for FakeBackend {
     }
 
     async fn screenshot(&self, _: &VmHandle, output_path: &Path) -> Result<(), VmError> {
+        let delay = *lock(&self.screenshot_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.no_display.load(Ordering::Relaxed) {
             return Err(VmError::MissingCapability("no display".to_owned()));
         }
@@ -229,7 +233,9 @@ impl ShutdownHook for IgnoreShutdown {
 
 /// A desktop that is ready and shows one PNG larger than a stream window. Launching a program fails
 /// and repeats its secrets, with an error reply if the program is `refuse`.
-struct ReadyDesktop;
+struct ReadyDesktop {
+    fail_screenshot: Arc<Mutex<Option<ProtocolErrorCode>>>,
+}
 
 #[async_trait]
 impl Desktop for ReadyDesktop {
@@ -249,6 +255,25 @@ impl Desktop for ReadyDesktop {
                     code: ProtocolErrorCode::Internal,
                     message: detail,
                 }
+            } else if argv == ["lock-err"] {
+                AgentResponse::ErrorReply {
+                    code: ProtocolErrorCode::DesktopLocked,
+                    message: "interactive desktop unavailable".to_owned(),
+                }
+            } else if argv == ["ok"] {
+                AgentResponse::GuiLaunchReply {
+                    pid: Some(42),
+                    launched: true,
+                    desktop_state: DesktopState::DesktopReady,
+                    detail: None,
+                }
+            } else if argv == ["lock"] {
+                AgentResponse::GuiLaunchReply {
+                    pid: None,
+                    launched: false,
+                    desktop_state: DesktopState::DesktopLocked,
+                    detail: Some("desktop locked during launch".to_owned()),
+                }
             } else {
                 AgentResponse::GuiLaunchReply {
                     pid: None,
@@ -259,6 +284,15 @@ impl Desktop for ReadyDesktop {
             };
             return DesktopReply {
                 body,
+                png: Vec::new(),
+            };
+        }
+        if let Some(code) = *lock(&self.fail_screenshot) {
+            return DesktopReply {
+                body: AgentResponse::ErrorReply {
+                    code,
+                    message: "interactive desktop unavailable".to_owned(),
+                },
                 png: Vec::new(),
             };
         }
@@ -281,6 +315,7 @@ impl Desktop for ReadyDesktop {
 #[derive(Default)]
 pub(crate) struct FakeGuest {
     broker: Option<SessionBroker>,
+    fail_screenshot: Arc<Mutex<Option<ProtocolErrorCode>>>,
     sessions: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) connections: AtomicUsize,
     /// The agent does not answer, as if the guest had not booted.
@@ -292,20 +327,51 @@ pub(crate) struct FakeGuest {
 impl FakeGuest {
     pub(crate) async fn with_desktop() -> TestResult<Self> {
         let (broker, token) = (SessionBroker::new(), BootToken::generate()?);
+        let fail_screenshot = Arc::new(Mutex::new(None));
         broker.service_ready();
         let (service, helper) = tokio::io::duplex(64 * 1024);
         let (server, encoded) = (broker.clone(), token.encode());
         tokio::spawn(async move { server.serve(service, &token).await });
         let token = BootToken::parse(encoded.as_bytes())?;
-        tokio::spawn(async move { serve_helper(helper, &token, ReadyDesktop).await });
+        let desktop = ReadyDesktop {
+            fail_screenshot: Arc::clone(&fail_screenshot),
+        };
+        tokio::spawn(async move { serve_helper(helper, &token, desktop).await });
         eventually("desktop is ready", || {
             Ok(broker.state() == DesktopState::DesktopReady)
         })
         .await?;
         Ok(Self {
             broker: Some(broker),
+            fail_screenshot,
             ..Self::default()
         })
+    }
+
+    pub(crate) fn with_delayed_desktop(delay: Duration) -> TestResult<Self> {
+        let (broker, token) = (SessionBroker::new(), BootToken::generate()?);
+        let fail_screenshot = Arc::new(Mutex::new(None));
+        broker.service_ready();
+        let (service, helper) = tokio::io::duplex(64 * 1024);
+        let (server, encoded) = (broker.clone(), token.encode());
+        tokio::spawn(async move { server.serve(service, &token).await });
+        let token = BootToken::parse(encoded.as_bytes())?;
+        let desktop = ReadyDesktop {
+            fail_screenshot: Arc::clone(&fail_screenshot),
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = serve_helper(helper, &token, desktop).await;
+        });
+        Ok(Self {
+            broker: Some(broker),
+            fail_screenshot,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn fail_screenshot_with(&self, code: Option<ProtocolErrorCode>) {
+        *lock(&self.fail_screenshot) = code;
     }
 
     pub(crate) fn lock_desktop(&self) {
@@ -429,7 +495,7 @@ impl Host {
     ) -> TestResult<Self> {
         let backends = Backends {
             linux_direct: Arc::<FakeBackend>::clone(&backend),
-            qemu_uefi: Arc::new(QemuDesktopBackend::default()),
+            qemu_uefi: Arc::<FakeBackend>::clone(&backend),
         };
         let connector = Arc::<FakeGuest>::clone(&guest);
         let manager = LeaseManager::open(config.clone(), backends, connector).await?;

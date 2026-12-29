@@ -17,7 +17,7 @@ use gantry_guest_protocol::{
 };
 use gantry_policy::AdmissionMode;
 use gantry_vm::{
-    GantryExitCode, LeaseRecord, LeaseState, QemuDesktopBackend, VmRuntimeState,
+    GantryExitCode, LeaseRecord, LeaseState, QemuDesktopBackend, ScreenshotSource, VmRuntimeState,
     pid_matches_live_process,
 };
 use serde_json::{Value, json};
@@ -537,15 +537,155 @@ fn view(paused: bool, total_ms: u64) -> Value {
 
 /// A host with a `cede` that reports no pause yet, and the directory for `set_pause`.
 async fn cede_host() -> TestResult<(Host, TempDir)> {
+    cede_host_with(FakeGuest::default()).await
+}
+
+async fn cede_host_with(guest: FakeGuest) -> TestResult<(Host, TempDir)> {
     let mut installed = Ok(());
     let bin = tempfile::tempdir()?;
-    let host = Host::start_with(FakeGuest::default(), |config| {
+    let host = Host::start_with(guest, |config| {
         installed = with_cede(config, bin.path());
     })
     .await?;
     installed?;
     set_pause(bin.path(), &view(false, 0))?;
     Ok((host, bin))
+}
+
+fn windows_lease(display: &Value) -> Value {
+    json!({
+        "os": "windows",
+        "boot": {
+            "kind": "qemu-uefi",
+            "base_disk_path": "/d",
+            "ovmf_code_path": "/o",
+            "base_nvram_path": "/n",
+            "base_tpm_dir": null,
+            "secure_boot": true,
+            "hyperv_enlightenments": true
+        },
+        "display": display,
+    })
+}
+
+#[tokio::test]
+async fn windows_auto_screenshot_enforces_wall_clock_deadline_during_cede_pause() -> TestResult {
+    let mut installed = Ok(());
+    let bin = tempfile::tempdir()?;
+    let host = Host::start_with(
+        FakeGuest::with_delayed_desktop(Duration::from_secs(60))?,
+        |config| {
+            config.ready_timeout = Duration::from_secs(300);
+            installed = with_cede(config, bin.path());
+        },
+    )
+    .await?;
+    installed?;
+    set_pause(bin.path(), &view(true, 1000))?;
+    let mut changes =
+        windows_lease(&json!({"kind": "virtual-console", "width": 1280, "height": 720}));
+    changes["ttl_secs"] = json!(7);
+    changes["idle_timeout_secs"] = json!(7);
+    let begun = Instant::now();
+    let (receipt, _) = host
+        .run(spec(
+            json!([{"kind": "screenshot", "name": "auto-paused", "source": "auto"}]),
+            changes,
+        ))
+        .await?;
+    assert_eq!(receipt.exit_code, 0);
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+    assert!(
+        begun.elapsed() < Duration::from_secs(6),
+        "auto screenshot took {:?} during Cede pause",
+        begun.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn windows_desktop_readiness_survives_a_cede_pause() -> TestResult {
+    let (host, bin) = cede_host_with(FakeGuest::with_desktop().await?).await?;
+    let (lease, _) = host
+        .create(windows_lease(
+            &json!({"kind": "virtual-console", "width": 1280, "height": 720}),
+        ))
+        .await?;
+    set_pause(bin.path(), &view(true, 1000))?;
+    host.guest
+        .stall("desktop_state_query", Duration::from_millis(6500));
+    let launched = host
+        .request(on(
+            &lease,
+            "gui_launch",
+            json!({"argv": ["ok"], "wait_ms": 0}),
+        ))
+        .await?;
+    assert!(
+        matches!(
+            launched,
+            DaemonResponse::GuiLaunched {
+                desktop_state: DesktopState::DesktopReady,
+                ..
+            }
+        ),
+        "unexpected response: {launched:?}"
+    );
+    Ok(())
+}
+
+async fn fast_fail(host: &Host, request: Value) -> TestResult {
+    let begun = Instant::now();
+    let err = host.refused(request).await?;
+    assert_eq!(err.exit_code, GantryExitCode::InfraFailed, "{err}");
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "took {:?}: {err}",
+        begun.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn headless_windows_interactive_ops_fail_fast_without_waiting_for_desktop() -> TestResult {
+    let guest = FakeGuest::with_delayed_desktop(Duration::from_secs(60))?;
+    let host = Host::start_with(guest, |config| {
+        config.ready_timeout = Duration::from_secs(300);
+    })
+    .await?;
+    let (lease, _) = host.create(windows_lease(&json!({"kind": "none"}))).await?;
+
+    fast_fail(
+        &host,
+        on(&lease, "gui_launch", json!({"argv": ["ok"], "wait_ms": 0})),
+    )
+    .await?;
+    fast_fail(
+        &host,
+        on(
+            &lease,
+            "screenshot",
+            json!({"name": "g", "source": "guest"}),
+        ),
+    )
+    .await?;
+    host.backend.no_display.store(true, Ordering::Relaxed);
+    fast_fail(
+        &host,
+        on(&lease, "screenshot", json!({"name": "a", "source": "auto"})),
+    )
+    .await?;
+
+    let host = host.restart().await?;
+    fast_fail(
+        &host,
+        on(&lease, "gui_launch", json!({"argv": ["ok"], "wait_ms": 0})),
+    )
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]

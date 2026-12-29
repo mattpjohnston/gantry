@@ -297,7 +297,11 @@ async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestRes
 
     let listener = UnixListener::bind(&qmp_sock)?;
     let server = tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
+        let mut commands = Vec::new();
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
             let (reader, mut writer) = stream.into_split();
             let _ = writer
                 .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10}}}}\r\n")
@@ -307,15 +311,23 @@ async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestRes
                 if line.contains("qmp_capabilities") {
                     let _ = writer.write_all(b"{\"return\":{}}\r\n").await;
                 } else if line.contains("screendump") {
+                    commands.push(line);
                     let _ = writer.write_all(b"{\"return\":{}}\r\n").await;
                     break;
                 }
             }
         }
+        commands
     });
 
     qmp_screendump(&qmp_sock, &tmp.path().join("screen.ppm")).await?;
-    server.await?;
+    qmp_screendump(&qmp_sock, &tmp.path().join("screen.png")).await?;
+    let commands = server.await?;
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    let ppm: serde_json::Value = serde_json::from_str(&commands[0])?;
+    let png: serde_json::Value = serde_json::from_str(&commands[1])?;
+    assert!(ppm["arguments"].get("format").is_none(), "{ppm}");
+    assert_eq!(png["arguments"]["format"], "png", "{png}");
     Ok(())
 }
 

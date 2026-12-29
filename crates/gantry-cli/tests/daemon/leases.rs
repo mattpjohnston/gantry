@@ -65,7 +65,7 @@ async fn an_agent_works_in_a_lease_step_by_step() -> TestResult {
     assert_eq!(saved["screenshot"]["source"], "guest_dxgi");
     assert!(fs::read(host.path("desk.png"))?.ends_with(b"guest frame"));
     let saved = host.run(&format!("{shot} --source host")).await?.exits(0);
-    assert!(saved.stdout.contains("desk.ppm (host_qmp)"), "{saved:?}");
+    assert!(saved.stdout.contains("desk.png (host_qmp)"), "{saved:?}");
 
     let destroyed: Value = host
         .run(&format!("destroy {on} --json"))
