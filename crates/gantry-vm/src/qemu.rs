@@ -58,16 +58,18 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
         ));
     };
 
-    let machine_arg = if *secure_boot {
-        "q35,accel=kvm,smm=on"
-    } else {
-        "q35,accel=kvm"
+    let machine_arg = match (*secure_boot, *hyperv_enlightenments) {
+        (true, true) => "q35,accel=kvm,smm=on,hpet=off",
+        (true, false) => "q35,accel=kvm,smm=on",
+        (false, true) => "q35,accel=kvm,hpet=off",
+        (false, false) => "q35,accel=kvm",
     };
     let cpu_arg = if *hyperv_enlightenments {
-        "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"
+        "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_runtime,hv_synic,hv_stimer,hv_frequencies,hv_tlbflush,hv_ipi,hv_avic"
     } else {
         "host"
     };
+    let vcpus = spec.vcpus.get();
     let ovmf_fmt = pflash_format(ovmf_code_path);
     let nvram_fmt = pflash_format(&paths.nvram_clone);
 
@@ -79,11 +81,22 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
         "-cpu".to_owned(),
         cpu_arg.to_owned(),
         "-smp".to_owned(),
-        spec.vcpus.get().to_string(),
+        format!("{vcpus},sockets=1,dies=1,clusters=1,cores={vcpus},threads=1"),
         "-m".to_owned(),
         spec.memory_mib.get().to_string(),
         "-nodefaults".to_owned(),
     ];
+
+    if spec.os == GuestOs::Windows {
+        args.extend([
+            "-rtc".to_owned(),
+            "base=localtime,driftfix=slew".to_owned(),
+            "-global".to_owned(),
+            "ICH9-LPC.disable_s3=1".to_owned(),
+            "-global".to_owned(),
+            "ICH9-LPC.disable_s4=1".to_owned(),
+        ]);
+    }
 
     if *secure_boot {
         args.extend([
@@ -103,22 +116,6 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
             "if=pflash,format={nvram_fmt},file={}",
             paths.nvram_clone.display()
         ),
-        "-drive".to_owned(),
-        format!(
-            "file={},format=qcow2,if=virtio,cache=writeback",
-            paths.disk_overlay.display()
-        ),
-        "-device".to_owned(),
-        "virtio-rng-pci".to_owned(),
-        "-device".to_owned(),
-        "virtio-serial-pci".to_owned(),
-        "-chardev".to_owned(),
-        format!(
-            "socket,id=gantry_agent,path={},server=on,wait=off",
-            paths.guest_agent_socket.display()
-        ),
-        "-device".to_owned(),
-        "virtserialport,chardev=gantry_agent,name=org.gantry.agent.0".to_owned(),
         "-qmp".to_owned(),
         format!("unix:{},server=on,wait=off", paths.qmp_socket.display()),
     ]);
@@ -128,6 +125,36 @@ pub fn build_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> Result<Vec<Stri
 }
 
 fn append_qemu_devices(args: &mut Vec<String>, spec: &VmSpec, paths: &QemuLeasePaths) {
+    // Attach VirtIO devices behind pcie-root-port bridges so Windows 11 boots cleanly on q35
+    // (direct `if=virtio` on pcie.0 triggers INACCESSIBLE_BOOT_DEVICE 0x7B).
+    args.extend([
+        "-device".to_owned(),
+        "pcie-root-port,id=pcie.1,chassis=1,bus=pcie.0,multifunction=on,addr=0x2".to_owned(),
+        "-device".to_owned(),
+        "pcie-root-port,id=pcie.2,chassis=2,bus=pcie.0,addr=0x2.0x1".to_owned(),
+        "-device".to_owned(),
+        "pcie-root-port,id=pcie.3,chassis=3,bus=pcie.0,addr=0x2.0x2".to_owned(),
+        "-drive".to_owned(),
+        format!(
+            "id=bootdisk,if=none,file={},format=qcow2,cache=writeback",
+            paths.disk_overlay.display()
+        ),
+        "-device".to_owned(),
+        "virtio-blk-pci,bus=pcie.1,drive=bootdisk,bootindex=1".to_owned(),
+        "-device".to_owned(),
+        "virtio-serial-pci,id=virtio-serial0,bus=pcie.2".to_owned(),
+        "-chardev".to_owned(),
+        format!(
+            "socket,id=gantry_agent,path={},server=on,wait=off",
+            paths.guest_agent_socket.display()
+        ),
+        "-device".to_owned(),
+        "virtserialport,bus=virtio-serial0.0,chardev=gantry_agent,name=org.gantry.agent.0"
+            .to_owned(),
+        "-device".to_owned(),
+        "virtio-rng-pci,bus=pcie.3".to_owned(),
+    ]);
+
     if let Some(swtpm_sock) = &paths.swtpm_socket {
         args.extend([
             "-chardev".to_owned(),
@@ -159,13 +186,15 @@ fn append_qemu_devices(args: &mut Vec<String>, spec: &VmSpec, paths: &QemuLeaseP
         }
         NetworkSpec::Filtered(filtered) => {
             args.extend([
+                "-device".to_owned(),
+                "pcie-root-port,id=pcie.4,chassis=4,bus=pcie.0,addr=0x2.0x3".to_owned(),
                 "-netdev".to_owned(),
                 format!(
                     "tap,id=net0,ifname={},script=no,downscript=no",
                     filtered.tap_device
                 ),
                 "-device".to_owned(),
-                "virtio-net-pci,netdev=net0".to_owned(),
+                "virtio-net-pci,netdev=net0,bus=pcie.4".to_owned(),
             ]);
         }
     }

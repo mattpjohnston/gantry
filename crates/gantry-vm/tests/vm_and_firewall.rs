@@ -182,6 +182,66 @@ fn nftables_ruleset_drops_all_ipv6_and_never_opens_dns_when_offline() -> TestRes
     Ok(())
 }
 
+fn assert_qemu_argv(spec: &VmSpec, paths: &QemuLeasePaths) -> TestResult {
+    let joined = build_qemu_argv(spec, paths)?.join(" ");
+    for expected in [
+        "q35,accel=kvm,smm=on,hpet=off",
+        "driver=cfi.pflash01,property=secure,value=on",
+        "-smp 4,sockets=1,dies=1,clusters=1,cores=4,threads=1",
+        "hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_runtime,hv_synic,hv_stimer,hv_frequencies,hv_tlbflush,hv_ipi,hv_avic",
+        "-rtc base=localtime,driftfix=slew",
+        "ICH9-LPC.disable_s3=1",
+        "ICH9-LPC.disable_s4=1",
+        "pcie-root-port,id=pcie.1,chassis=1,bus=pcie.0,multifunction=on,addr=0x2",
+        "pcie-root-port,id=pcie.2,chassis=2,bus=pcie.0,addr=0x2.0x1",
+        "pcie-root-port,id=pcie.3,chassis=3,bus=pcie.0,addr=0x2.0x2",
+        "virtio-blk-pci,bus=pcie.1,drive=bootdisk,bootindex=1",
+        "virtio-serial-pci,id=virtio-serial0,bus=pcie.2",
+        "virtserialport,bus=virtio-serial0.0,chardev=gantry_agent,name=org.gantry.agent.0",
+        "virtio-rng-pci,bus=pcie.3",
+        "tpm-crb,tpmdev=tpm0",
+        "virtio-vga,xres=1280,yres=720",
+        "-nic none",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "missing `{expected}` in:\n{joined}"
+        );
+    }
+    assert!(
+        !joined.contains("virtio-net-pci"),
+        "unexpected NIC in None mode:\n{joined}"
+    );
+    assert!(
+        !joined.contains("pcie.4"),
+        "unexpected net root port in None mode:\n{joined}"
+    );
+
+    let mut filtered_spec = spec.clone();
+    filtered_spec.network = NetworkSpec::Filtered(FilteredTapConfig {
+        tap_device: "gantrytap0".to_owned(),
+        guest_ip: std::net::Ipv4Addr::new(10, 200, 0, 2),
+        host_ip: std::net::Ipv4Addr::new(10, 200, 0, 1),
+        cache_proxy_port: None,
+        allow_host_dns: false,
+    });
+    let filtered_joined = build_qemu_argv(&filtered_spec, paths)?.join(" ");
+    for expected in [
+        "pcie-root-port,id=pcie.4,chassis=4,bus=pcie.0,addr=0x2.0x3",
+        "virtio-net-pci,netdev=net0,bus=pcie.4",
+    ] {
+        assert!(
+            filtered_joined.contains(expected),
+            "missing `{expected}` in:\n{filtered_joined}"
+        );
+    }
+    assert!(
+        !filtered_joined.contains("-nic none"),
+        "unexpected -nic none in Filtered mode:\n{filtered_joined}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -223,22 +283,7 @@ async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestRes
         qmp_socket: qmp_sock.clone(),
         guest_agent_socket: tmp.path().join("agent.sock"),
     };
-    let argv = build_qemu_argv(&spec, &paths)?;
-    let joined = argv.join(" ");
-    for expected in [
-        "q35,accel=kvm,smm=on",
-        "driver=cfi.pflash01,property=secure,value=on",
-        "hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
-        "tpm-crb,tpmdev=tpm0",
-        "virtio-vga,xres=1280,yres=720",
-        "org.gantry.agent.0",
-        "-nic none",
-    ] {
-        assert!(
-            joined.contains(expected),
-            "missing `{expected}` in:\n{joined}"
-        );
-    }
+    assert_qemu_argv(&spec, &paths)?;
 
     let (cede_bin, cede_args) = build_vmm_launch_argv(
         std::path::Path::new("cede"),
