@@ -487,30 +487,17 @@ fn desktop_state_from_error_code(code: ProtocolErrorCode) -> Option<DesktopState
     }
 }
 
-pub(crate) enum GuestScreenshotReply {
-    Captured {
-        screenshot: GuestScreenshot,
-        desktop_state: DesktopState,
-    },
-    Failed {
-        error: DaemonError,
-        desktop_state: Option<DesktopState>,
-    },
-}
-
-pub(crate) async fn screenshot(client: &GuestClient) -> GuestScreenshotReply {
+pub(crate) async fn screenshot(
+    client: &GuestClient,
+    observed_desktop: &mut Option<DesktopState>,
+) -> Result<GuestScreenshot, DaemonError> {
     let request = AgentRequest::ScreenshotRequest {
         format: ScreenshotFormat::Png,
     };
-    let reply = match client.call(request, CALL_TIMEOUT).await {
-        Ok(reply) => reply,
-        Err(err) => {
-            return GuestScreenshotReply::Failed {
-                error: lost(&err),
-                desktop_state: None,
-            };
-        }
-    };
+    let reply = client
+        .call(request, CALL_TIMEOUT)
+        .await
+        .map_err(|err| lost(&err))?;
     match reply {
         Reply {
             body:
@@ -523,42 +510,28 @@ pub(crate) async fn screenshot(client: &GuestClient) -> GuestScreenshotReply {
                 },
             stream: Some(stream),
         } => {
-            let (png, end) = match receive(stream, MAX_PNG_BYTES).await {
-                Ok(received) => received,
-                Err(error) => {
-                    return GuestScreenshotReply::Failed {
-                        error,
-                        desktop_state: None,
-                    };
-                }
-            };
+            *observed_desktop = Some(desktop_state);
+            let (png, end) = receive(stream, MAX_PNG_BYTES).await?;
             if !matches!(end, StreamEvent::Closed) || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-                return GuestScreenshotReply::Failed {
-                    error: DaemonError::infra("the guest sent no complete PNG"),
-                    desktop_state: Some(desktop_state),
-                };
+                return Err(DaemonError::infra("the guest sent no complete PNG"));
             }
-            GuestScreenshotReply::Captured {
-                screenshot: GuestScreenshot {
-                    png,
-                    width,
-                    height,
-                    backend,
-                },
-                desktop_state,
-            }
+            Ok(GuestScreenshot {
+                png,
+                width,
+                height,
+                backend,
+            })
         }
         Reply {
             body: AgentResponse::ErrorReply { code, message },
             ..
-        } => GuestScreenshotReply::Failed {
-            error: DaemonError::infra(format!("the guest refused: {message}")),
-            desktop_state: desktop_state_from_error_code(code),
-        },
-        _ => GuestScreenshotReply::Failed {
-            error: unexpected(),
-            desktop_state: None,
-        },
+        } => {
+            if let Some(state) = desktop_state_from_error_code(code) {
+                *observed_desktop = Some(state);
+            }
+            Err(DaemonError::infra(format!("the guest refused: {message}")))
+        }
+        _ => Err(unexpected()),
     }
 }
 

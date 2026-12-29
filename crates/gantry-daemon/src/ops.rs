@@ -399,33 +399,20 @@ impl LeaseManager {
         };
         let mut guest_error = None;
         if mode != ScreenshotCaptureMode::Host {
-            let reply = match client {
-                None => guest::GuestScreenshotReply::Failed {
-                    error: DaemonError::infra("the guest agent does not answer"),
-                    desktop_state: None,
-                },
+            let shot = match client {
+                None => Err(DaemonError::infra("the guest agent does not answer")),
                 Some(client) if mode == ScreenshotCaptureMode::Guest => {
-                    guest::screenshot(client).await
+                    guest::screenshot(client, observed_desktop).await
                 }
                 Some(client) => match guest_limit.unwrap_or(AUTO_GUEST_LIMIT) {
-                    limit if limit.is_zero() => guest::GuestScreenshotReply::Failed {
-                        error: DaemonError::infra("the guest took too long"),
-                        desktop_state: None,
-                    },
-                    limit => timeout(limit, guest::screenshot(client))
+                    limit if limit.is_zero() => Err(DaemonError::infra("the guest took too long")),
+                    limit => timeout(limit, guest::screenshot(client, observed_desktop))
                         .await
-                        .unwrap_or_else(|_| guest::GuestScreenshotReply::Failed {
-                            error: DaemonError::infra("the guest took too long"),
-                            desktop_state: None,
-                        }),
+                        .unwrap_or_else(|_| Err(DaemonError::infra("the guest took too long"))),
                 },
             };
-            match reply {
-                guest::GuestScreenshotReply::Captured {
-                    screenshot: shot,
-                    desktop_state,
-                } => {
-                    *observed_desktop = Some(desktop_state);
+            match shot {
+                Ok(shot) => {
                     let path = save_as("guest")?;
                     fs::write(&path, &shot.png)?;
                     return Ok(ScreenshotEvidence {
@@ -440,18 +427,8 @@ impl LeaseManager {
                         height: Some(shot.height),
                     });
                 }
-                guest::GuestScreenshotReply::Failed {
-                    error,
-                    desktop_state,
-                } => {
-                    if let Some(state) = desktop_state {
-                        *observed_desktop = Some(state);
-                    }
-                    if mode == ScreenshotCaptureMode::Guest {
-                        return Err(error);
-                    }
-                    guest_error = Some(error);
-                }
+                Err(err) if mode == ScreenshotCaptureMode::Guest => return Err(err),
+                Err(err) => guest_error = Some(err),
             }
         }
         // QEMU writes PNG when given a .png path.

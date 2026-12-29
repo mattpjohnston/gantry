@@ -1,19 +1,25 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use gantry_daemon::DaemonResponse;
-use gantry_guest_protocol::{ProtocolError, ProtocolErrorCode};
+use async_trait::async_trait;
+use gantry_daemon::{Backends, DaemonResponse, GuestConnector, LeaseManager};
+use gantry_guest_protocol::{
+    AgentRequest, AgentResponse, AsyncIo, DesktopState, Frame, PROTOCOL_VERSION, ProtocolError,
+    ProtocolErrorCode, RpcRequest, RpcResponse, read_frame, write_frame,
+};
 use gantry_policy::AdmissionMode;
 use gantry_vm::{
-    AdmissionWrapper, GantryExitCode, GantryReceipt, LaunchMode, LeaseState, ScreenshotSource,
+    AdmissionWrapper, GantryExitCode, GantryReceipt, LaunchMode, LeaseRecord, LeaseState,
+    ScreenshotSource,
 };
 use serde_json::{Value, json};
 
 use crate::support::{
-    FakeGuest, Host, NO_FILES, OWNER, TestResult, eventually, exec, merge, restore_ledger,
-    runtime_files, sh, spec,
+    FakeBackend, FakeGuest, Host, NO_FILES, OWNER, TestResult, eventually, exec, merge,
+    restore_ledger, runtime_files, sh, spec,
 };
 
 #[tokio::test]
@@ -708,6 +714,135 @@ async fn error_reply_desktop_codes_update_launch_and_screenshot_evidence() -> Te
     assert_eq!(
         receipt.host_observed.desktop_state.as_deref(),
         Some("secure_desktop_active")
+    );
+    Ok(())
+}
+
+struct StalledScreenshotGuest {
+    close_after_reply: bool,
+}
+
+#[async_trait]
+impl GuestConnector for StalledScreenshotGuest {
+    async fn connect(&self, _: &LeaseRecord) -> Result<Box<dyn AsyncIo>, ProtocolError> {
+        let close_after_reply = self.close_after_reply;
+        let (host, mut guest) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            while let Ok(frame) = read_frame(&mut guest).await {
+                let Ok(RpcRequest { id, body }) = serde_json::from_slice(&frame.payload) else {
+                    continue;
+                };
+                match body {
+                    AgentRequest::Ping => {
+                        let body = AgentResponse::Ready {
+                            protocol_version: PROTOCOL_VERSION,
+                            os: "windows".to_owned(),
+                            arch: "x86_64".to_owned(),
+                            agent_version: "test".to_owned(),
+                            desktop_state: DesktopState::DesktopReady,
+                            capabilities: Vec::new(),
+                        };
+                        write_frame(&mut guest, &Frame::control(&RpcResponse { id, body })?)
+                            .await?;
+                    }
+                    AgentRequest::DesktopStateQuery => {
+                        let body = AgentResponse::DesktopStateReply {
+                            state: DesktopState::DesktopReady,
+                            detail: None,
+                            active_user: None,
+                        };
+                        write_frame(&mut guest, &Frame::control(&RpcResponse { id, body })?)
+                            .await?;
+                    }
+                    AgentRequest::ScreenshotRequest { .. } => {
+                        let body = AgentResponse::ScreenshotReply {
+                            stream_id: 1,
+                            width: 640,
+                            height: 480,
+                            backend: "dxgi".to_owned(),
+                            desktop_state: DesktopState::DesktopLocked,
+                        };
+                        write_frame(&mut guest, &Frame::control(&RpcResponse { id, body })?)
+                            .await?;
+                        if close_after_reply {
+                            return Ok::<_, ProtocolError>(());
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, ProtocolError>(())
+        });
+        Ok(Box::new(host))
+    }
+}
+
+#[tokio::test]
+async fn stalled_or_dropped_screenshot_stream_preserves_reply_desktop_state() -> TestResult {
+    let host = Host::start().await?;
+    let display = json!({"kind": "virtual-console", "width": 1280, "height": 720});
+
+    let mut auto_cfg = host.config.clone();
+    auto_cfg.state_dir = host.path("stalled-auto");
+    let auto_mgr = LeaseManager::open(
+        auto_cfg,
+        Backends {
+            linux_direct: Arc::new(FakeBackend::default()),
+            qemu_uefi: Arc::new(FakeBackend::default()),
+        },
+        Arc::new(StalledScreenshotGuest {
+            close_after_reply: false,
+        }),
+    )
+    .await?;
+    let auto_req = json!({
+        "type": "run",
+        "spec": spec(json!([shot("stalled-stream", "auto")]), windows_changes(&display)),
+    });
+    let DaemonResponse::RunFinished { receipt, .. } =
+        auto_mgr.handle(serde_json::from_value(auto_req)?).await
+    else {
+        return Err("expected RunFinished".into());
+    };
+    assert_eq!(receipt.exit_code, 0);
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("desktop_locked")
+    );
+
+    let mut drop_cfg = host.config.clone();
+    drop_cfg.state_dir = host.path("dropped-guest");
+    let drop_mgr = LeaseManager::open(
+        drop_cfg,
+        Backends {
+            linux_direct: Arc::new(FakeBackend::default()),
+            qemu_uefi: Arc::new(FakeBackend::default()),
+        },
+        Arc::new(StalledScreenshotGuest {
+            close_after_reply: true,
+        }),
+    )
+    .await?;
+    let drop_req = json!({
+        "type": "run",
+        "spec": spec(json!([shot("dropped-stream", "guest")]), windows_changes(&display)),
+    });
+    let DaemonResponse::Error(err) = drop_mgr.handle(serde_json::from_value(drop_req)?).await
+    else {
+        return Err("expected Error".into());
+    };
+    assert_eq!(
+        err.receipt
+            .ok_or("no receipt")?
+            .host_observed
+            .desktop_state
+            .as_deref(),
+        Some("desktop_locked")
     );
     Ok(())
 }
