@@ -1,7 +1,7 @@
 //! Commands that work on this host or GitHub directly, without gantryd.
 
 use std::env;
-use std::fmt::{Display, Write as _};
+use std::fmt::Write as _;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -438,16 +438,23 @@ async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
             usage("set GH_TOKEN or GITHUB_TOKEN (with repo / Administration: write scope)")
         })?;
 
+    // Rejected before anything can repeat the target in an error or send it to a server.
+    if target.contains(['?', '#', '@']) {
+        return Err(usage(
+            "scale set target must be a repository slug or plain URL without credentials, query strings, or fragments",
+        )
+        .into());
+    }
     let config_url = if target.contains("://") {
         GitHubConfigUrl::parse(target)
     } else {
         GitHubConfigUrl::from_repo_slug(target)
     }
-    .map_err(|err| usage(scrub_target_error(target, &err)))?;
+    .map_err(|err| usage(err.to_string()))?;
 
     let failed = |err: ScaleSetError| {
         let err = anyhow::Error::new(err);
-        let message = scrub_target_error(target, &format_args!("{err:#}"));
+        let message = scrub_urls(&format!("{err:#}"));
         DaemonError::new(GantryExitCode::InfraFailed, message)
     };
     let client = ScaleSetClient::new(config_url, ScaleSetAuth::PersonalAccessToken(token))
@@ -475,22 +482,28 @@ async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Removes URL queries and fragments from an error, because people paste URLs with tokens in them.
-/// First the whole target, whose query may contain any character, then what is left of others.
-fn scrub_target_error(target: &str, err: &dyn Display) -> String {
-    let public = target.split(['?', '#']).next().unwrap_or("");
-    let text = err.to_string().replace(target, public);
-    let mut in_suffix = false;
-    text.chars()
-        .filter(|&c| {
-            if matches!(c, '?' | '#') {
-                in_suffix = true;
-            } else if c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')') {
-                in_suffix = false;
-            }
-            !in_suffix
-        })
-        .collect()
+/// Removes credentials, queries and fragments from the URLs in an error, because a server can echo
+/// what it was sent. A query can contain `)`, so that does not end a URL.
+fn scrub_urls(text: &str) -> String {
+    let ends_url = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+    let mut scrubbed = String::with_capacity(text.len());
+    for piece in text.split_inclusive(ends_url) {
+        let token = piece.strip_suffix(ends_url).unwrap_or(piece);
+        let Some((scheme, rest)) = token.split_once("://") else {
+            scrubbed.push_str(piece);
+            continue;
+        };
+        scrubbed.push_str(scheme);
+        let public = rest.split(['?', '#']).next().unwrap_or("");
+        // The path of a proxy URL can be another URL.
+        for url in public.split("://") {
+            let (authority, path) = url.split_at(url.find(['/', '\\']).unwrap_or(url.len()));
+            let host = authority.rsplit('@').next().unwrap_or("");
+            scrubbed.extend(["://", host, path]);
+        }
+        scrubbed.push_str(&piece[token.len()..]);
+    }
+    scrubbed
 }
 
 const fn yes_no(value: bool) -> &'static str {

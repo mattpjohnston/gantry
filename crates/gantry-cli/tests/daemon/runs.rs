@@ -205,33 +205,45 @@ async fn a_bad_spec_exits_2_without_a_daemon() -> TestResult {
         run.to_string()
     };
     for (text, problem) in [
-        ("{".to_owned(), "EOF"),
-        (with("ttl_seconds", json!(5)), "ttl_seconds"),
+        ("{".to_owned(), "unexpected end of JSON input"),
+        (with("ttl_seconds", json!(5)), "invalid run spec schema"),
         (with("steps", json!([])), "steps must not be empty"),
         (with("compute_diff", json!(true)), "compute_diff requires"),
         (with("workspace_in", json!("")), "host path"),
-        (with("secret_env", json!("SAMPLE_MARKER")), "redacted"),
+        (with("secret_env", json!("CANARY")), "value details omitted"),
         (
-            with("secret_env", json!({"KEY": ["SAMPLE_MARKER"]})),
-            "redacted",
+            with("secret_env", json!({"KEY": ["CANARY"]})),
+            "value details omitted",
         ),
-        (with("secret_env", json!({"KEY": 77_123_456})), "redacted"),
         (
-            r#"{"secret_env":"SAMPLE_MARKER",}"#.to_owned(),
+            with("secret_env", json!({"KEY": 77_123_456})),
+            "value details omitted",
+        ),
+        (
+            r#"{"secret_env":"CANARY",}"#.to_owned(),
             "at line 1, column ",
         ),
         (
-            r#"{"secret_env":{"KEY":"v"},"secret_env":"SAMPLE_MARKER"}"#.to_owned(),
-            "redacted",
+            r#"{"secret_env":{"KEY":"v"},"secret_env":"CANARY"}"#.to_owned(),
+            "value details omitted",
         ),
         (
-            r#"{"secret_env":"SAMPLE_MARKER","secret_env":{}}"#.to_owned(),
-            "redacted",
+            r#"{"secret_env":"CANARY","secret_env":{}}"#.to_owned(),
+            "value details omitted",
+        ),
+        // The key is escaped, so the text does not contain its name.
+        (
+            r#"{"\u0073ecret_env":"CANARY"}"#.to_owned(),
+            "invalid run spec schema",
+        ),
+        (
+            r#"{"secret_env":{"KEY":"CANARY"},}"#.to_owned(),
+            "invalid JSON syntax at line 1, column ",
         ),
         // The mistake is elsewhere.
         (
-            r#"{"secret_env":{"KEY":"v"},"steps":"SAMPLE_MARKER"}"#.to_owned(),
-            "redacted",
+            r#"{"secret_env":{"KEY":"v"},"steps":"CANARY"}"#.to_owned(),
+            "value details omitted",
         ),
     ] {
         let mut command = gantry(dir.path());
@@ -241,7 +253,7 @@ async fn a_bad_spec_exits_2_without_a_daemon() -> TestResult {
         assert_eq!(err.exit_code, GantryExitCode::Usage);
         assert!(err.message.contains(problem), "{err}");
         assert!(done.stderr.contains(problem), "{done:?}");
-        for secret in ["SAMPLE_MARKER", "77123456"] {
+        for secret in ["CANARY", "77123456"] {
             assert!(!format!("{done:?}").contains(secret), "{done:?}");
         }
     }

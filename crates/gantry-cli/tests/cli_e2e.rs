@@ -1,5 +1,8 @@
 use std::error::Error;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::process::Command;
+use std::thread;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -192,50 +195,123 @@ fn host_commands_tell_usage_errors_from_host_failures() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn probe_scaleset_errors_omit_the_query_and_fragment_of_the_target() -> TestResult {
-    for (target, code, shown) in [
-        (
-            "https://github.com/a/b/c?key=SAMPLE_MARKER",
-            2,
-            "`https://github.com/a/b/c`",
-        ),
-        (
-            "https://github.com/a/b/c#SAMPLE_MARKER",
-            2,
-            "`https://github.com/a/b/c`",
-        ),
-        // The query contains what ends a URL in a message.
-        (
-            "https://github.com/a/b/c?x=` ') SAMPLE_MARKER",
-            2,
-            "`https://github.com/a/b/c`",
-        ),
-        ("a/b?key=SAMPLE_MARKER", 2, "`a/b`"),
-        // A valid target, at a port where nothing listens.
-        ("http://127.0.0.1:1/a/b?key=SAMPLE_MARKER", 70, "127.0.0.1"),
-    ] {
-        for options in [&["--json"][..], &[]] {
-            let out = Command::new(gantry_bin())
-                .args(["probe-scaleset", target])
-                .args(options)
-                .env("GH_TOKEN", "dummy")
-                .output()?;
-            let (stdout, stderr) = (
-                String::from_utf8(out.stdout)?,
-                String::from_utf8(out.stderr)?,
-            );
-            assert_eq!(out.status.code(), Some(code), "{target}: {stderr}");
-            assert!(!stdout.contains("SAMPLE_MARKER"), "{target}: {stdout}");
-            assert!(!stderr.contains("SAMPLE_MARKER"), "{target}: {stderr}");
-            assert!(stderr.contains(shown), "{target}: {stderr}");
-            if options.is_empty() {
-                assert!(stdout.is_empty(), "{target}: {stdout}");
-            } else {
-                let err: serde_json::Value = serde_json::from_str(&stdout)?;
-                assert!(err["outcome_kind"].is_string(), "{err}");
-            }
+/// Runs a probe that must fail, with and without `--json`, and returns what it printed to stderr.
+/// No output may contain a canary.
+fn failed_probe(target: &str, code: i32) -> Result<String, Box<dyn Error>> {
+    let mut shown = String::new();
+    for options in [&["--json"][..], &[]] {
+        let out = Command::new(gantry_bin())
+            .args(["probe-scaleset", target])
+            .args(options)
+            .env("GH_TOKEN", "dummy")
+            .output()?;
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout)?,
+            String::from_utf8(out.stderr)?,
+        );
+        assert_eq!(out.status.code(), Some(code), "{target}: {stderr}");
+        assert!(!stdout.contains("CANARY"), "{target}: {stdout}");
+        assert!(!stderr.contains("CANARY"), "{target}: {stderr}");
+        if options.is_empty() {
+            assert!(stdout.is_empty(), "{target}: {stdout}");
+        } else {
+            let err: serde_json::Value = serde_json::from_str(&stdout)?;
+            let kind = if code == 2 { "usage" } else { "infra_failed" };
+            assert_eq!(err["outcome_kind"], kind, "{err}");
         }
+        shown.push_str(&stderr);
+    }
+    Ok(shown)
+}
+
+#[test]
+fn probe_scaleset_refuses_targets_that_can_hold_secrets() -> TestResult {
+    for target in [
+        "https://user:CANARY@github.com/a/b/c",
+        "https://user:CANARY@github.com/a/b",
+        "https://github.com/a/b/c?key=CANARY",
+        "https://github.com/a/b/c#CANARY",
+        "https://github.com/a/b/c?x=` ') CANARY",
+        "HTTP://127.0.0.1:1/bad/b?key=val)QUERY_CANARY",
+        "a/b?key=CANARY",
+    ] {
+        let stderr = failed_probe(target, 2)?;
+        assert!(stderr.contains("without credentials"), "{target}: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_scaleset_errors_name_a_target_without_secrets() -> TestResult {
+    let stderr = failed_probe("https://github.com/a/b/c", 2)?;
+    assert!(stderr.contains("`https://github.com/a/b/c`"), "{stderr}");
+    // Nothing listens at this port.
+    let stderr = failed_probe("http://127.0.0.1:1/a/b", 70)?;
+    assert!(stderr.contains("127.0.0.1"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn probe_scaleset_refuses_a_secret_target_before_it_connects() -> TestResult {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let address = server.local_addr()?;
+    failed_probe(
+        &format!("http://user:PASS_CANARY@{address}/owner/repo?k=Q_CANARY#F_CANARY"),
+        2,
+    )?;
+    // A connection would wait here, even if its client is gone.
+    let accepted = server.accept().map_err(|err| err.kind());
+    assert!(
+        matches!(accepted, Err(io::ErrorKind::WouldBlock)),
+        "{accepted:?}"
+    );
+    Ok(())
+}
+
+/// Answers every request with HTTP 400 and this body, until the test process ends.
+fn refuse_requests(server: TcpListener, body: &'static str) {
+    thread::spawn(move || -> io::Result<()> {
+        loop {
+            let (mut stream, _) = server.accept()?;
+            let mut lines = BufReader::new(stream.try_clone()?).lines();
+            while lines
+                .next()
+                .transpose()?
+                .is_some_and(|line| !line.is_empty())
+            {}
+            write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+    });
+}
+
+#[test]
+fn probe_scaleset_scrubs_urls_that_a_server_echoes() -> TestResult {
+    for (body, shown) in [
+        (
+            "HTTP://user:PASS_CANARY@127.0.0.1/bad?key=val)QUERY_CANARY#FRAG_CANARY",
+            "HTTP://127.0.0.1/bad",
+        ),
+        (
+            r#"{"message":"no 'https://CANARY@a.example/x#CANARY', see <http://b.example/y?CANARY>."}"#,
+            r#"{"message":"no 'https://a.example/x', see <http://b.example/y>."}"#,
+        ),
+        // A proxy URL can hold another URL, and a password can hold an `@`.
+        (
+            "http://c.example/https://user:CANARY@CANARY@d.example/@scope/z done",
+            "http://c.example/https://d.example/@scope/z done",
+        ),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let target = format!("http://{}/owner/repo", server.local_addr()?);
+        refuse_requests(server, body);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(stderr.contains("HTTP 400"), "{stderr}");
+        assert!(stderr.contains(shown), "{stderr}");
     }
     Ok(())
 }

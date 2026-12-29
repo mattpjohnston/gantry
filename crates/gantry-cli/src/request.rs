@@ -143,23 +143,23 @@ fn create(args: CreateArgs) -> Result<(Connection, DaemonRequest), DaemonError> 
 
 /// Reads and checks a run spec, so that mistakes show even if gantryd is not running.
 fn run_spec(path: &Path) -> Result<RunSpec, DaemonError> {
-    const SECRETS: &[u8] = b"secret_env";
     let raw = read_input(path)?;
     let invalid =
         |err: &dyn std::fmt::Display| usage(format!("run spec {}: {err}", path.display()));
+    // The text of the error can quote the value that it rejects, and a spec that does not parse
+    // cannot tell which of its values are secret.
     let mut spec: RunSpec = serde_json::from_slice(&raw).map_err(|err| {
-        // The error can quote the value that it rejects. Look at the bytes, because a spec that does
-        // not parse cannot tell which of its values are secret.
-        if raw.windows(SECRETS.len()).any(|part| part == SECRETS) {
-            invalid(&format_args!(
-                "invalid JSON or schema at line {}, column {} (details redacted because the spec \
-                 contains secret_env)",
-                err.line(),
-                err.column()
-            ))
-        } else {
-            invalid(&err)
-        }
+        let kind = match err.classify() {
+            serde_json::error::Category::Io => "I/O error",
+            serde_json::error::Category::Syntax => "invalid JSON syntax",
+            serde_json::error::Category::Data => "invalid run spec schema or field value",
+            serde_json::error::Category::Eof => "unexpected end of JSON input",
+        };
+        invalid(&format_args!(
+            "{kind} at line {}, column {} (value details omitted)",
+            err.line(),
+            err.column()
+        ))
     })?;
     spec.validate().map_err(|err| invalid(&err))?;
     for dir in [&mut spec.workspace_in, &mut spec.workspace_out]
