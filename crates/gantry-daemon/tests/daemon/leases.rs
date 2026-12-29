@@ -442,14 +442,15 @@ async fn the_idle_timer_starts_again_when_an_operation_ends() -> TestResult {
 #[tokio::test]
 async fn an_idle_lease_is_reaped_but_a_busy_one_is_not() -> TestResult {
     let host = Host::start().await?;
-    let (busy, _) = host.create(json!({"idle_timeout_secs": 1})).await?;
-    let (idle, _) = host.create(json!({"idle_timeout_secs": 1})).await?;
+    // `busy` comes last, so that creating `idle` uses up none of its idle time.
+    let (idle, _) = host.create(json!({"idle_timeout_secs": 2})).await?;
+    let (busy, _) = host.create(json!({"idle_timeout_secs": 2})).await?;
     let sweep = async {
-        tokio::time::sleep(Duration::from_millis(2100)).await;
+        tokio::time::sleep(Duration::from_millis(3100)).await;
         let (released, _) = host.reconcile().await?;
         TestResult::Ok((released, host.stored(&busy.lease_id)?))
     };
-    let (finished, swept) = tokio::join!(host.shell(&busy, "sleep 3; echo done"), sweep);
+    let (finished, swept) = tokio::join!(host.shell(&busy, "sleep 4; echo done"), sweep);
     assert_eq!(finished?.stdout, "done\n");
     let (released, renewed) = swept?;
     assert!(!released.contains(&busy.lease_id));
