@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::backend::{GuestOs, VmError};
+use crate::backend::{GuestOs, LaunchMode, VmError};
 
 /// Unambiguous machine exit codes for the Gantry CLI and agent callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +101,10 @@ pub struct LeaseRecord {
     /// the job can outlive that process, so teardown needs it to prove that the VMM has stopped.
     #[serde(default)]
     pub cede_job_id: Option<String>,
+    /// How `pid` was started. Record it with `pid`: without it, teardown refuses to stop the
+    /// process or delete its disk unless `cede_job_id` is known.
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
     /// Host directory holding artifacts exported from this lease.
     #[serde(default)]
     pub artifact_dir: Option<PathBuf>,
@@ -150,7 +154,8 @@ impl LeaseRecord {
     /// Returns this lease in state `Destroying`, without the PIDs proven not to belong to it.
     ///
     /// Keeps an unverifiable PID, with no start time. Teardown refuses to signal it and keeps the
-    /// disk. Always keeps the Cede job ID, because the job can outlive its client. Fails if a PID cannot be checked, because its VM may still be running.
+    /// disk. Always keeps the Cede job ID and the launch mode, because the job can outlive its
+    /// client. Fails if a PID cannot be checked, because its VM may still be running.
     fn for_teardown(&self, proc_root: &Path) -> Result<Self, VmError> {
         let verify = |pid: Option<u32>, start_ticks| match pid {
             None => Ok(None),
@@ -544,6 +549,7 @@ impl LeaseStore {
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
             cede_job_id: None,
+            launch_mode: LaunchMode::Unknown,
             artifact_dir: None,
             revision: 0,
             superseded: false,
@@ -731,6 +737,7 @@ impl LeaseStore {
         lease.pid_start_ticks = None;
         lease.aux_pid_start_ticks = None;
         lease.cede_job_id = None;
+        lease.launch_mode = LaunchMode::Unknown;
         self.save_unlocked(lease)
     }
 

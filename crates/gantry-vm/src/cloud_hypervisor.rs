@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, OnceCell, watch};
 use uuid::Uuid;
 
 use crate::backend::{
-    AdmissionWrapper, BootSpec, ClonePolicy, GuestOs, NetworkSpec, VmBackend, VmError,
+    AdmissionWrapper, BootSpec, ClonePolicy, GuestOs, LaunchMode, NetworkSpec, VmBackend, VmError,
     VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
 };
 use crate::lease::{FileLock, PidCheck, check_pid, read_linux_pid_start_ticks};
@@ -424,9 +424,11 @@ async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(
 
 /// Builds the full executable and argument list for launching a VMM (optionally wrapped in Cede).
 ///
-/// Always passes `--stop-on-disconnect` when wrapping with Cede, so that Cede stops the VMM if this
-/// daemon dies. The VMM can outlive the client by a few seconds, so the client's exit after a signal
-/// does not prove that the VMM has stopped.
+/// Always passes `--stop-on-disconnect` when wrapping with Cede, so that Cede stops the VMM once the
+/// `cede run` client disconnects from the Cede service. The death of this daemon does not by itself
+/// stop the VMM: the client is a separate process and must exit or disconnect first. The VMM can
+/// outlive the client by a few seconds, so the client's exit after a signal does not prove that the
+/// VMM has stopped.
 pub fn build_vmm_launch_argv(
     cede_binary: &Path,
     admission: AdmissionWrapper,
@@ -547,6 +549,7 @@ impl CloudHypervisorBackend {
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
             cede_job_id: None,
+            launch_mode: LaunchMode::Unknown,
         };
         lock.write_marker(&handle)?;
         Ok(handle)
@@ -592,12 +595,8 @@ impl VmBackend for CloudHypervisorBackend {
                     source,
                 })?;
             let cede = self.cede.for_admission(spec.admission);
-            let vmm = self
-                .children
-                .spawn(handle, &handle.control_socket_path, &program, &args, cede)
-                .await?;
+            let vmm = launch_vmm(&self.children, lock, handle, &program, &args, cede).await?;
             started.push((&self.children, Arc::clone(&vmm)));
-            handle.clear_pids();
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
@@ -643,7 +642,7 @@ impl VmBackend for CloudHypervisorBackend {
             .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
             .await;
         // Keep the disk if the VMM may still be using it.
-        if let Some(vmm) = owned {
+        let stopped = if let Some(vmm) = owned {
             if vmm.serves_control_socket(lock.as_ref(), handle).await {
                 let socket = &handle.control_socket_path;
                 let shutdown = async {
@@ -656,10 +655,11 @@ impl VmBackend for CloudHypervisorBackend {
                 let _ = tokio::time::timeout(HTTP_CONTROL_TIMEOUT, shutdown).await;
             }
             self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await?;
+            vmm.stopped_launch(handle)
         } else {
             // Send nothing to the socket: another VMM may be listening on it.
-            stop_unowned_vmm(&self.cede, lock.as_ref(), handle).await?;
-        }
+            stop_unowned_vmm(&self.cede, lock.as_ref(), handle).await?
+        };
         let Some(lock) = lock else {
             return Ok(());
         };
@@ -669,7 +669,7 @@ impl VmBackend for CloudHypervisorBackend {
             handle.runtime_dir.join("vm-config.json"),
             handle.runtime_dir.join("vsock.sock"),
         ];
-        lock.delete_files(handle, &self.cede, &[&self.children], files)
+        lock.delete_files(handle, stopped, &self.cede, &[&self.children], files)
             .await
     }
 }
@@ -758,6 +758,27 @@ impl OwnedChild {
         recorded == Some(InstanceMarker::of(handle))
             && matches!(self.child.lock().await.try_wait(), Ok(None))
             && handle.control_socket_path.exists()
+    }
+
+    /// What [`OwnedChildren::stop`] proved to have stopped, when it succeeded for this VMM of
+    /// `handle`. That covers a job whose ID never reached the marker: the client had only one job.
+    pub(crate) fn stopped_launch(&self, handle: &VmHandle) -> InstanceMarker {
+        let own = InstanceMarker::of(handle);
+        let client = self.cede.as_ref();
+        InstanceMarker {
+            cede_job_id: client
+                .and_then(CedeClient::known_job_id)
+                .or(own.cede_job_id),
+            cede_job_pending: client.is_some(),
+            ..own
+        }
+    }
+
+    /// Waits up to `timeout` for the VMM to exit. Returns `false` if it did not, or if this is a
+    /// `cede run` client whose exit does not prove it.
+    pub(crate) async fn vmm_ends_within(&self, timeout: Duration) -> bool {
+        let exited = self.exited_within(timeout).await;
+        matches!(exited, Ok(Some(status)) if self.cede.is_none() || reports_job_end(status))
     }
 
     /// Waits up to `timeout` for the child to exit, and returns `None` if it did not. Polls, so
@@ -936,7 +957,7 @@ fn parse_cede_job_state(raw: &str) -> Result<CedeJobState, VmError> {
     let outcome = report["outcome"]["kind"].as_str().unwrap_or_default();
     let summary = format!("state {state:?}, stale {is_stale:?}, outcome `{outcome}`");
     Ok(match (is_stale, state) {
-        (Some(false), Some("completed")) if !matches!(outcome, "" | "uncollected") => {
+        (Some(false), Some("completed")) if matches!(outcome, "exited" | "signaled") => {
             CedeJobState::Stopped
         }
         (Some(false), Some(state @ ("deferred" | "cancelled" | "launch_failed")))
@@ -1037,16 +1058,12 @@ impl CedeClient {
         if reports_job_end(status) {
             return Ok(());
         }
-        let exited = status.code().is_some();
         if let Some(job_id) = self.job_id_within(CEDE_RECEIPT_GRACE).await {
+            let exited = status.code().is_some();
             return self.cli.wait_until_stopped(&job_id, exited).await;
         }
+        // The client may have sent its request before it failed, so the job may be running.
         let detail = self.stderr_detail().await;
-        // Cede announces a job before starting it. A client that failed earlier started nothing,
-        // unless it lost the service after sending the request.
-        if exited && !detail.contains("lost contact with the service") {
-            return Ok(());
-        }
         Err(VmError::ControlProtocol(format!(
             "the VMM may still be running: cede run ended with {status} and gave no job ID{detail}"
         )))
@@ -1151,34 +1168,115 @@ pub(crate) async fn record_cede_job(
     )))
 }
 
-/// Stops the VMM of a `handle` that this process did not boot. Fails if it may still be running.
+/// Finds the Cede job that runs the VMM of `handle`, from the handle and the marker of its runtime
+/// directory. Returns `None` if the VMM was launched directly or never booted.
+///
+/// Fails if they contradict each other, or if a VMM may have been launched through Cede but its job
+/// is not known. Ignores the marker of another VM. Never returns the job of a marker that is not
+/// proven to be for this VM.
+fn recorded_job(
+    handle: &VmHandle,
+    marker: Option<&InstanceMarker>,
+) -> Result<Option<String>, VmError> {
+    let own = InstanceMarker::of(handle);
+    let marker = marker.filter(|marker| !marker.has_other_id(&own));
+    let refuse = |reason: &str| {
+        Err(VmError::ControlProtocol(format!(
+            "VM `{}` may still be running: {reason}; check `cede status`, then delete {} by hand",
+            handle.vm_id,
+            handle.runtime_dir.display()
+        )))
+    };
+    if let Some(marker) = marker {
+        if let (Some(ours), Some(theirs)) = (&own.cede_job_id, &marker.cede_job_id)
+            && ours != theirs
+        {
+            return refuse(&format!(
+                "its handle names Cede job {ours}, but .instance.json names {theirs}"
+            ));
+        }
+        if matches!(
+            (own.launch_mode, marker.launch_mode),
+            (LaunchMode::Direct, LaunchMode::Cede) | (LaunchMode::Cede, LaunchMode::Direct)
+        ) {
+            return refuse("its handle and .instance.json disagree on whether Cede launched it");
+        }
+    }
+    let same_vm = marker.filter(|marker| marker.is_same_vm(&own) || marker.has_same_vmm(&own));
+    let job_id = own.cede_job_id.as_ref();
+    if let Some(job_id) = job_id.or_else(|| same_vm?.cede_job_id.as_ref()) {
+        return Ok(Some(job_id.clone()));
+    }
+    for recorded in [Some(&own), marker].into_iter().flatten() {
+        if recorded.cede_job_id.is_some() {
+            return refuse("the Cede job in .instance.json is not proven to be its own");
+        }
+        if recorded.lacks_job_id() {
+            return refuse("it was launched through Cede, but its job ID was never received");
+        }
+        if recorded.has_unknown_launch() {
+            return refuse("an older version recorded its pid, which may be a `cede run` client");
+        }
+    }
+    Ok(None)
+}
+
+/// Stops the VMM of a `handle` that this process did not boot, and returns what it proved to have
+/// stopped. Fails if the VMM may still be running.
 pub(crate) async fn stop_unowned_vmm(
     cede: &CedeCli,
     lock: Option<&RuntimeDirLock>,
     handle: &VmHandle,
-) -> Result<(), VmError> {
-    let marker = lock.map_or(Ok(None), RuntimeDirLock::read_marker);
-    let recorded = match &marker {
-        Ok(Some(marker)) if marker.has_same_vmm(&InstanceMarker::of(handle)) => Some(marker),
-        _ => None,
-    };
-    let job_id = handle
-        .cede_job_id
-        .as_ref()
-        .or_else(|| recorded?.cede_job_id.as_ref());
-    if let Some(job_id) = job_id {
+) -> Result<InstanceMarker, VmError> {
+    let marker = lock.map_or(Ok(None), RuntimeDirLock::read_marker)?;
+    let cede_job_id = recorded_job(handle, marker.as_ref())?;
+    if let Some(job_id) = &cede_job_id {
         cede.cancel_and_confirm(job_id).await?;
-    } else if recorded.is_some_and(|marker| marker.cede_job_pending) {
-        return Err(VmError::ControlProtocol(format!(
-            "VM `{}` was launched through Cede and may still be running, but its job ID was never \
-             received; check `cede status`, then delete {} by hand",
-            handle.vm_id,
-            handle.runtime_dir.display()
-        )));
     }
     // Under Cede this is only the client, whose job has ended.
     stop_recorded_pid(handle.pid, handle.pid_start_ticks).await?;
-    marker.map(drop)
+    Ok(InstanceMarker {
+        cede_job_id,
+        ..InstanceMarker::of(handle)
+    })
+}
+
+/// Starts the VMM of `handle` and sets its launch mode. Pass `cede` if `program` is `cede run`.
+///
+/// A job can start before anything about its client is recorded. So the marker first gets a pending
+/// Cede job, which protects the disk if this daemon dies or cannot write the marker again. If
+/// nothing was started, the handle and the marker name no VMM.
+pub(crate) async fn launch_vmm(
+    children: &OwnedChildren,
+    lock: &RuntimeDirLock,
+    handle: &mut VmHandle,
+    program: &Path,
+    args: &[String],
+    cede: Option<&CedeCli>,
+) -> Result<Arc<OwnedChild>, VmError> {
+    children.ensure_vacant(&handle.vm_id).await?;
+    (handle.pid, handle.pid_start_ticks, handle.cede_job_id) = (None, None, None);
+    handle.launch_mode = LaunchMode::Unknown;
+    if cede.is_some() {
+        lock.write_pending_cede_marker(handle)?;
+    }
+    let socket = &handle.control_socket_path;
+    match children.spawn(handle, socket, program, args, cede).await {
+        Ok(vmm) => {
+            handle.launch_mode = match cede {
+                Some(_) => LaunchMode::Cede,
+                None => LaunchMode::Direct,
+            };
+            Ok(vmm)
+        }
+        Err(err) if cede.is_some() => Err(match lock.write_marker(handle) {
+            Ok(()) => err,
+            Err(marker_err) => VmError::ControlProtocol(format!(
+                "{err}; restoring .instance.json failed: {marker_err}"
+            )),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 /// Children started by one backend, by VM ID. A child stays here until it is reaped, so a
@@ -1288,29 +1386,35 @@ impl OwnedChildren {
         let owned = self
             .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
             .await;
-        let state = if let Some(owned) = owned {
+        let owned_state = if let Some(owned) = owned {
             match owned.exited_within(Duration::ZERO).await? {
-                None => VmRuntimeState::Running,
+                None => Some(VmRuntimeState::Running),
                 Some(status) if reports_job_end(status) => return Ok(VmRuntimeState::Stopped),
-                Some(_) => VmRuntimeState::Stopped,
+                Some(_) => Some(VmRuntimeState::Stopped),
             }
         } else {
-            inspect_recorded_pid(handle)?
+            None
         };
+        // Without the lock, which a teardown can hold for a minute. The marker is replaced by
+        // rename, so it is never read half-written.
+        let marker = read_marker_file(&handle.runtime_dir.join(MARKER_FILE))?;
+        let job_id = recorded_job(handle, marker.as_ref())?;
+        let state = owned_state.map_or_else(|| inspect_recorded_pid(handle), Ok)?;
         // The job can outlive its client.
-        match &handle.cede_job_id {
-            Some(job_id) if state != VmRuntimeState::Running => {
-                match cede.job_state(job_id).await? {
-                    CedeJobState::Stopped | CedeJobState::NeverStarted(_) => {
-                        Ok(VmRuntimeState::Stopped)
-                    }
-                    CedeJobState::Live(_) => Ok(VmRuntimeState::Running),
-                    CedeJobState::Unknown(summary) => Err(VmError::ControlProtocol(format!(
-                        "cannot tell if Cede job {job_id} is running: {summary}"
-                    ))),
-                }
+        let Some(job_id) = job_id.filter(|_| state != VmRuntimeState::Running) else {
+            return Ok(state);
+        };
+        match cede.job_state(&job_id).await? {
+            CedeJobState::Stopped => Ok(VmRuntimeState::Stopped),
+            CedeJobState::NeverStarted(_) if state == VmRuntimeState::Stopped => {
+                Ok(VmRuntimeState::Stopped)
             }
-            _ => Ok(state),
+            CedeJobState::Live(_) => Ok(VmRuntimeState::Running),
+            CedeJobState::NeverStarted(summary) | CedeJobState::Unknown(summary) => {
+                Err(VmError::ControlProtocol(format!(
+                    "cannot tell if Cede job {job_id} is running: {summary}"
+                )))
+            }
         }
     }
 
@@ -1353,7 +1457,7 @@ impl OwnedChildren {
 /// The VM using a runtime directory, stored in it as `.instance.json`. It has no PIDs or Cede job
 /// before `boot` or after a failed one.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct InstanceMarker {
+pub(crate) struct InstanceMarker {
     #[serde(default)]
     instance_id: Option<String>,
     pid: Option<u32>,
@@ -1362,10 +1466,12 @@ struct InstanceMarker {
     aux_pid_start_ticks: Option<u64>,
     #[serde(default)]
     cede_job_id: Option<String>,
-    /// `pid` is a `cede run` client whose job ID is not known yet, so nothing can prove that its
-    /// job has stopped.
+    /// A `cede run` client was started, or was about to be, and its job ID is not known yet. So
+    /// nothing in the marker can prove that its job has stopped. `pid` is the client, if known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cede_job_pending: bool,
+    #[serde(default)]
+    launch_mode: LaunchMode,
 }
 
 impl InstanceMarker {
@@ -1378,21 +1484,49 @@ impl InstanceMarker {
             aux_pid_start_ticks: handle.aux_pid_start_ticks,
             cede_job_id: handle.cede_job_id.clone(),
             cede_job_pending: false,
+            launch_mode: handle.launch_mode,
         }
     }
 
-    /// Returns `true` if both name the same VMM process.
+    /// Returns `true` if both are proven to name the same VMM process. A PID without a start time
+    /// proves nothing, because it can have been reused.
     fn has_same_vmm(&self, other: &Self) -> bool {
-        self.pid.is_some() && (self.pid, self.pid_start_ticks) == (other.pid, other.pid_start_ticks)
+        let other_vm = self.instance_id.is_some()
+            && other.instance_id.is_some()
+            && self.instance_id != other.instance_id;
+        !other_vm
+            && self.pid.is_some()
+            && self.pid_start_ticks.is_some()
+            && self.names_same_pid(other)
     }
 
-    /// Forgets the Cede job if it has stopped, so that [`Self::may_be_running`] ignores it.
-    async fn forget_stopped_job(&mut self, cede: &CedeCli) {
-        if let Some(job_id) = &self.cede_job_id
-            && matches!(cede.job_state(job_id).await, Ok(CedeJobState::Stopped))
-        {
-            self.cede_job_id = None;
-        }
+    fn names_same_pid(&self, other: &Self) -> bool {
+        (self.pid, self.pid_start_ticks) == (other.pid, other.pid_start_ticks)
+    }
+
+    /// Returns `true` if the VMM was launched through Cede, but there is no ID to ask about its job.
+    fn lacks_job_id(&self) -> bool {
+        self.cede_job_pending
+            || (self.launch_mode == LaunchMode::Cede && self.cede_job_id.is_none())
+    }
+
+    /// Returns `true` if `pid` may be a `cede run` client, whose exit would prove nothing.
+    fn has_unknown_launch(&self) -> bool {
+        self.pid.is_some() && self.launch_mode == LaunchMode::Unknown && self.cede_job_id.is_none()
+    }
+
+    /// Returns the Cede job if `cede inspect` proves that it has stopped.
+    async fn stopped_job(&self, cede: &CedeCli) -> Option<String> {
+        let job_id = self.cede_job_id.as_ref()?;
+        matches!(cede.job_state(job_id).await, Ok(CedeJobState::Stopped)).then(|| job_id.clone())
+    }
+
+    /// Like [`Self::may_be_running`], with nothing stopped except what `cede inspect` proves.
+    async fn is_in_use(&self, cede: &CedeCli) -> bool {
+        self.may_be_running(&Self {
+            cede_job_id: self.stopped_job(cede).await,
+            ..Self::default()
+        })
     }
 
     /// Returns `true` if this marker has an instance ID and `own` does not have the same one.
@@ -1414,12 +1548,18 @@ impl InstanceMarker {
     }
 
     /// Returns `true` if a process or Cede job named here may be running, ignoring those also in
-    /// `stopped`. Counts any other job as running: call [`Self::forget_stopped_job`] first.
+    /// `stopped`. Counts any other job as running: see [`Self::stopped_job`].
+    ///
+    /// `stopped` has a pending job only if the `cede run` client that this process owned proved that
+    /// its launch is over.
     fn may_be_running(&self, stopped: &Self) -> bool {
-        let has_job = self.cede_job_pending || self.cede_job_id.is_some();
-        let same_job = self.cede_job_id.is_some() && self.cede_job_id == stopped.cede_job_id;
-        // Whoever stopped the client also stopped its job.
-        if has_job && !same_job && !self.has_same_vmm(stopped) {
+        // The same client PID never vouches for a job.
+        let pending_ended = stopped.cede_job_pending
+            && self.instance_id.is_some()
+            && self.instance_id == stopped.instance_id
+            && (self.pid.is_none() || self.names_same_pid(stopped));
+        let other_job = self.cede_job_id.is_some() && self.cede_job_id != stopped.cede_job_id;
+        if other_job || self.has_unknown_launch() || (self.lacks_job_id() && !pending_ended) {
             return true;
         }
         let vmm = |m: &Self| (m.pid, m.pid_start_ticks);
@@ -1451,15 +1591,16 @@ pub(crate) struct RuntimeDirLock {
 
 impl RuntimeDirLock {
     async fn acquire(runtime_dir: &Path) -> Result<Self, VmError> {
-        // Longer than a teardown holds the lock: 10 seconds for the control socket, up to 40 for a
-        // VMM under Cede, or 6 for one that is not, and 6 for swtpm.
-        const TIMEOUT: Duration = Duration::from_secs(75);
+        // Longer than a teardown holds the lock: up to 30 seconds for the control socket, including
+        // the default time for a guest to power down, up to 40 for a VMM under Cede, or 6 for one
+        // that is not, and 6 for swtpm.
+        const TIMEOUT: Duration = Duration::from_secs(90);
         let path = runtime_dir.join(".runtime.lock");
         let lock = tokio::task::spawn_blocking(move || FileLock::acquire(&path, TIMEOUT))
             .await
             .map_err(|err| VmError::ControlProtocol(format!("runtime lock task: {err}")))??;
         Ok(Self {
-            marker_path: runtime_dir.join(".instance.json"),
+            marker_path: runtime_dir.join(MARKER_FILE),
             _lock: lock,
         })
     }
@@ -1478,9 +1619,8 @@ impl RuntimeDirLock {
         cede: &CedeCli,
     ) -> Result<Self, VmError> {
         let lock = Self::acquire(runtime_dir).await?;
-        let mut marker = lock.read_marker()?.unwrap_or_default();
-        marker.forget_stopped_job(cede).await;
-        if marker.may_be_running(&InstanceMarker::default()) {
+        let marker = lock.read_marker()?.unwrap_or_default();
+        if marker.is_in_use(cede).await {
             return Err(VmError::InvalidSpec(format!(
                 "a VM may still be running in {}; destroy it first",
                 runtime_dir.display()
@@ -1490,17 +1630,16 @@ impl RuntimeDirLock {
     }
 
     /// Locks the directory to boot `handle`. Also fails if another VM was prepared in it since, or
-    /// if the Cede job of an earlier boot may be running.
+    /// if the VMM of an earlier boot may be running.
     pub(crate) async fn acquire_for_boot(
         handle: &VmHandle,
         cede: &CedeCli,
     ) -> Result<Self, VmError> {
         let lock = Self::acquire_vacant(&handle.runtime_dir, cede).await?;
-        let mut own = InstanceMarker::of(handle);
-        own.forget_stopped_job(cede).await;
-        if let Some(job_id) = &own.cede_job_id {
+        let own = InstanceMarker::of(handle);
+        if own.is_in_use(cede).await {
             return Err(VmError::InvalidSpec(format!(
-                "Cede job {job_id} of VM `{}` may still be running; destroy it first",
+                "VM `{}` may still be running from an earlier boot; destroy it first",
                 handle.vm_id
             )));
         }
@@ -1517,13 +1656,14 @@ impl RuntimeDirLock {
         Ok(lock)
     }
 
-    /// Deletes `paths` and the marker, after the processes of `handle` have stopped. Deletes
-    /// nothing if another VM uses the directory.
+    /// Deletes `paths` and the marker, after everything in `stopped` was proven to have stopped for
+    /// `handle`. Deletes nothing if another VM uses the directory.
     ///
-    /// Fails if the VM using it may be the one `handle` was copied from before boot.
+    /// Fails if the VM using it may be the one that `handle` names, or was copied from before boot.
     pub(crate) async fn delete_files(
         self,
         handle: &VmHandle,
+        mut stopped: InstanceMarker,
         cede: &CedeCli,
         owners: &[&OwnedChildren],
         paths: Vec<PathBuf>,
@@ -1533,20 +1673,29 @@ impl RuntimeDirLock {
             in_use |= children.uses_dir(&handle.runtime_dir).await;
         }
         let (own, vm_id) = (InstanceMarker::of(handle), handle.vm_id.clone());
-        let mut marker = self.read_marker()?.unwrap_or_default();
+        let marker = self.read_marker()?.unwrap_or_default();
         let other_id = marker.has_other_id(&own);
-        if !other_id && !marker.has_same_vmm(&own) {
-            marker.forget_stopped_job(cede).await;
+        if !other_id
+            && marker.cede_job_id != stopped.cede_job_id
+            && let Some(job_id) = marker.stopped_job(cede).await
+        {
+            stopped.cede_job_id = Some(job_id);
         }
         // The blocking task owns the lock, so cancelling the caller cannot release it halfway.
         tokio::task::spawn_blocking(move || {
-            if in_use || other_id || marker.may_be_running(&own) {
-                if own.pid.is_some() || (other_id && own.instance_id.is_some()) {
+            if in_use || other_id || marker.may_be_running(&stopped) {
+                let same_id = marker.instance_id.is_some() && !other_id;
+                if !same_id && (own.pid.is_some() || (other_id && own.instance_id.is_some())) {
                     return Ok(());
                 }
-                return Err(VmError::InvalidSpec(format!(
-                    "VM `{vm_id}` may be running but this handle has no pid; use the booted handle"
-                )));
+                return Err(VmError::InvalidSpec(if own.pid.is_some() {
+                    format!("VM `{vm_id}` may still be running under another pid or Cede job")
+                } else {
+                    format!(
+                        "VM `{vm_id}` may be running but this handle has no pid; use the booted \
+                         handle"
+                    )
+                }));
             }
             // Try every path. If one fails, keep the marker so that `destroy` can be repeated.
             let results: Vec<_> = paths.iter().map(|path| remove_path(path)).collect();
@@ -1558,21 +1707,22 @@ impl RuntimeDirLock {
     }
 
     fn read_marker(&self) -> Result<Option<InstanceMarker>, VmError> {
-        match std::fs::read(&self.marker_path) {
-            Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|err| {
-                VmError::ControlProtocol(format!("parse {}: {err}", self.marker_path.display()))
-            }),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(VmError::Io {
-                op: "read .instance.json",
-                source,
-            }),
-        }
+        read_marker_file(&self.marker_path)
     }
 
     /// Records `handle` as the user of the directory.
     pub(crate) fn write_marker(&self, handle: &VmHandle) -> Result<(), VmError> {
         self.write(&InstanceMarker::of(handle))
+    }
+
+    /// Records that a `cede run` client is about to be started for `handle`, whose launch mode is
+    /// still [`LaunchMode::Unknown`].
+    fn write_pending_cede_marker(&self, handle: &VmHandle) -> Result<(), VmError> {
+        self.write(&InstanceMarker {
+            cede_job_pending: true,
+            launch_mode: LaunchMode::Cede,
+            ..InstanceMarker::of(handle)
+        })
     }
 
     /// Records `handle` just after `vmm` was started for it. If that is a `cede run` client, its
@@ -1588,11 +1738,15 @@ impl RuntimeDirLock {
         })
     }
 
-    /// Returns `true` if the marker still names the VMM of `handle`.
+    /// Returns `true` if the marker still names the VMM of `handle`, or holds the reservation that
+    /// was written before it was started.
     fn records_launch_of(&self, handle: &VmHandle) -> Result<bool, VmError> {
         let own = InstanceMarker::of(handle);
-        let marker = self.read_marker()?;
-        Ok(marker.is_some_and(|m| m.instance_id == own.instance_id && m.has_same_vmm(&own)))
+        Ok(self.read_marker()?.is_some_and(|marker| {
+            let reserved = marker.pid.is_none() && marker.cede_job_pending;
+            marker.instance_id == own.instance_id
+                && (marker.has_same_vmm(&own) || (reserved && marker.instance_id.is_some()))
+        }))
     }
 
     fn write(&self, marker: &InstanceMarker) -> Result<(), VmError> {
@@ -1610,6 +1764,21 @@ impl RuntimeDirLock {
 
     fn remove_marker(&self) -> Result<(), VmError> {
         remove_path(&self.marker_path)
+    }
+}
+
+const MARKER_FILE: &str = ".instance.json";
+
+fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|err| VmError::ControlProtocol(format!("parse {}: {err}", path.display()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(VmError::Io {
+            op: "read .instance.json",
+            source,
+        }),
     }
 }
 
@@ -1677,7 +1846,11 @@ pub(crate) async fn abort_boot(
         }
     }
     if reaped {
-        let booted = InstanceMarker::of(handle);
+        let booted = InstanceMarker {
+            cede_job_id: handle.cede_job_id.take().or_else(late_job_id),
+            cede_job_pending: started.iter().any(|(_, owned)| owned.cede.is_some()),
+            ..InstanceMarker::of(handle)
+        };
         handle.clear_pids();
         let prepared = InstanceMarker::of(handle);
         // Claim the files again for a retry. The marker can lack a child whose write failed. Leave
@@ -1717,7 +1890,7 @@ pub(crate) async fn abort_boot(
 }
 
 async fn reap(owned: &OwnedChild, grace: Duration) -> Result<(), VmError> {
-    kill_and_reap_child(&mut *owned.child.lock().await, grace)
+    kill_and_reap_child(&mut *owned.child.lock().await, owned.start_ticks, grace)
         .await
         .map_err(|source| VmError::Io {
             op: "stop and reap child process",
@@ -1725,23 +1898,27 @@ async fn reap(owned: &OwnedChild, grace: Duration) -> Result<(), VmError> {
         })
 }
 
-async fn kill_and_reap_child(child: &mut Child, grace: Duration) -> std::io::Result<()> {
+/// Sends `SIGTERM` first if `grace` is not zero and the child can be verified with a pidfd, which
+/// only Linux has. Otherwise sends `SIGKILL` at once.
+async fn kill_and_reap_child(
+    child: &mut Child,
+    start_ticks: Option<u64>,
+    grace: Duration,
+) -> std::io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
-    if let Some(pid) = child
-        .id()
-        .filter(|&pid| !grace.is_zero() && i32::try_from(pid).is_ok_and(|p| p > 1))
+    #[cfg(target_os = "linux")]
+    if !grace.is_zero()
+        && let Some(pid) = child.id()
+        && let Ok(pidfd) = open_recorded_process(pid, start_ticks)
+        && rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::TERM).is_ok()
+        && let Ok(exited) = tokio::time::timeout(grace, child.wait()).await
     {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status()
-            .await;
-        if let Ok(exited) = tokio::time::timeout(grace, child.wait()).await {
-            return exited.map(drop);
-        }
+        return exited.map(drop);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (start_ticks, grace);
     child.start_kill()?;
     tokio::time::timeout(STOP_GRACE, child.wait())
         .await?

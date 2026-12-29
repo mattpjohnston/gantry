@@ -7,13 +7,14 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
-    GuestWorkload, NetworkSpec, QemuDesktopBackend, VmBackend, VmError, VmHandle, VmRuntimeState,
-    VmSpec, pid_matches_live_process, terminate_verified_pid,
+    GuestWorkload, LaunchMode, NetworkSpec, QemuDesktopBackend, TerminateOutcome, VmBackend,
+    VmError, VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process,
+    read_linux_pid_start_ticks, terminate_verified_pid,
 };
 use serde_json::{Value, json};
 
@@ -35,34 +36,53 @@ const CEDE: AdmissionWrapper = AdmissionWrapper::Cede {
 ///
 /// `config.json` selects faults.
 const FAKE_CEDE: &str = r#"#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import json, os, select, signal, subprocess, sys, time
 signal.alarm(60)  # do not outlive a failed test
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
 at = lambda name: os.path.join(here, name)
 def event(text):
     with open(at("events"), "a") as f:
         f.write(text + "\n")
-def alive(pid):
-    if pid is None or pid <= 1 or pid >= 2**31:
-        return False
+def read_start_ticks(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        return int(f.read().rsplit(") ", 1)[1].split()[19])
+def open_verified_vmm_pidfd():
+    """A pidfd for the recorded VMM, or None unless that very process is running."""
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            return ") Z " not in f.read()
-    except OSError:
+        with open(at("vmm.pid")) as f:
+            pid, expected_ticks = map(int, f.read().split())
+        if not 1 < pid < 2**31:
+            return None
+        fd = os.pidfd_open(pid, 0)
+    except (OSError, ValueError):
+        return None
+    verified = False
+    try:
+        # Both checks come after the open, so they are about the process that the pidfd names.
+        same = read_start_ticks(pid) == expected_ticks
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        verified = same and not poll.poll(0)
+    except (OSError, ValueError, IndexError):
+        pass
+    finally:
+        if not verified:
+            os.close(fd)
+    return fd if verified else None
+def alive():
+    fd = open_verified_vmm_pidfd()
+    if fd is None:
         return False
+    os.close(fd)
+    return True
 with open(at("config.json")) as f:
     config = json.load(f)
 command, job = sys.argv[1], "889305f0-0e5f-45f9-9bd9-650ea37ee003"
-def vmm_pid():
-    try:
-        with open(at("vmm.pid")) as f:
-            return int(f.read())
-    except OSError:
-        return None
 if command == "run" and "--help" in sys.argv:
     event("help")
     print("Options:\n      --need-mib <NEED_MIB>  Estimate\n  -h, --help  Print help")
 elif command == "run":
+    event("run starts")
     def on_term(*_):
         event("run got SIGTERM")
         os._exit(143)
@@ -80,7 +100,7 @@ elif command == "run":
         sys.exit(config["refuse"])
     vmm = subprocess.Popen(sys.argv[sys.argv.index("--") + 1:], start_new_session=True)
     with open(at("vmm.pid.tmp"), "w") as f:
-        f.write(str(vmm.pid))
+        f.write(f"{vmm.pid} {read_start_ticks(vmm.pid)}")
     os.rename(at("vmm.pid.tmp"), at("vmm.pid"))
     if config.get("lose_service"):
         while not os.path.exists(at("lose-service")):
@@ -96,17 +116,20 @@ elif command == "run":
     sys.exit(code if code >= 0 else 128 - code)
 elif command == "cancel":
     event("cancel " + " ".join(sys.argv[2:]))
-    pid = vmm_pid()
-    if config.get("cancel_fails") or not alive(pid):
+    fd = None if config.get("cancel_fails") else open_verified_vmm_pidfd()
+    if fd is None:
         sys.exit(f"cede: Workload {job} already finished. Nothing cancelled.")
-    os.kill(pid, signal.SIGTERM)
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    finally:
+        os.close(fd)
 elif command == "inspect":
     assert sys.argv[2:] == [job, "--json"], sys.argv
     if os.path.exists(at("inspect")):
         with open(at("inspect")) as f:
             print(f.read())
         sys.exit(config.get("inspect_exit", 0))
-    running = alive(vmm_pid())
+    running = alive()
     event("inspect says " + ("running" if running else "completed"))
     outcome = {"kind": "uncollected"} if running else {"kind": "signaled", "signal": 15}
     view = {"stale": False, "state": "running" if running else "completed"}
@@ -145,8 +168,10 @@ while True:
             conn.sendall(b'{"QMP": {}}\r\n')
             for command in stream:
                 conn.sendall(b'{"return": {}}\r\n')
-                if b"quit" in command:
-                    asked_to_exit()
+                for request, text in ((b"system_powerdown", "powerdown"), (b"quit", "quit")):
+                    if request in command:
+                        event(text)
+                        asked_to_exit()
         except OSError:
             pass  # a readiness probe disconnects at once
     request = stream.readline().decode() if "ch-api" in path else ""
@@ -278,33 +303,51 @@ impl FakeHost {
         Ok(fs::read_to_string(self.path("events"))?)
     }
 
+    /// The PID and start time of the VMM that the fake Cede started, if it got that far.
+    fn recorded_vmm(&self) -> Option<(u32, u64)> {
+        let raw = fs::read_to_string(self.path("vmm.pid")).ok()?;
+        let (pid, start_ticks) = raw.trim().split_once(' ')?;
+        Some((pid.parse().ok()?, start_ticks.parse().ok()?))
+    }
+
     fn vmm_is_running(&self) -> TestResult<bool> {
-        let pid = fs::read_to_string(self.path("vmm.pid"))?;
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        Ok(!stat.is_empty() && !stat.contains(") Z "))
+        let (pid, start_ticks) = self.recorded_vmm().ok_or("no VMM was recorded")?;
+        Ok(pid_matches_live_process(pid, Some(start_ticks)))
+    }
+
+    fn edit_marker(&self, change: impl FnOnce(&mut Value)) -> TestResult {
+        let mut marker = self.marker()?;
+        change(&mut marker);
+        let path = self.spec.runtime_dir.join(".instance.json");
+        Ok(fs::write(path, marker.to_string())?)
     }
 }
 
 impl Drop for FakeHost {
     /// Stops a VMM that a test left running on purpose.
     fn drop(&mut self) {
-        let Ok(raw) = fs::read_to_string(self.path("vmm.pid")) else {
+        let Some((pid, start_ticks)) = self.recorded_vmm() else {
             return;
         };
-        let pid = raw.trim();
-        if pid.parse::<i32>().is_ok_and(|pid| pid > 1)
-            && proc_cmdline_contains(pid, self.dir.path())
-        {
-            let _ = Command::new("kill").args(["-KILL", pid]).output();
-        }
+        // On its own thread, because this one may already be running a Tokio runtime.
+        let stopper = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            runtime.map(|runtime| runtime.block_on(terminate_verified_pid(pid, Some(start_ticks))))
+        });
+        let _ = stopper.join();
     }
 }
 
-fn proc_cmdline_contains(pid: &str, dir: &Path) -> bool {
-    let needle = dir.as_os_str().as_encoded_bytes();
-    !needle.is_empty()
-        && fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|cmdline| cmdline.windows(needle.len()).any(|chunk| chunk == needle))
+/// A process that is not a VMM. Killed and reaped even when an assertion fails.
+struct Sleeper(Child);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn backend(driver: Driver, dir: &Path, cede: &Path) -> Box<dyn VmBackend> {
@@ -315,7 +358,8 @@ fn backend(driver: Driver, dir: &Path, cede: &Path) -> Box<dyn VmBackend> {
         }
         Driver::Qemu => Box::new(
             QemuDesktopBackend::new(vmm, dir.join("fake-qemu-img"), dir.join("fake-swtpm"))
-                .with_cede_binary(cede),
+                .with_cede_binary(cede)
+                .with_shutdown_grace(Duration::from_secs(2)),
         ),
     }
 }
@@ -364,6 +408,9 @@ async fn noisy_job_is_recorded_and_shuts_down_without_a_cancel() -> TestResult {
         host.backend.destroy(&handle).await?;
         let events = host.events()?;
         assert!(events.contains("fake-vmm shut down"), "{events}");
+        let powered_down = events.contains("fake-vmm powerdown");
+        assert_eq!(powered_down, driver == Driver::Qemu, "{events}");
+        assert!(!events.contains("fake-vmm quit"), "{events}");
         assert!(events.contains("run exits; disk present"), "{events}");
         assert!(!events.contains("cancel"), "{events}");
         assert!(!events.contains("run got SIGTERM"), "{events}");
@@ -384,6 +431,10 @@ async fn hung_vm_is_cancelled_and_its_disk_outlives_the_client() -> TestResult {
         let events = host.events()?;
         let position = |text: &str| events.find(text).ok_or(format!("no {text:?} in {events}"));
         let cancelled = position(&format!("cancel {JOB}"))?;
+        if driver == Driver::Qemu {
+            let (powerdown, quit) = (position("fake-vmm powerdown")?, position("fake-vmm quit")?);
+            assert!(powerdown < quit && quit < cancelled, "{events}");
+        }
         let vmm_exited = position("fake-vmm stopped by SIGTERM")?;
         let client_exited = position("run exits; disk present")?;
         assert!(cancelled < vmm_exited && vmm_exited < client_exited);
@@ -453,7 +504,7 @@ fn unowned_inspect_cases() -> Vec<(&'static str, bool, String, Value, Option<&'s
     let no = || json!(false);
     let done = rep(no(), "completed", ex());
     let sig = json!({"kind": "signaled", "signal": 15});
-    let q = json!({"kind": "queued"});
+    let q = || json!({"kind": "queued"});
     let can = json!({"kind": "cancelled"});
     let ok = |n, r| (n, true, r, json!({}), None);
     let err = |n, r| (n, false, r, json!({}), None);
@@ -461,7 +512,9 @@ fn unowned_inspect_cases() -> Vec<(&'static str, bool, String, Value, Option<&'s
         ok("exited", done.clone()),
         ok("signaled", rep(no(), "completed", sig)),
         err("running", rep(no(), "running", unc())),
-        err("queued", rep(no(), "queued", q)),
+        err("queued", rep(no(), "queued", q())),
+        err("starting", rep(no(), "starting", unc())),
+        err("completed, but queued", rep(no(), "completed", q())),
         err("cancel pending", rep(no(), "cancel_pending", unc())),
         err("running, but exited", rep(no(), "running", ex())),
         err("unknown", rep(no(), "unknown", unc())),
@@ -528,26 +581,9 @@ async fn sigterm_to_cede_client_does_not_prove_the_vm_stopped() -> TestResult {
         let host = FakeHost::new(driver, json!({}))?;
         let handle = host.boot().await?;
         let client_pid = handle.pid.ok_or("no pid")?;
-        let client = client_pid.to_string();
-        assert!(i32::try_from(client_pid).is_ok_and(|p| p > 1));
-        assert!(pid_matches_live_process(client_pid, handle.pid_start_ticks));
-        assert!(proc_cmdline_contains(&client, host.dir.path()));
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &client])
-                .status()?
-                .success()
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let stat = fs::read_to_string(format!("/proc/{client}/stat")).unwrap_or_default();
-            let client_gone = stat.is_empty() || stat.contains(") Z ");
-            if client_gone && host.events()?.contains("run got SIGTERM") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the client never exited");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let outcome = terminate_verified_pid(client_pid, handle.pid_start_ticks).await;
+        assert_eq!(outcome, TerminateOutcome::Terminated);
+        assert!(host.events()?.contains("run got SIGTERM"));
         assert!(host.vmm_is_running()?);
         assert_eq!(
             host.backend.inspect(&handle).await?,
@@ -662,11 +698,11 @@ async fn refused_job_leaves_a_vm_that_can_boot_again() -> TestResult {
         json!({"outcome": {"kind": state}, "view": {"stale": false, "state": state}}).to_string()
     };
     for driver in DRIVERS {
-        // Deferred, failed to launch, and rejected before it had an ID.
+        // Deferred, failed to launch, and a usage error before it had an ID.
         for (config, report) in [
             (json!({"refuse": 75}), None),
             (json!({"refuse": 1}), Some(refused("launch_failed"))),
-            (json!({"fail_before_receipt": 1, "noise": 1}), None),
+            (json!({"fail_before_receipt": 2, "noise": 1}), None),
         ] {
             let host = FakeHost::new(driver, config.clone())?;
             if let Some(report) = report {
@@ -710,6 +746,249 @@ async fn job_that_never_reported_its_id_keeps_the_disk() -> TestResult {
 }
 
 #[tokio::test]
+async fn client_that_failed_without_a_job_id_proves_nothing() -> TestResult {
+    for driver in DRIVERS {
+        for code in [1, 143] {
+            let host = FakeHost::new(driver, json!({"fail_before_receipt": code}))?;
+            let (handle, error) = host.fail_boot().await?;
+            assert!(error.contains("cleanup failed"), "{code}: {error}");
+            assert!(error.contains("may still be running"), "{code}: {error}");
+            assert_eq!(handle.launch_mode, LaunchMode::Cede);
+            assert!(handle.pid.is_some());
+            let marker = host.marker()?;
+            assert_eq!(marker["cede_job_pending"], true, "{marker}");
+            assert_eq!(marker["launch_mode"], "cede", "{marker}");
+
+            let restarted = host.restarted();
+            for backend in [&host.backend, &restarted] {
+                assert!(backend.inspect(&handle).await.is_err(), "{code}");
+                assert!(backend.destroy(&handle).await.is_err(), "{code}");
+                assert!(backend.prepare(&host.spec).await.is_err(), "{code}");
+            }
+            assert!(handle.primary_disk_path.exists());
+            assert_eq!(host.marker()?["cede_job_pending"], true);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cede_is_not_started_before_its_job_is_reserved() -> TestResult {
+    for driver in DRIVERS {
+        let mut host = FakeHost::new(driver, json!({}))?;
+        // swtpm would take the first marker write.
+        fs::remove_dir(host.path("base-tpm"))?;
+        if let BootSpec::QemuUefi { base_tpm_dir, .. } = &mut host.spec.boot {
+            *base_tpm_dir = None;
+        }
+        let mut handle = host.backend.prepare(&host.spec).await?;
+        let (prepared, unbooted) = (host.marker()?, handle.clone());
+        // A directory in place of the temporary file makes the write fail.
+        let blocker = handle.runtime_dir.join(".instance.json.tmp");
+        fs::create_dir(&blocker)?;
+        let error = host.backend.boot(&mut handle, &host.spec).await;
+        assert!(
+            matches!(error, Err(VmError::Io { op, .. }) if op == "write .instance.json"),
+            "{error:?}"
+        );
+        assert_eq!(host.events()?, "");
+        assert_eq!((&handle, host.marker()?), (&unbooted, prepared));
+
+        fs::remove_dir(&blocker)?;
+        host.backend.boot(&mut handle, &host.spec).await?;
+        assert_eq!(handle.launch_mode, LaunchMode::Cede);
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_spawn_of_cede_gives_up_the_reservation() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let without_cede = backend(driver, host.dir.path(), &host.path("missing-cede"));
+        let mut handle = without_cede.prepare(&host.spec).await?;
+        let (prepared, unbooted) = (host.marker()?, handle.clone());
+        let error = without_cede.boot(&mut handle, &host.spec).await;
+        assert!(
+            matches!(error, Err(VmError::MissingCapability(_))),
+            "{error:?}"
+        );
+        assert_eq!((&handle, host.marker()?), (&unbooted, prepared));
+
+        // This also needs swtpm to have been reaped.
+        host.backend.boot(&mut handle, &host.spec).await?;
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+/// What is left if the daemon dies, or cannot write the marker again, just after starting Cede.
+#[tokio::test]
+async fn reservation_without_a_pid_keeps_the_disk() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let mut handle = host.backend.prepare(&host.spec).await?;
+        host.edit_marker(|marker| {
+            marker["launch_mode"] = json!("cede");
+            marker["cede_job_pending"] = json!(true);
+        })?;
+        assert!(host.backend.inspect(&handle).await.is_err());
+        assert!(host.backend.destroy(&handle).await.is_err());
+        assert!(host.backend.prepare(&host.spec).await.is_err());
+        assert!(host.backend.boot(&mut handle, &host.spec).await.is_err());
+        assert!(handle.primary_disk_path.exists());
+        assert_eq!(host.events()?, "");
+    }
+    Ok(())
+}
+
+/// Before launch modes were recorded, `pid` could be a `cede run` client, and nothing said so.
+#[tokio::test]
+async fn pid_recorded_without_a_launch_mode_is_never_signalled() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let prepared = host.backend.prepare(&host.spec).await?;
+        let mut client = Sleeper(Command::new("sleep").arg("60").spawn()?);
+        let pid = client.0.id();
+        let ticks = read_linux_pid_start_ticks(pid).ok_or("no start time")?;
+        let mut old = serde_json::to_value(&prepared)?;
+        let fields = old.as_object_mut().ok_or("not an object")?;
+        fields.remove("launch_mode");
+        fields.remove("cede_job_id");
+        fields.insert("pid".to_owned(), json!(pid));
+        fields.insert("pid_start_ticks".to_owned(), json!(ticks));
+        let handle: VmHandle = serde_json::from_value(old)?;
+        assert_eq!(handle.launch_mode, LaunchMode::Unknown);
+        let marker_path = host.spec.runtime_dir.join(".instance.json");
+        let old_marker = json!({
+            "instance_id": handle.instance_id, "pid": pid, "pid_start_ticks": ticks,
+            "aux_pid": null, "aux_pid_start_ticks": null,
+        });
+        fs::write(&marker_path, old_marker.to_string())?;
+
+        assert!(host.backend.prepare(&host.spec).await.is_err());
+        for backend in [&host.backend, &host.restarted()] {
+            assert!(backend.inspect(&handle).await.is_err());
+            let error = backend.destroy(&handle).await.err().ok_or("destroyed")?;
+            assert!(error.to_string().contains("older version"), "{error}");
+        }
+        // Either record is enough to refuse.
+        assert!(host.backend.destroy(&prepared).await.is_err());
+        fs::remove_file(&marker_path)?;
+        assert!(host.backend.inspect(&handle).await.is_err());
+        assert!(host.backend.destroy(&handle).await.is_err());
+        // A signal sent above would end `sleep` well within this time.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(client.0.try_wait()?.is_none());
+
+        // The end of a client does not prove that its job has ended.
+        fs::write(&marker_path, old_marker.to_string())?;
+        drop(client);
+        assert!(host.backend.inspect(&handle).await.is_err());
+        assert!(host.backend.destroy(&handle).await.is_err());
+        assert!(host.backend.prepare(&host.spec).await.is_err());
+        assert!(handle.primary_disk_path.exists());
+        assert_eq!(host.events()?, "");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn handle_and_marker_that_disagree_stop_nothing() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let handle = host.boot().await?;
+        let recorded = host.marker()?;
+        let restarted = host.restarted();
+        let other_job = json!({"cede_job_id": "11111111-0e5f-45f9-9bd9-650ea37ee003"});
+        let direct = json!({"cede_job_id": null, "launch_mode": "direct"});
+        for change in [other_job, direct] {
+            host.edit_marker(|marker| {
+                for (key, value) in change.as_object().into_iter().flatten() {
+                    marker[key] = value.clone();
+                }
+            })?;
+            assert!(restarted.inspect(&handle).await.is_err(), "{change}");
+            let destroyed = restarted.destroy(&handle).await;
+            assert!(destroyed.is_err(), "{change}");
+            assert!(host.vmm_is_running()?, "{change}");
+            let client = handle.pid.ok_or("no pid")?;
+            assert!(pid_matches_live_process(client, handle.pid_start_ticks));
+            assert!(handle.primary_disk_path.exists(), "{change}");
+            assert!(!host.events()?.contains("cancel"), "{change}");
+            host.edit_marker(|marker| marker.clone_from(&recorded))?;
+        }
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_pid_does_not_give_a_stale_handle_the_job_of_a_newer_vm() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let new = host.boot().await?;
+        let restarted = host.restarted();
+        // The second marker is from a version without instance IDs, and has no start time either.
+        for anonymous in [false, true] {
+            if anonymous {
+                host.edit_marker(|marker| {
+                    marker["instance_id"].take();
+                    marker["pid_start_ticks"].take();
+                })?;
+            }
+            for launch_mode in [LaunchMode::Unknown, LaunchMode::Direct, LaunchMode::Cede] {
+                for instance_id in [None, Some("older-vm".to_owned())] {
+                    let stale = VmHandle {
+                        instance_id,
+                        launch_mode,
+                        pid_start_ticks: None,
+                        aux_pid: None,
+                        aux_pid_start_ticks: None,
+                        cede_job_id: None,
+                        ..new.clone()
+                    };
+                    for backend in [&host.backend, &restarted] {
+                        assert!(backend.destroy(&stale).await.is_err(), "{stale:?}");
+                    }
+                }
+            }
+        }
+        assert!(host.vmm_is_running()?);
+        assert!(new.primary_disk_path.exists());
+        let events = host.events()?;
+        assert!(!events.contains("cancel"), "{events}");
+        assert!(!events.contains("run got SIGTERM"), "{events}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspect_needs_the_client_to_exit_before_it_trusts_a_job_that_never_started() -> TestResult
+{
+    let cancelled =
+        json!({"outcome": {"kind": "cancelled"}, "view": {"stale": false, "state": "cancelled"}});
+    let host = FakeHost::new(Driver::CloudHypervisor, json!({}))?;
+    let handle = host.boot().await?;
+    fs::write(host.path("inspect"), cancelled.to_string())?;
+    let restarted = host.restarted();
+    let without_client = VmHandle {
+        pid: None,
+        pid_start_ticks: None,
+        ..handle.clone()
+    };
+    assert!(restarted.inspect(&without_client).await.is_err());
+    let client = handle.pid.ok_or("no pid")?;
+    let _ = terminate_verified_pid(client, handle.pid_start_ticks).await;
+    assert_eq!(restarted.inspect(&handle).await?, VmRuntimeState::Stopped);
+    Ok(())
+}
+
+#[tokio::test]
 async fn direct_launch_never_needs_cede() -> TestResult {
     for driver in DRIVERS {
         let mut host = FakeHost::new(driver, json!({}))?;
@@ -717,6 +996,7 @@ async fn direct_launch_never_needs_cede() -> TestResult {
         host.backend = backend(driver, host.dir.path(), &host.path("missing-cede"));
         let handle = host.boot().await?;
         assert_eq!(handle.cede_job_id, None);
+        assert_eq!(handle.launch_mode, LaunchMode::Direct);
         assert_eq!(
             host.backend.inspect(&handle).await?,
             VmRuntimeState::Running
@@ -759,5 +1039,6 @@ fn handle_saved_before_job_ids_still_loads() -> TestResult {
     });
     let handle: VmHandle = serde_json::from_value(old)?;
     assert_eq!(handle.cede_job_id, None);
+    assert_eq!(handle.launch_mode, LaunchMode::Unknown);
     Ok(())
 }

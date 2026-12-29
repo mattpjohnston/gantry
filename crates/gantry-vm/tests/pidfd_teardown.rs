@@ -16,13 +16,15 @@ use std::time::{Duration, Instant};
 
 use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
-    GuestWorkload, NetworkSpec, PidCheck, QemuDesktopBackend, TerminateOutcome, VmBackend, VmError,
-    VmHandle, VmRuntimeState, VmSpec, check_pid, parse_proc_stat_start_ticks,
+    GuestWorkload, LaunchMode, NetworkSpec, PidCheck, QemuDesktopBackend, TerminateOutcome,
+    VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_pid, parse_proc_stat_start_ticks,
     read_linux_pid_start_ticks, terminate_verified_pid,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+/// The fake QEMU ignores `system_powerdown`, so every teardown waits this long.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 
@@ -76,6 +78,7 @@ fn unowned_handle(dir: &Path, pid: u32, pid_start_ticks: Option<u64>) -> TestRes
         pid_start_ticks,
         aux_pid_start_ticks: None,
         cede_job_id: None,
+        launch_mode: LaunchMode::Direct,
     })
 }
 
@@ -216,7 +219,7 @@ async fn unproven_process_is_never_signalled() -> TestResult {
         matches!(unidentified, TerminateOutcome::Refused(_)),
         "{unidentified:?}"
     );
-    for impossible_pid in [0, u32::MAX] {
+    for impossible_pid in [0, 1 << 31] {
         let outcome = terminate_verified_pid(impossible_pid, Some(1)).await;
         assert_eq!(outcome, TerminateOutcome::AlreadyGone);
     }
@@ -331,6 +334,7 @@ fn unbooted(handle: &VmHandle) -> VmHandle {
         pid_start_ticks: None,
         aux_pid: None,
         aux_pid_start_ticks: None,
+        launch_mode: LaunchMode::Unknown,
         ..handle.clone()
     }
 }
@@ -375,7 +379,9 @@ impl FakeHost {
             hyperv_enlightenments: false,
         };
         Ok(Self {
-            backend: Arc::new(QemuDesktopBackend::new(&vmm, qemu_img, swtpm)),
+            backend: Arc::new(
+                QemuDesktopBackend::new(&vmm, qemu_img, swtpm).with_shutdown_grace(SHUTDOWN_GRACE),
+            ),
             spec: spec(dir, boot)?,
             vmm,
         })
@@ -391,11 +397,14 @@ impl FakeHost {
     /// the first.
     fn other_instance(&self) -> Self {
         let backend: Arc<dyn VmBackend> = if self.backend.name() == "qemu-desktop" {
-            Arc::new(QemuDesktopBackend::new(
-                &self.vmm,
-                self.vmm.with_file_name("fake-qemu-img"),
-                self.vmm.with_file_name("fake-swtpm"),
-            ))
+            Arc::new(
+                QemuDesktopBackend::new(
+                    &self.vmm,
+                    self.vmm.with_file_name("fake-qemu-img"),
+                    self.vmm.with_file_name("fake-swtpm"),
+                )
+                .with_shutdown_grace(SHUTDOWN_GRACE),
+            )
         } else {
             Arc::new(CloudHypervisorBackend::new(&self.vmm))
         };
@@ -873,9 +882,17 @@ async fn legacy_partial_marker_protects_a_running_process_until_it_exits() -> Te
     assert!(handle.primary_disk_path.exists());
     assert_eq!(fs::read_to_string(&marker)?, partial.to_string());
 
-    // The handle that recorded this process may stop it and delete the files.
+    // Even the handle that recorded this process may not stop it: it can be a `cede run` client.
     handle.pid = Some(sleeper.pid());
     handle.pid_start_ticks = Some(sleeper.ticks);
+    assert!(host.backend.destroy(&handle).await.is_err());
+    assert!(sleeper.is_alive()?);
+
+    // It may once both record that the process is the VMM itself.
+    let mut direct = partial;
+    direct["launch_mode"] = "direct".into();
+    fs::write(&marker, direct.to_string())?;
+    handle.launch_mode = LaunchMode::Direct;
     host.backend.destroy(&handle).await?;
     assert_eq!(sleeper.child.wait()?.signal(), Some(SIGTERM));
     assert!(!handle.primary_disk_path.exists() && !marker.exists());
