@@ -19,7 +19,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -917,22 +917,33 @@ async fn copy_out_never_blocks_on_a_file_swapped_for_a_fifo() -> Result<()> {
     let (files, fifos) = (tree.join("files"), tree.join("fifos"));
     fs::create_dir_all(&files)?;
     fs::create_dir(&fifos)?;
-    for n in 0..200 {
+    for n in 0..500 {
         fs::write(files.join(n.to_string()), b"data")?;
         mkfifoat(CWD, fifos.join(n.to_string()), Mode::RUSR | Mode::WUSR)?;
     }
     // Swap the directories nonstop, so a copy sees a file and then opens a FIFO.
     // Nothing ever writes to the FIFOs, so one blocking open hangs the copy.
     let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let (stopped, counter) = (stop.clone(), swaps.clone());
     let swapper = std::thread::spawn(move || {
         while !stopped.load(Ordering::Relaxed) {
             renameat_with(CWD, &files, CWD, &fifos, RenameFlags::EXCHANGE)?;
+            counter.fetch_add(1, Ordering::Release);
         }
         Ok::<_, rustix::io::Errno>(())
     });
-    let mut refused = 0;
-    for attempt in 0..1000 {
+    let started = Instant::now();
+    while swaps.load(Ordering::Acquire) < 1 {
+        assert!(started.elapsed() < LIMIT, "the swapper never ran");
+        sleep(Duration::from_millis(1)).await;
+    }
+    // How many copies it takes to hit the race depends on the machine, so bound
+    // the time instead.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut attempt, mut refused) = (0, 0);
+    while refused < 3 && Instant::now() < deadline {
+        attempt += 1;
         let mut handle = copy_out(&client, &tree).await?;
         loop {
             match timeout(LIMIT, handle.output.recv())
@@ -950,9 +961,6 @@ async fn copy_out_never_blocks_on_a_file_swapped_for_a_fifo() -> Result<()> {
                 }
                 other => bail!("unexpected CopyOut event: {other:?}"),
             }
-        }
-        if refused == 5 {
-            break;
         }
     }
     stop.store(true, Ordering::Relaxed);
