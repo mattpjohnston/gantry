@@ -674,7 +674,7 @@ while True:
     let slow_cede = tmp.path().join("slow-cede.sh");
     tokio::fs::write(
         &slow_cede,
-        "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\nsleep 15\n",
+        "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\nexec sleep 15\n",
     )
     .await?;
     #[cfg(unix)]
@@ -721,5 +721,41 @@ while True:
         "cede receipt wait took {:?}",
         begun.elapsed()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_timeout_zero_refuses_to_launch_vmm() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let marker = tmp.path().join("launched");
+    let fake_vmm = tmp.path().join("fake-ch-never.sh");
+    tokio::fs::write(
+        &fake_vmm,
+        format!("#!/bin/sh\ntouch '{}'\nexec sleep 10\n", marker.display()),
+    )
+    .await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&fake_vmm, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+    let mut spec = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
+    spec.boot_timeout = Some(std::time::Duration::ZERO);
+    if let BootSpec::LinuxDirect {
+        base_rootfs_path, ..
+    } = &spec.boot
+    {
+        tokio::fs::write(base_rootfs_path, b"img").await?;
+    }
+    let backend = CloudHypervisorBackend::new(&fake_vmm);
+    let mut handle = backend.prepare(&spec).await?;
+    let booted = backend.boot(&mut handle, &spec).await;
+    assert!(
+        matches!(booted, Err(VmError::ControlProtocol(_))),
+        "{booted:?}"
+    );
+    assert!(!marker.exists(), "VMM should not have launched");
+    backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
     Ok(())
 }

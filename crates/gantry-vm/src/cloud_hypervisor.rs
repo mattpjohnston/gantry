@@ -616,6 +616,7 @@ impl VmBackend for CloudHypervisorBackend {
                     source,
                 })?;
             let cede = self.cede.for_admission(spec.admission);
+            ensure_boot_deadline(lease_deadline, "launching cloud-hypervisor")?;
             let (children, boot_id) = (&self.children, handle.next_boot_id());
             let vmm = launch_vmm(children, lock, handle, boot_id, &program, &args, cede).await?;
             started.push((children, Arc::clone(&vmm)));
@@ -625,6 +626,7 @@ impl VmBackend for CloudHypervisorBackend {
             held = None;
             record_cede_job(handle, &vmm, lease_deadline).await?;
 
+            ensure_boot_deadline(lease_deadline, "waiting for cloud-hypervisor socket")?;
             let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
             let http_deadline = match (
@@ -737,14 +739,39 @@ pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {
     }
 }
 
+pub(crate) fn ensure_boot_deadline(
+    deadline: Option<tokio::time::Instant>,
+    step: &str,
+) -> Result<(), VmError> {
+    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        return Err(VmError::ControlProtocol(format!(
+            "boot deadline exceeded before {step}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn wait_for_unix_socket_or_exit(
     path: &Path,
     owned: &OwnedChild,
     timeout: Duration,
 ) -> Result<(), VmError> {
     let deadline = tokio::time::Instant::now().checked_add(timeout);
+    let timed_out = || {
+        VmError::ControlProtocol(format!(
+            "timed out after {}s waiting for control socket {}",
+            timeout.as_secs(),
+            path.display()
+        ))
+    };
     loop {
+        if timeout.is_zero() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(timed_out());
+        }
         if path.exists() && UnixStream::connect(path).await.is_ok() {
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return Err(timed_out());
+            }
             return Ok(());
         }
         let exited = owned.child.lock().await.try_wait();
@@ -762,14 +789,15 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
                 ),
             });
         }
-        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
-            return Err(VmError::ControlProtocol(format!(
-                "timed out after {}s waiting for control socket {}",
-                timeout.as_secs(),
-                path.display()
-            )));
+        let sleep_dur = match deadline {
+            Some(end) => Duration::from_millis(25)
+                .min(end.saturating_duration_since(tokio::time::Instant::now())),
+            None => Duration::from_millis(25),
+        };
+        if sleep_dur.is_zero() {
+            return Err(timed_out());
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 

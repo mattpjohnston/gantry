@@ -14,8 +14,8 @@ use crate::backend::{
 };
 use crate::cloud_hypervisor::{
     CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
-    build_vmm_launch_argv, capped_timeout, launch_vmm, record_cede_job, remove_path,
-    run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
+    build_vmm_launch_argv, capped_timeout, ensure_boot_deadline, launch_vmm, record_cede_job,
+    remove_path, run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
     wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
@@ -531,6 +531,7 @@ impl VmBackend for QemuDesktopBackend {
                     format!("type=unixio,path={}", socket.display()),
                 ];
                 handle.clear_pids();
+                ensure_boot_deadline(lease_deadline, "launching swtpm")?;
                 lock.reserve_launch(handle, &boot_id, LaunchMode::Unknown)?;
                 // Never through Cede, whose job covers only the VMM.
                 let (swtpm_bin, boot) = (&self.swtpm, Some(boot_id.clone()));
@@ -551,6 +552,7 @@ impl VmBackend for QemuDesktopBackend {
             let (program, launch_args) =
                 build_vmm_launch_argv(self.cede.binary(), spec.admission, &self.qemu, &argv);
             let cede = self.cede.for_admission(spec.admission);
+            ensure_boot_deadline(lease_deadline, "launching qemu")?;
             let vmm = launch_vmm(
                 &self.children,
                 lock,
@@ -568,6 +570,7 @@ impl VmBackend for QemuDesktopBackend {
             held = None;
             record_cede_job(handle, &vmm, lease_deadline).await?;
 
+            ensure_boot_deadline(lease_deadline, "waiting for qemu qmp socket")?;
             let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
         }

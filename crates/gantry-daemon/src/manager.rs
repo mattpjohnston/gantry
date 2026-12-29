@@ -745,10 +745,18 @@ impl LeaseManager {
             workload: GuestWorkload::default(),
         };
         let mut handle = backend.prepare(&vm_spec).await?;
-        // Record the prepared handle before checking TTL so teardown can delete its disk.
+        handle.boot_id = Some(Uuid::new_v4().to_string());
         held.vm.handle = Some(handle.clone());
+        // Record the prepared handle and `Booting` before computing remaining TTL so a slow ledger
+        // write cannot make the boot budget stale and teardown can still delete the prepared disk.
         held.lease = self.update(&id, |lease| {
+            lease.state = LeaseState::Booting;
             lease.instance_id.clone_from(&handle.instance_id);
+            lease.boot_id.clone_from(&handle.boot_id);
+            lease.launch_mode = match self.config.admission {
+                AdmissionMode::Cede => LaunchMode::Cede,
+                AdmissionMode::FallbackHost => LaunchMode::Direct,
+            };
         })?;
         let remaining_ttl = Duration::from_secs(
             held.lease
@@ -767,17 +775,6 @@ impl LeaseManager {
             *wait_secs =
                 (*wait_secs).min(u32::try_from(remaining_ttl.as_secs()).unwrap_or(u32::MAX));
         }
-        handle.boot_id = Some(Uuid::new_v4().to_string());
-        held.vm.handle = Some(handle.clone());
-        // A later daemon has only this to tell the VM by if this one dies during the boot.
-        held.lease = self.update(&id, |lease| {
-            lease.state = LeaseState::Booting;
-            lease.boot_id.clone_from(&handle.boot_id);
-            lease.launch_mode = match self.config.admission {
-                AdmissionMode::Cede => LaunchMode::Cede,
-                AdmissionMode::FallbackHost => LaunchMode::Direct,
-            };
-        })?;
         let booted = backend.boot(&mut handle, &vm_spec).await;
         // A failed boot can leave processes that teardown must know about.
         held.vm.handle = Some(handle.clone());
