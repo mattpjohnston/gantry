@@ -806,6 +806,7 @@ fn spec(dir: &Path, boot: BootSpec) -> TestResult<VmSpec> {
         display: DisplaySpec::None,
         clone_policy: ClonePolicy::AllowFullCopy,
         admission: AdmissionWrapper::Direct,
+        boot_timeout: None,
         virtio_fs_socket: None,
         workload: GuestWorkload {
             entrypoint: vec!["/bin/true".to_owned()],

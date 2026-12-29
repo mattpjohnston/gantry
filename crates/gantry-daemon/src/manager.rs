@@ -722,7 +722,7 @@ impl LeaseManager {
             lease.artifact_dir = Some(artifact_dir);
         })?;
         let memory_mib = spec.memory_mib.get().saturating_add(VMM_OVERHEAD_MIB);
-        let vm_spec = VmSpec {
+        let mut vm_spec = VmSpec {
             vm_id: id.clone(),
             os: spec.os,
             vcpus: spec.vcpus,
@@ -740,10 +740,28 @@ impl LeaseManager {
                 },
                 AdmissionMode::FallbackHost => AdmissionWrapper::Direct,
             },
+            boot_timeout: None,
             virtio_fs_socket: None,
             workload: GuestWorkload::default(),
         };
         let mut handle = backend.prepare(&vm_spec).await?;
+        let remaining_ttl = Duration::from_secs(
+            held.lease
+                .hard_deadline_epoch_s
+                .saturating_sub(now_epoch_secs()),
+        );
+        if remaining_ttl.is_zero() {
+            held.slot.hard_ttl_expired.store(true, Ordering::Release);
+            return Err(DaemonError::new(
+                GantryExitCode::TimedOut,
+                "the lease reached its hard TTL",
+            ));
+        }
+        vm_spec.boot_timeout = Some(remaining_ttl);
+        if let AdmissionWrapper::Cede { wait_secs, .. } = &mut vm_spec.admission {
+            *wait_secs =
+                (*wait_secs).min(u32::try_from(remaining_ttl.as_secs()).unwrap_or(u32::MAX));
+        }
         handle.boot_id = Some(Uuid::new_v4().to_string());
         held.vm.handle = Some(handle.clone());
         // A later daemon has only this to tell the VM by if this one dies during the boot.
@@ -765,6 +783,13 @@ impl LeaseManager {
                 if code == CEDE_DEFERRED && self.config.admission == AdmissionMode::Cede =>
             {
                 DaemonError::new(GantryExitCode::Deferred, err.to_string())
+            }
+            err if now_epoch_secs() >= held.lease.hard_deadline_epoch_s => {
+                held.slot.hard_ttl_expired.store(true, Ordering::Release);
+                DaemonError::new(
+                    GantryExitCode::TimedOut,
+                    format!("the lease reached its hard TTL during boot: {err}"),
+                )
             }
             err => err.into(),
         })?;

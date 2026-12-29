@@ -8,8 +8,8 @@ use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, CreateLeaseRequest,
     DisplaySpec, EgressPolicy, FilteredTapConfig, FirewallSpec, GantryExitCode, GantryReceipt,
     GuestOs, GuestReportedEvidence, GuestWorkload, LeaseState, LeaseStore, NetworkSpec,
-    QemuLeasePaths, VmBackend, VmSpec, build_qemu_argv, build_vm_config, build_vmm_launch_argv,
-    qmp_screendump, render_nftables_ruleset, unix_http_put,
+    QemuLeasePaths, VmBackend, VmError, VmRuntimeState, VmSpec, build_qemu_argv, build_vm_config,
+    build_vmm_launch_argv, qmp_screendump, render_nftables_ruleset, unix_http_put,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -36,6 +36,7 @@ fn sample_linux_spec(
         display: DisplaySpec::None,
         clone_policy: ClonePolicy::AllowFullCopy,
         admission: AdmissionWrapper::Direct,
+        boot_timeout: None,
         virtio_fs_socket: None,
         workload: GuestWorkload {
             entrypoint: vec!["/usr/local/bin/gantry-guest-agent".to_owned()],
@@ -270,6 +271,7 @@ async fn qemu_windows_argv_and_qmp_screendump_work_over_unix_socket() -> TestRes
             limit_mib: 9216,
             wait_secs: 60,
         },
+        boot_timeout: None,
         virtio_fs_socket: None,
         workload: GuestWorkload::default(),
     };
@@ -502,18 +504,24 @@ s.bind(sock_path)
 s.listen(4)
 while True:
     conn, _ = s.accept()
-    data = b""
-    while b"\r\n\r\n" not in data:
-        chunk = conn.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    if b"PUT /api/v1/vm.boot " in data:
-        time.sleep(11)
-    if data:
+    stream = conn.makefile("rb")
+    request = stream.readline().decode()
+    if request:
+        size = 0
+        while True:
+            header = stream.readline().strip().lower()
+            if not header:
+                break
+            if header.startswith(b"content-length:"):
+                size = int(header.split(b":", 1)[1])
+        if size:
+            stream.read(size)
+        if "PUT /api/v1/vm.boot " in request:
+            time.sleep(11)
         conn.sendall(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+    stream.close()
     conn.close()
-    if b"PUT /api/v1/vm.shutdown " in data or b"PUT /api/v1/vmm.shutdown " in data:
+    if "PUT /api/v1/vm.shutdown " in request or "PUT /api/v1/vmm.shutdown " in request:
         sys.exit(0)
 "#,
     )
@@ -537,5 +545,92 @@ while True:
     let destroyed = backend.destroy(&handle).await;
     booted?;
     destroyed?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_hypervisor_boot_timeout_stops_before_vm_boot_and_cleans_up() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let fake_vmm = tmp.path().join("fake-ch-timeout.py");
+    let log_path = tmp.path().join("requests.log");
+    tokio::fs::write(
+        &fake_vmm,
+        format!(
+            r#"#!/usr/bin/env python3
+import socket
+import sys
+import time
+
+sock_path = sys.argv[2]
+log_path = {log_path:?}
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+while True:
+    conn, _ = s.accept()
+    stream = conn.makefile("rb")
+    request = stream.readline().decode()
+    if request:
+        size = 0
+        while True:
+            header = stream.readline().strip().lower()
+            if not header:
+                break
+            if header.startswith(b"content-length:"):
+                size = int(header.split(b":", 1)[1])
+        if size:
+            stream.read(size)
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(request)
+            log.flush()
+        if "PUT /api/v1/vm.create " in request:
+            time.sleep(3)
+        try:
+            conn.sendall(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+        except BrokenPipeError:
+            pass
+    stream.close()
+    conn.close()
+    if "PUT /api/v1/vm.shutdown " in request or "PUT /api/v1/vmm.shutdown " in request:
+        sys.exit(0)
+"#,
+            log_path = log_path.display().to_string(),
+        ),
+    )
+    .await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&fake_vmm, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+
+    let mut spec = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
+    spec.boot_timeout = Some(std::time::Duration::from_secs(2));
+    if let BootSpec::LinuxDirect {
+        base_rootfs_path, ..
+    } = &spec.boot
+    {
+        tokio::fs::write(base_rootfs_path, b"img").await?;
+    }
+    let backend = CloudHypervisorBackend::new(&fake_vmm);
+    let mut handle = backend.prepare(&spec).await?;
+    let begun = std::time::Instant::now();
+    let booted = backend.boot(&mut handle, &spec).await;
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(5),
+        "boot took {:?}",
+        begun.elapsed()
+    );
+    assert!(
+        matches!(booted, Err(VmError::ControlProtocol(_))),
+        "{booted:?}"
+    );
+    let requests = tokio::fs::read_to_string(&log_path).await?;
+    assert!(requests.contains("PUT /api/v1/vm.create "), "{requests}");
+    assert!(!requests.contains("PUT /api/v1/vm.boot "), "{requests}");
+    backend.destroy(&handle).await?;
+    assert_eq!(handle.pid, None);
+    assert_eq!(backend.inspect(&handle).await?, VmRuntimeState::Prepared);
+    assert!(!handle.primary_disk_path.exists());
     Ok(())
 }

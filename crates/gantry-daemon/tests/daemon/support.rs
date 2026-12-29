@@ -47,6 +47,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct FakeBackend {
     children: Mutex<HashMap<String, Child>>,
     pub(crate) boots: Mutex<Vec<AdmissionWrapper>>,
+    pub(crate) boot_timeouts: Mutex<Vec<Option<Duration>>>,
     /// `boot` fails with this exit code.
     pub(crate) refuse: Mutex<Option<i32>>,
     pub(crate) fail_destroy: AtomicBool,
@@ -105,6 +106,7 @@ impl VmBackend for FakeBackend {
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
         lock(&self.boots).push(spec.admission);
+        lock(&self.boot_timeouts).push(spec.boot_timeout);
         let lose = || {
             let ledger = lock(&self.lose_ledger).take();
             ledger

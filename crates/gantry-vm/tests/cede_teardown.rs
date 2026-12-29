@@ -273,6 +273,7 @@ impl FakeHost {
             display: DisplaySpec::None,
             clone_policy: ClonePolicy::AllowFullCopy,
             admission: CEDE,
+            boot_timeout: None,
             virtio_fs_socket: None,
             workload: GuestWorkload {
                 entrypoint: vec!["/bin/true".to_owned()],

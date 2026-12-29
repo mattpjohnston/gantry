@@ -327,6 +327,11 @@ async fn unix_http_put_with_timeout(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(), VmError> {
+    if timeout.is_zero() {
+        return Err(VmError::ControlProtocol(format!(
+            "PUT {path} skipped: boot timeout exceeded"
+        )));
+    }
     tokio::time::timeout(timeout, unix_http_put_inner(socket, path, body))
         .await
         .map_err(|_| {
@@ -617,20 +622,24 @@ impl VmBackend for CloudHypervisorBackend {
             held = None;
             record_cede_job(handle, &vmm).await?;
 
-            let timeout = socket_wait_timeout(spec.admission);
+            let lease_deadline = spec.boot_timeout.map(|t| tokio::time::Instant::now() + t);
+            let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
+            let http_deadline = tokio::time::Instant::now() + VM_BOOT_TIMEOUT;
+            let http_deadline =
+                lease_deadline.map_or(http_deadline, |lease_end| http_deadline.min(lease_end));
             unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.create",
                 &config_bytes,
-                VM_BOOT_TIMEOUT,
+                http_deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await?;
             unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.boot",
                 b"",
-                VM_BOOT_TIMEOUT,
+                http_deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await
         }
@@ -701,6 +710,16 @@ pub(crate) async fn run_to_completion<T: Send + 'static>(
     tokio::spawn(work)
         .await
         .map_err(|err| VmError::ControlProtocol(format!("background task: {err}")))?
+}
+
+pub(crate) fn capped_timeout(
+    default: Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Duration {
+    match deadline {
+        Some(end) => default.min(end.saturating_duration_since(tokio::time::Instant::now())),
+        None => default,
+    }
 }
 
 pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {

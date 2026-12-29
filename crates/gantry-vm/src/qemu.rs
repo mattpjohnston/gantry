@@ -14,8 +14,9 @@ use crate::backend::{
 };
 use crate::cloud_hypervisor::{
     CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
-    build_vmm_launch_argv, launch_vmm, record_cede_job, remove_path, run_to_completion,
-    socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm, wait_for_unix_socket_or_exit,
+    build_vmm_launch_argv, capped_timeout, launch_vmm, record_cede_job, remove_path,
+    run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
+    wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -514,6 +515,7 @@ impl VmBackend for QemuDesktopBackend {
             // that was not reaped, also if this boot has no TPM.
             self.children.ensure_vacant(&handle.vm_id).await?;
             self.aux_children.ensure_vacant(&handle.vm_id).await?;
+            let lease_deadline = spec.boot_timeout.map(|t| tokio::time::Instant::now() + t);
             let boot_id = handle.next_boot_id();
             let tpm_dir = handle.runtime_dir.join("tpm");
             if tpm_dir.is_dir() {
@@ -540,7 +542,8 @@ impl VmBackend for QemuDesktopBackend {
                 (handle.aux_pid, handle.aux_pid_start_ticks) = (swtpm.pid, swtpm.start_ticks);
                 // This also ends the reservation: the VMM gets its own.
                 lock.write_marker(handle)?;
-                wait_for_unix_socket_or_exit(&socket, &swtpm, Duration::from_secs(5)).await?;
+                let timeout = capped_timeout(Duration::from_secs(5), lease_deadline);
+                wait_for_unix_socket_or_exit(&socket, &swtpm, timeout).await?;
             }
 
             let (program, launch_args) =
@@ -563,7 +566,7 @@ impl VmBackend for QemuDesktopBackend {
             held = None;
             record_cede_job(handle, &vmm).await?;
 
-            let timeout = socket_wait_timeout(spec.admission);
+            let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
         }
         .await;
