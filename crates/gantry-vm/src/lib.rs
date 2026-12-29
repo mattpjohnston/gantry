@@ -13,7 +13,8 @@ pub mod workspace;
 
 pub use backend::{
     AdmissionWrapper, BootSpec, ClonePolicy, DisplaySpec, FilteredTapConfig, GuestOs,
-    GuestWorkload, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
+    GuestWorkload, LaunchMode, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle,
+    VmRuntimeState, VmSpec,
 };
 pub use cloud_hypervisor::{
     CloudHypervisorBackend, CloudHypervisorVmConfig, TerminateOutcome, build_vm_config,

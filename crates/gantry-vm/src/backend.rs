@@ -199,6 +199,20 @@ impl fmt::Debug for VmSpec {
     }
 }
 
+/// How a recorded VMM was started, which decides what proves that it has stopped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchMode {
+    /// Not booted, or recorded by a version that did not save the mode. In the second case `pid`
+    /// may be a `cede run` client, so teardown refuses to signal it or to delete the disk.
+    #[default]
+    Unknown,
+    /// `pid` is the VMM.
+    Direct,
+    /// `pid` is a `cede run` client. Only the end of its job proves that the VMM has stopped.
+    Cede,
+}
+
 /// Handle to a prepared or running disposable VM instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmHandle {
@@ -222,15 +236,24 @@ pub struct VmHandle {
     /// Start time of `aux_pid` in clock ticks since boot. Same rule as `pid_start_ticks`.
     #[serde(default)]
     pub aux_pid_start_ticks: Option<u64>,
+    /// Cede job that runs the VMM, or `None` if it was launched directly. `pid` is then only the
+    /// `cede run` client, which can exit before the VMM does.
+    #[serde(default)]
+    pub cede_job_id: Option<String>,
+    /// How `pid` was started. [`LaunchMode::Unknown`] until `boot`.
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
 }
 
 impl VmHandle {
-    /// Forgets both processes after a failed boot has killed and reaped them.
-    pub(crate) const fn clear_pids(&mut self) {
+    /// Forgets both processes and the Cede job. Call this only once all of them have stopped.
+    pub(crate) fn clear_pids(&mut self) {
         self.pid = None;
         self.aux_pid = None;
         self.pid_start_ticks = None;
         self.aux_pid_start_ticks = None;
+        self.cede_job_id = None;
+        self.launch_mode = LaunchMode::Unknown;
     }
 }
 

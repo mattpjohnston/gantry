@@ -9,16 +9,19 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::backend::{
-    BootSpec, DisplaySpec, GuestOs, NetworkSpec, VmBackend, VmError, VmExitStatus, VmHandle,
-    VmRuntimeState, VmSpec,
+    BootSpec, DisplaySpec, GuestOs, LaunchMode, NetworkSpec, VmBackend, VmError, VmExitStatus,
+    VmHandle, VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
-    run_to_completion, socket_wait_timeout, stop_recorded_pid, wait_for_unix_socket_or_exit,
+    CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
+    build_vmm_launch_argv, launch_vmm, record_cede_job, run_to_completion, socket_wait_timeout,
+    stop_recorded_pid, stop_unowned_vmm, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
 const QMP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `destroy` lets the guest power down by default.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// Prepared per-lease paths for a QEMU `q35` + OVMF + `swtpm` desktop VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,21 +278,15 @@ pub struct QemuDesktopBackend {
     qemu: PathBuf,
     qemu_img: PathBuf,
     swtpm: PathBuf,
-    cede: PathBuf,
+    shutdown_grace: Duration,
+    cede: CedeCli,
     children: OwnedChildren,
     aux_children: OwnedChildren,
 }
 
 impl Default for QemuDesktopBackend {
     fn default() -> Self {
-        Self {
-            qemu: PathBuf::from("qemu-system-x86_64"),
-            qemu_img: PathBuf::from("qemu-img"),
-            swtpm: PathBuf::from("swtpm"),
-            cede: PathBuf::from("cede"),
-            children: OwnedChildren::default(),
-            aux_children: OwnedChildren::default(),
-        }
+        Self::new("qemu-system-x86_64", "qemu-img", "swtpm")
     }
 }
 
@@ -304,10 +301,31 @@ impl QemuDesktopBackend {
             qemu: qemu.into(),
             qemu_img: qemu_img.into(),
             swtpm: swtpm.into(),
-            cede: PathBuf::from("cede"),
+            shutdown_grace: SHUTDOWN_GRACE,
+            cede: CedeCli::default(),
             children: OwnedChildren::default(),
             aux_children: OwnedChildren::default(),
         }
+    }
+
+    /// Overrides the `cede` binary used for [`crate::AdmissionWrapper::Cede`].
+    #[must_use]
+    pub fn with_cede_binary(mut self, cede_binary: impl Into<PathBuf>) -> Self {
+        self.cede = CedeCli::new(cede_binary);
+        self
+    }
+
+    /// Sets how long `destroy` waits for the guest to power down before it forces QEMU to quit.
+    /// The default is 10 seconds.
+    #[must_use]
+    pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
+        self
+    }
+
+    /// Returns `true` if the installed `cede run` accepts `flag`, and `false` if Cede is absent.
+    pub async fn cede_run_supports(&self, flag: &str) -> bool {
+        self.cede.run_supports(flag).await
     }
 
     async fn prepare_locked(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
@@ -330,7 +348,7 @@ impl QemuDesktopBackend {
                 source,
             })?;
 
-        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir).await?;
+        let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
         let disk_overlay = spec.runtime_dir.join("disk.qcow2");
         let overlay_out = Command::new(&self.qemu_img)
@@ -403,6 +421,8 @@ impl QemuDesktopBackend {
             aux_pid: None,
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
+            cede_job_id: None,
+            launch_mode: LaunchMode::Unknown,
         };
         lock.write_marker(&handle)?;
         Ok(handle)
@@ -431,7 +451,7 @@ impl VmBackend for QemuDesktopBackend {
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
         let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
-            let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle).await?);
+            let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle, &self.cede).await?);
             let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
                 .await
                 .map_err(|source| VmError::Io {
@@ -453,9 +473,10 @@ impl VmBackend for QemuDesktopBackend {
                     "--ctrl".to_owned(),
                     format!("type=unixio,path={}", socket.display()),
                 ];
+                // Never through Cede, whose job covers only the VMM.
                 let swtpm = self
                     .aux_children
-                    .spawn(handle, &socket, &self.swtpm, &swtpm_args)
+                    .spawn(handle, &socket, &self.swtpm, &swtpm_args, None, None)
                     .await?;
                 started.push((&self.aux_children, Arc::clone(&swtpm)));
                 handle.clear_pids();
@@ -465,16 +486,16 @@ impl VmBackend for QemuDesktopBackend {
             }
 
             let (program, launch_args) =
-                build_vmm_launch_argv(&self.cede, spec.admission, &self.qemu, &argv);
-            let vmm = self
-                .children
-                .spawn(handle, &handle.control_socket_path, &program, &launch_args)
-                .await?;
+                build_vmm_launch_argv(self.cede.binary(), spec.admission, &self.qemu, &argv);
+            let cede = self.cede.for_admission(spec.admission);
+            let vmm =
+                launch_vmm(&self.children, lock, handle, &program, &launch_args, cede).await?;
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
-            lock.write_marker(handle)?;
+            lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
             held = None;
+            record_cede_job(handle, &vmm).await?;
 
             let timeout = socket_wait_timeout(spec.admission);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
@@ -487,7 +508,7 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
-        self.children.inspect(handle).await
+        self.children.inspect(handle, &self.cede).await
     }
 
     async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
@@ -500,37 +521,37 @@ impl VmBackend for QemuDesktopBackend {
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
         let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
-        let owned = self
-            .children
-            .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
-            .await;
-        let vmm_stopped = if let Some(vmm) = owned {
-            if vmm.serves_control_socket(lock.as_ref(), handle).await {
-                let _ = qmp_execute(&handle.control_socket_path, "{\"execute\":\"quit\"}").await;
+        // Before stopping anything, swtpm included: a refused VM must keep running with its TPM.
+        let target = self.children.identify(lock.as_ref(), handle).await?;
+        let stopped = match target {
+            VmmToStop::Owned(vmm) => {
+                if vmm.serves_control_socket(lock.as_ref(), handle).await {
+                    let socket = &handle.control_socket_path;
+                    // Let the guest flush its disks first. `quit` is like pulling the plug.
+                    let _ = qmp_execute(socket, "{\"execute\":\"system_powerdown\"}").await;
+                    if !vmm.vmm_ends_within(self.shutdown_grace).await {
+                        let _ = qmp_execute(socket, "{\"execute\":\"quit\"}").await;
+                    }
+                }
+                self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await?;
+                vmm.stopped_launch(handle)
             }
-            self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await
-        } else {
             // Send nothing to the socket: another VMM may be listening on it.
-            stop_recorded_pid(handle.pid, handle.pid_start_ticks).await
+            VmmToStop::Recorded { cede_job_id } => {
+                stop_unowned_vmm(&self.cede, handle, cede_job_id).await?
+            }
         };
+        // Keep swtpm running while the VMM may still be using it.
         let owned_aux = self
             .aux_children
             .find(&handle.vm_id, handle.aux_pid, handle.aux_pid_start_ticks)
             .await;
-        let aux_stopped = if let Some(aux) = owned_aux {
+        if let Some(aux) = owned_aux {
             self.aux_children
                 .stop(&handle.vm_id, &aux, STOP_GRACE)
-                .await
+                .await?;
         } else {
-            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await
-        };
-        // Keep the disk and TPM state if either process may still be using them.
-        match (vmm_stopped, aux_stopped) {
-            (Ok(()), Ok(())) => {}
-            (Err(err), Ok(())) | (Ok(()), Err(err)) => return Err(err),
-            (Err(vmm), Err(aux)) => {
-                return Err(VmError::ControlProtocol(format!("{vmm}; swtpm: {aux}")));
-            }
+            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await?;
         }
         let Some(lock) = lock else {
             return Ok(());
@@ -545,7 +566,8 @@ impl VmBackend for QemuDesktopBackend {
             handle.runtime_dir.join("tpm"),
         ];
         let owners = [&self.children, &self.aux_children];
-        lock.delete_files(handle, &owners, files).await
+        lock.delete_files(handle, stopped, &self.cede, &owners, files)
+            .await
     }
 }
 

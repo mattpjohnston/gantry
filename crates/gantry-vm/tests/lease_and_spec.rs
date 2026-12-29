@@ -3,9 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use gantry_vm::{
-    CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseRecord,
-    LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource, VmError,
-    check_owner_permission, check_pid, parse_proc_stat_start_ticks, sanitize_guest_output,
+    CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LaunchMode,
+    LeaseRecord, LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource,
+    VmError, check_owner_permission, check_pid, parse_proc_stat_start_ticks, sanitize_guest_output,
 };
 use serde_json::{Value, json};
 
@@ -515,6 +515,9 @@ fn startup_reconciliation_reclaims_only_orphaned_leases() -> TestResult {
         ["dead helper", true, {"aux_pid": dead, "aux_pid_start_ticks": 1}],
         ["VMM without start time", true, {"pid_start_ticks": null}],
         ["helper without start time", true, {"aux_pid": me}],
+        ["live Cede client", false, {"cede_job_id": "job-1", "launch_mode": "cede"}],
+        ["dead Cede client", true, {"pid": dead, "cede_job_id": "job-1", "launch_mode": "cede"}],
+        ["dead Cede client without a job", true, {"pid": dead, "launch_mode": "cede"}],
     ]);
     for case in cases.as_array().ok_or("not a table")? {
         let (name, patch) = (&case[0], &case[2]);
@@ -534,6 +537,9 @@ fn startup_reconciliation_reclaims_only_orphaned_leases() -> TestResult {
             assert_eq!(after.pid, owns_pid.then_some(me), "{name}");
             let owns_aux = may_own(before.aux_pid, before.aux_pid_start_ticks);
             assert_eq!(after.aux_pid, owns_aux.then_some(me), "{name}");
+            // The job can outlive its client.
+            assert_eq!(after.cede_job_id, before.cede_job_id, "{name}");
+            assert_eq!(after.launch_mode, before.launch_mode, "{name}");
             assert_eq!(returned, [after], "{name}");
         } else {
             assert_eq!(returned, [], "{name}");
@@ -547,7 +553,7 @@ fn startup_reconciliation_reclaims_only_orphaned_leases() -> TestResult {
 fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let store = LeaseStore::open(tmp.path())?;
-    let tracked = json!({"pid": 1, "pid_start_ticks": 2, "aux_pid": 3, "aux_pid_start_ticks": 4});
+    let tracked = json!({"pid": 1, "pid_start_ticks": 2, "aux_pid": 3, "aux_pid_start_ticks": 4, "cede_job_id": "job-1", "launch_mode": "cede"});
     let mut expected = seed(&store, &tracked)?;
     let id = expected.lease_id.clone();
 
@@ -557,6 +563,8 @@ fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
     expected.revision += 1;
     (expected.pid, expected.pid_start_ticks) = (None, None);
     (expected.aux_pid, expected.aux_pid_start_ticks) = (None, None);
+    assert_eq!(expected.cede_job_id.take().as_deref(), Some("job-1"));
+    assert_eq!(std::mem::take(&mut expected.launch_mode), LaunchMode::Cede);
     assert_eq!(kept, expected);
     // Keeping it again must not extend retention.
     assert!(store.mark_kept_for_forensics(&id, 2_000).is_err());
@@ -589,11 +597,13 @@ fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
 fn release_clears_live_pids_and_committed_memory() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let store = LeaseStore::open(tmp.path())?;
-    let tracked = json!({"state": "running", "pid": 1, "pid_start_ticks": 2});
+    let tracked =
+        json!({"state": "running", "pid": 1, "pid_start_ticks": 2, "launch_mode": "direct"});
     let lease = seed(&store, &tracked)?;
     let released = store.mark_released(&lease.lease_id, 1_200)?;
     assert_eq!(released.state, LeaseState::Released);
     assert_eq!((released.pid, released.pid_start_ticks), (None, None));
+    assert_eq!(released.launch_mode, LaunchMode::Unknown);
     assert_eq!(store.total_committed_memory_mib()?, 0);
     Ok(())
 }
