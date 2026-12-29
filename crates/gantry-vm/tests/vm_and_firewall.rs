@@ -96,24 +96,36 @@ fn cloud_hypervisor_v54_config_enforces_raw_image_type_and_nicless_modes() -> Te
 async fn prepare_and_destroy_clone_and_clean_ephemeral_disk() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let spec = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
-    if let BootSpec::LinuxDirect {
+    let BootSpec::LinuxDirect {
         base_rootfs_path, ..
     } = &spec.boot
-    {
-        tokio::fs::write(base_rootfs_path, b"golden-image-bytes").await?;
-    }
+    else {
+        return Err("expected Linux boot".into());
+    };
+    tokio::fs::write(base_rootfs_path, b"golden-image-bytes").await?;
 
     let backend = CloudHypervisorBackend::default();
     let handle = backend.prepare(&spec).await?;
-    assert!(handle.primary_disk_path.exists());
-    assert!(spec.runtime_dir.join("vm-config.json").exists());
+    let config_path = spec.runtime_dir.join("vm-config.json");
+    let config: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&config_path).await?)?;
+    assert_eq!(
+        config["disks"][0]["path"],
+        serde_json::to_value(&handle.primary_disk_path)?
+    );
+    assert!(config.get("net").is_none());
     assert_eq!(
         tokio::fs::read(&handle.primary_disk_path).await?,
         b"golden-image-bytes"
     );
 
+    tokio::fs::write(&handle.primary_disk_path, b"job writes").await?;
     backend.destroy(&handle).await?;
-    assert!(!handle.primary_disk_path.exists());
+    assert!(!handle.primary_disk_path.try_exists()?);
+    assert!(!config_path.try_exists()?);
+    assert_eq!(
+        tokio::fs::read(base_rootfs_path).await?,
+        b"golden-image-bytes"
+    );
     Ok(())
 }
 
@@ -308,6 +320,27 @@ fn lease_store_enforces_idempotency_ttl_reconciliation_and_receipts() -> TestRes
     assert_eq!(receipt.exit_code, 1);
     assert_eq!(receipt.guest_reported.exit_code, Some(101));
     assert!(!receipt.retryable);
+    assert!(!receipt.host_observed.destroyed);
+
+    store.mark_released(&first.lease_id, 2_201)?;
+    let reopened = LeaseStore::open(tmp.path())?;
+    let saved = reopened
+        .get(&first.lease_id)?
+        .ok_or("missing released lease")?;
+    let after = GantryReceipt::from_lease(&saved, GantryExitCode::Undetermined, "none", 2_201)
+        .with_guest_reported(
+            GuestReportedEvidence {
+                exit_code: Some(0),
+                ..GuestReportedEvidence::default()
+            },
+            &[],
+        );
+    assert_eq!(after.lease_id, first.lease_id);
+    assert_eq!(after.owner, req.owner);
+    assert!(after.host_observed.destroyed);
+    assert_eq!(after.guest_reported.exit_code, Some(0));
+    assert_eq!(after.outcome_kind, "undetermined");
+    assert_eq!(after.exit_code, 3);
     Ok(())
 }
 
