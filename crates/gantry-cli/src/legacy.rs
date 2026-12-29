@@ -526,27 +526,64 @@ fn format_scaleset_error(err: ScaleSetError) -> String {
     }
 }
 
-/// Reduces a URL endpoint to `scheme://host[:port]` (omitting userinfo, path, query, and
-/// fragment) so server-supplied Actions service URLs cannot smuggle credentials or tokens in
-/// their path.
+/// Reduces an HTTP(S) URL endpoint to `scheme://host[:port]` (omitting userinfo, path, query,
+/// and fragment) and fails closed to `<redacted-endpoint>` for any non-HTTP(S) or malformed URL.
 fn redact_endpoint(endpoint: &str) -> String {
-    let Some((scheme, rest)) = endpoint.split_once("://") else {
-        return if !endpoint.is_empty()
-            && endpoint
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            endpoint.to_owned()
-        } else {
-            "<redacted-endpoint>".to_owned()
-        };
+    let (scheme, rest) = if let Some((prefix, rest)) = endpoint.split_at_checked(8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        ("https", rest)
+    } else if let Some((prefix, rest)) = endpoint.split_at_checked(7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        ("http", rest)
+    } else if endpoint == "messageQueueUrl" {
+        return endpoint.to_owned();
+    } else {
+        return "<redacted-endpoint>".to_owned();
     };
+
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    if scheme.is_empty() || host_port.is_empty() {
+    if !is_valid_host_port(host_port) {
         return "<redacted-endpoint>".to_owned();
     }
     format!("{scheme}://{host_port}")
+}
+
+fn is_valid_host_port(host_port: &str) -> bool {
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((addr, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_port);
+    }
+
+    let (host, port) = match host_port.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (host_port, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return false;
+    }
+    port.is_none_or(is_valid_port)
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 const fn yes_no(value: bool) -> &'static str {

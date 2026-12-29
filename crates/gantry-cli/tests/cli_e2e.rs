@@ -332,11 +332,11 @@ fn probe_scaleset_omits_raw_decode_payloads() -> TestResult {
     Ok(())
 }
 
-/// Runs the `probe_connectivity` handshake on loopback, returning a nested Actions service URL
-/// whose path embeds credentials, and applying `final_reply` to `_apis/runtime/runnergroups`.
+/// Runs the `probe_connectivity` handshake on loopback, returning `service_url` as the Actions
+/// service URL, and applying `final_reply` to `_apis/runtime/runnergroups`.
 fn serve_nested_service(
     server: TcpListener,
-    addr: String,
+    service_url: String,
     final_reply: Option<(&'static str, &'static str)>,
 ) {
     thread::spawn(move || -> io::Result<()> {
@@ -371,9 +371,7 @@ fn serve_nested_service(
             } else if request_line.contains("/actions/runner-registration") {
                 (
                     "200 OK",
-                    format!(
-                        r#"{{"url":"http://{addr}/https://user:PASS_CANARY@d.example/actions","token":"admin-tok"}}"#
-                    ),
+                    format!(r#"{{"url":"{service_url}","token":"admin-tok"}}"#),
                 )
             } else if let Some((status, body)) = final_reply {
                 (status, body.to_owned())
@@ -404,7 +402,8 @@ fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let addr = server.local_addr()?.to_string();
         let target = format!("http://{addr}/owner/repo");
-        serve_nested_service(server, addr.clone(), reply);
+        let service_url = format!("http://{addr}/https://user:PASS_CANARY@d.example/actions");
+        serve_nested_service(server, service_url, reply);
         let stderr = failed_probe(&target, 70)?;
         assert!(stderr.contains(expected_phrase), "{stderr}");
         assert!(stderr.contains(&addr), "{stderr}");
@@ -416,6 +415,19 @@ fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
             assert!(stderr.contains("line 1"), "{stderr}");
         }
     }
+
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let addr = server.local_addr()?.to_string();
+    let target = format!("http://{addr}/owner/repo");
+    let opaque_url = "urn:PATH_CANARY/https://user:PASS_CANARY@d.example/actions".to_owned();
+    serve_nested_service(server, opaque_url, None);
+    let stderr = failed_probe(&target, 70)?;
+    assert!(
+        stderr.contains("HTTP request to <redacted-endpoint> failed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("d.example"), "{stderr}");
+    assert!(!stderr.contains("urn:"), "{stderr}");
     Ok(())
 }
 
