@@ -9,6 +9,7 @@ mod lease;
 mod probe;
 mod qemu;
 mod spec;
+pub mod workspace;
 
 pub use backend::{
     AdmissionWrapper, BootSpec, ClonePolicy, DisplaySpec, FilteredTapConfig, GuestOs,
@@ -29,3 +30,6 @@ pub use lease::{
 pub use probe::{HostReadiness, ReadinessCheck, probe_host_readiness};
 pub use qemu::{QemuDesktopBackend, QemuLeasePaths, build_qemu_argv, qmp_execute, qmp_screendump};
 pub use spec::{RunSpec, RunStep, ScreenshotCaptureMode};
+pub use workspace::{
+    WorkspaceOptions, compute_host_diff, extract_workspace_confined, pack_workspace_tar,
+};
