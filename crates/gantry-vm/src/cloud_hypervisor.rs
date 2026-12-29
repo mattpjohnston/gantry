@@ -2182,9 +2182,10 @@ impl RuntimeDirLock {
                 .filter(|meta| file_id(meta) != source_disk)
                 .ok_or_else(|| refuse(format!("{disk_name} was not copied")))?;
             std::fs::hard_link(&copy, partial.join(KEPT_ANCHOR_FILE)).map_err(failed)?;
-            // Against writing to it by accident. It can still be deleted with its directory.
+            // Against writing to it by accident. Only its owner may read it, because the disk it was
+            // copied from can be private. It can still be deleted with its directory.
             #[cfg(unix)]
-            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o444))
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400))
                 .map_err(failed)?;
             let record = KeptProvenance {
                 instance_id: instance_id.clone(),

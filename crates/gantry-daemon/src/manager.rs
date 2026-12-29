@@ -126,6 +126,9 @@ pub(crate) struct Slot {
     vm: Arc<tokio::sync::Mutex<Vm>>,
     /// Set once the VM is to be destroyed. Ends the operations that wait for it.
     pub stop: Latch,
+    /// Set once an operation was cut off by the hard TTL. The wall clock can move back behind the
+    /// deadline afterwards, but the VM still has to go.
+    pub(crate) hard_ttl_expired: AtomicBool,
     /// See [`Admitted`].
     admitted: AtomicBool,
 }
@@ -526,6 +529,7 @@ impl LeaseManager {
             }
             result = work => result,
             () = sleep(left) => {
+                held.slot.hard_ttl_expired.store(true, Ordering::Release);
                 Err(DaemonError::new(GantryExitCode::TimedOut, "the lease reached its hard TTL"))
             }
         }
@@ -972,10 +976,12 @@ impl LeaseManager {
     async fn is_due(&self, held: &mut Held) -> Result<bool, VmError> {
         let now = now_epoch_secs();
         let lease = &held.lease;
-        let unfinished =
-            lease.state == LeaseState::Destroying || (holds_vm(lease) && held.slot.stop.is_set());
-        if unfinished || !lease.is_expired_at(now) {
-            return Ok(unfinished);
+        // Neither flag says anything about a disk that was kept, which has its own time limit.
+        let must_end =
+            held.slot.stop.is_set() || held.slot.hard_ttl_expired.load(Ordering::Acquire);
+        let overdue = lease.state == LeaseState::Destroying || (holds_vm(lease) && must_end);
+        if overdue || !lease.is_expired_at(now) {
+            return Ok(overdue);
         }
         if lease.state == LeaseState::KeptForForensics || now >= lease.hard_deadline_epoch_s {
             return Ok(true);

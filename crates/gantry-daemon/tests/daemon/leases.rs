@@ -1,5 +1,6 @@
 use std::fs;
 use std::num::NonZeroU16;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -802,6 +803,164 @@ async fn a_run_cut_off_by_the_hard_ttl_of_a_borrowed_lease_destroys_its_vm() -> 
         assert_eq!(state == LeaseState::Released, destroyable, "{state:?}");
         assert_eq!(vmm_is_running(&lease), !destroyable);
         assert_disconnected(proxy).await;
+        TestResult::Ok(())
+    };
+    let (one, two) = tokio::join!(check(true), check(false));
+    one.and(two)
+}
+
+/// The guest agent of a borrowed lease can be used again, over a second connection.
+async fn assert_reconnects(host: &Host, lease: &LeaseRecord) -> TestResult {
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Ready);
+    assert_eq!(host.guest.connections.load(Ordering::Relaxed), 1);
+    host.guest.clear_stall();
+    let next = host.shell(lease, "echo next").await?;
+    assert_eq!(next.stdout, "next\n", "{}", next.detail);
+    assert_eq!(host.guest.connections.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+/// That the output cannot be saved says nothing about whether the command has stopped.
+#[tokio::test]
+async fn an_undetermined_step_stays_so_if_its_output_cannot_be_saved() -> TestResult {
+    let host = Host::start().await?;
+    let key = json!({"idempotency_key": "k"});
+    let (lease, _) = host.create(key.clone()).await?;
+    let proxy = active_forward(&host, &lease).await?;
+    let artifacts = lease.artifact_dir.as_ref().ok_or("no artifacts")?;
+    fs::set_permissions(artifacts, fs::Permissions::from_mode(0o500))?;
+    host.guest.stall("exec_start", Duration::from_secs(6));
+    let run = spec(json!([sh("true")]), key);
+    let err = host.refused(json!({"type": "run", "spec": run})).await?;
+    assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{err}");
+    assert!(err.message.contains("Permission denied"), "{err}");
+    assert_disconnected(proxy).await;
+
+    fs::set_permissions(artifacts, fs::Permissions::from_mode(0o700))?;
+    assert_reconnects(&host, &lease).await
+}
+
+/// The guest never answers the request for the workspace, whether or not the steps succeeded.
+#[tokio::test]
+async fn a_workspace_that_the_guest_never_sends_is_undetermined() -> TestResult {
+    let check = async |step: &str| {
+        let host = Host::start().await?;
+        let key = json!({"idempotency_key": "k"});
+        let (lease, _) = host.create(key.clone()).await?;
+        let proxy = active_forward(&host, &lease).await?;
+        host.guest.stall("copy_out_start", Duration::from_secs(6));
+        let run = merge(
+            spec(json!([sh(step)]), key),
+            json!({"workspace_out": host.path("out")}),
+        );
+        let err = host.refused(json!({"type": "run", "spec": run})).await?;
+        assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{step}: {err}");
+        let names_step = err.message.contains("exited with 7");
+        assert_eq!(names_step, step == "exit 7", "{err}");
+        assert_disconnected(proxy).await;
+        assert_reconnects(&host, &lease).await
+    };
+    let (one, two) = tokio::join!(check("true"), check("exit 7"));
+    one.and(two)
+}
+
+#[tokio::test]
+async fn the_hard_ttl_of_a_borrowed_lease_ends_its_vm_during_collection() -> TestResult {
+    let check = async |destroyable: bool| {
+        let host = Host::start().await?;
+        let limits = json!({"idempotency_key": "k", "ttl_secs": 3, "idle_timeout_secs": 3});
+        let (lease, _) = host.create(limits).await?;
+        let proxy = active_forward(&host, &lease).await?;
+        host.backend
+            .fail_destroy
+            .store(!destroyable, Ordering::Relaxed);
+        host.guest.stall("copy_out_start", Duration::from_secs(6));
+        let changes = json!({"idempotency_key": "k", "workspace_out": host.path("out")});
+        let run = spec(json!([sh("true")]), changes);
+        if destroyable {
+            let (receipt, message) = host.run(run).await?;
+            assert_eq!(receipt.exit_code, 124, "{message}");
+            assert!(message.contains("hard TTL"), "{message}");
+        } else {
+            let err = host.refused(json!({"type": "run", "spec": run})).await?;
+            assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{err}");
+        }
+        let state = host.stored(&lease.lease_id)?.state;
+        assert_eq!(state == LeaseState::Released, destroyable, "{state:?}");
+        assert_eq!(vmm_is_running(&lease), !destroyable);
+        assert_disconnected(proxy).await;
+        TestResult::Ok(())
+    };
+    let (one, two) = tokio::join!(check(true), check(false));
+    one.and(two)
+}
+
+/// Lets the hard TTL cut off an export, while the lease on disk gets a deadline that is far ahead. So
+/// it looks to every later operation as if the wall clock had moved back.
+async fn outlive_hard_ttl(host: &Host, lease: &LeaseRecord) -> TestResult {
+    host.guest.stall("copy_out_start", Duration::from_secs(4));
+    let fields = json!({"guest_dir": "/", "host_dir": host.path("export")});
+    let export = host.refused(on(lease, "sync_out", fields));
+    let turn_back = async {
+        // The export creates this directory once it holds the lease.
+        eventually("the export started", || Ok(host.path("export").exists())).await?;
+        host.edit(&lease.lease_id, |lease| {
+            lease.hard_deadline_epoch_s += 600;
+            lease.idle_timeout_secs = 600;
+        })
+    };
+    let (err, edited) = tokio::join!(export, turn_back);
+    let (err, edited) = (err?, edited?);
+    assert_eq!(err.exit_code, GantryExitCode::TimedOut, "{err}");
+    assert!(err.message.contains("hard TTL"), "{err}");
+    assert!(!edited.is_expired_at(gantry_vm::now_epoch_secs()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lease_past_its_hard_ttl_is_reaped_even_if_the_clock_moves_back() -> TestResult {
+    let host = Host::start().await?;
+    let limits = json!({"ttl_secs": 2, "idle_timeout_secs": 2});
+    let (lease, _) = host.create(limits).await?;
+    outlive_hard_ttl(&host, &lease).await?;
+    host.reconcile().await?;
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
+    assert!(!vmm_is_running(&lease));
+    Ok(())
+}
+
+/// The run waits for the lease before the hard TTL is over, so it gets it before any sweep can.
+#[tokio::test]
+async fn a_run_ends_a_borrowed_vm_past_its_hard_ttl_even_if_the_clock_moves_back() -> TestResult {
+    let check = async |destroyable: bool| {
+        let host = Host::start().await?;
+        let limits = json!({"idempotency_key": "k", "ttl_secs": 3, "idle_timeout_secs": 3});
+        let (lease, _) = host.create(limits).await?;
+        host.backend
+            .fail_destroy
+            .store(!destroyable, Ordering::Relaxed);
+        let run = spec(json!([sh("echo ran")]), json!({"idempotency_key": "k"}));
+        let run = async {
+            eventually("the export started", || Ok(host.path("export").exists())).await?;
+            if destroyable {
+                let (receipt, message) = host.run(run).await?;
+                assert_eq!(receipt.lease_id, lease.lease_id);
+                assert_eq!(receipt.exit_code, 0, "{message}");
+                assert!(receipt.host_observed.destroyed);
+            } else {
+                let err = host.refused(json!({"type": "run", "spec": run})).await?;
+                assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{err}");
+                let receipt = err.receipt.ok_or("no receipt")?;
+                assert_eq!(receipt.lease_id, lease.lease_id);
+                assert_eq!(receipt.guest_reported.stdout_tail.as_deref(), Some("ran\n"));
+            }
+            TestResult::Ok(())
+        };
+        let (outlived, ran) = tokio::join!(outlive_hard_ttl(&host, &lease), run);
+        outlived.and(ran)?;
+        let state = host.stored(&lease.lease_id)?.state;
+        assert_eq!(state == LeaseState::Released, destroyable, "{state:?}");
+        assert_eq!(vmm_is_running(&lease), !destroyable);
         TestResult::Ok(())
     };
     let (one, two) = tokio::join!(check(true), check(false));

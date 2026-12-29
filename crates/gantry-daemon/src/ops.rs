@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use gantry_guest_protocol::{AgentRequest, GuestClient};
@@ -165,7 +166,8 @@ impl LeaseManager {
                     held.vm.client = None;
                 }
                 if let Err(err) = &result
-                    && err.exit_code == GantryExitCode::TimedOut
+                    && (err.exit_code == GantryExitCode::TimedOut
+                        || held.slot.hard_ttl_expired.load(Ordering::Acquire))
                 {
                     // The hard TTL cut the command off before the guest could confirm its end, so
                     // only the end of the VM proves it.

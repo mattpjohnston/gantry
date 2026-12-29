@@ -225,7 +225,7 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
         let anchor = fs::metadata(kept.join(".gantry-kept.anchor"))?;
         assert_eq!((copy.nlink(), disk.nlink()), (2, 1));
         assert_eq!((anchor.dev(), anchor.ino()), (copy.dev(), copy.ino()));
-        assert_eq!(copy.permissions().mode() & 0o777, 0o444);
+        assert_eq!(copy.permissions().mode() & 0o777, 0o400);
         assert_eq!(fs::read_to_string(kept.join("tpm/state"))?, "tpm");
         assert!(!kept.join("partial").exists() && !dir.join("kept.tmp").exists());
         let record: serde_json::Value =

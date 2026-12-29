@@ -343,6 +343,22 @@ async fn the_hard_ttl_ends_a_run() -> TestResult {
     Ok(())
 }
 
+/// A kept disk has its own time limit, which starts when the VM ends.
+#[tokio::test]
+async fn a_disk_kept_after_the_hard_ttl_is_not_reaped_with_the_vm() -> TestResult {
+    let host = Host::start().await?;
+    let changes = json!({"ttl_secs": 2, "idle_timeout_secs": 1, "keep_on_fail_secs": 60});
+    let (receipt, _) = host.run(spec(json!([sh("sleep 30")]), changes)).await?;
+    assert_eq!(receipt.exit_code, 124);
+    let (released, pending) = host.reconcile().await?;
+    assert_eq!((released.len(), pending.len()), (0, 0));
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::KeptForForensics);
+    let disk = lease.runtime_dir.join("kept/rootfs.raw");
+    assert_eq!(fs::read_to_string(disk)?, "guest disk");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_repeated_run_returns_the_receipt_of_the_first() -> TestResult {
     let host = Host::start().await?;

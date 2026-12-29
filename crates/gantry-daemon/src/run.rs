@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use gantry_guest_protocol::{AgentRequest, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
@@ -113,9 +114,7 @@ impl LeaseManager {
         let id = held.lease.lease_id.clone();
         held.lease = self.update(&id, |lease| lease.state = LeaseState::Running)?;
         let outcome = self.bounded(held, self.steps(held, spec, evidence)).await;
-        if outcome.as_ref().is_err_and(|err| {
-            err.exit_code == GantryExitCode::Undetermined || has_reached_hard_ttl(held)
-        }) {
+        if is_unconfirmed(held, &outcome) {
             // A command may still run. The guest ends it when its connection closes.
             close_client(held);
             return outcome;
@@ -128,7 +127,14 @@ impl LeaseManager {
             }
             Err(err) => Err(err.into()),
         };
+        if is_unconfirmed(held, &collected) {
+            close_client(held);
+        }
         match (outcome, collected) {
+            // How the steps failed is known, but not what the guest still does.
+            (Err(err), Err(also)) if also.exit_code == GantryExitCode::Undetermined => Err(also
+                .context("collecting the workspace failed")
+                .context(&err.to_string())),
             (Err(err), Err(also)) => Err(DaemonError {
                 message: format!("{}; collecting the workspace failed: {also}", err.message),
                 ..err
@@ -214,11 +220,20 @@ impl LeaseManager {
                         max_output_bytes: default_max_output_bytes(),
                     };
                     let result = guest::exec(&client, args, &self.probe(&held.lease)).await;
-                    evidence.record(held, index, &result)?;
+                    let recorded = evidence.record(held, index, &result);
                     match result.exit_code {
-                        GantryExitCode::Ok => Ok(()),
-                        GantryExitCode::GuestNonZero if *allow_nonzero => Ok(()),
-                        exit_code => Err(DaemonError::new(exit_code, result.detail)),
+                        GantryExitCode::Ok => recorded,
+                        GantryExitCode::GuestNonZero if *allow_nonzero => recorded,
+                        GantryExitCode::Undetermined => {
+                            // The command may still run, also if its output cannot be saved.
+                            client.close();
+                            let unsaved = recorded.err().map_or_else(String::new, |err| {
+                                format!("; its output was not saved: {err}")
+                            });
+                            let message = format!("{}{unsaved}", result.detail);
+                            Err(DaemonError::undetermined(message))
+                        }
+                        exit_code => recorded.and(Err(DaemonError::new(exit_code, result.detail))),
                     }
                 }
                 RunStep::GuiLaunch {
@@ -297,7 +312,15 @@ impl Evidence {
 }
 
 fn has_reached_hard_ttl(held: &Held) -> bool {
-    now_epoch_secs() >= held.lease.hard_deadline_epoch_s
+    held.slot.hard_ttl_expired.load(Ordering::Acquire)
+        || now_epoch_secs() >= held.lease.hard_deadline_epoch_s
+}
+
+/// Whether `outcome` leaves open what the guest still does on its connection.
+fn is_unconfirmed(held: &Held, outcome: &Result<(), DaemonError>) -> bool {
+    outcome.as_ref().is_err_and(|err| {
+        err.exit_code == GantryExitCode::Undetermined || has_reached_hard_ttl(held)
+    })
 }
 
 fn close_client(held: &mut Held) {
