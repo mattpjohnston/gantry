@@ -27,6 +27,9 @@ use crate::lease::{has_exited, open_recorded_process};
 use crate::probe::{HostReadiness, probe_host_readiness};
 
 const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// `vm.create` and `vm.boot` synchronously read kernel/initrd, open cloned disks, and map guest
+/// memory; allow headroom for shared-host disk IO contention or brief Cede throttling.
+const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Cloud Hypervisor REST `vm.create` JSON configuration payload (v54+ compatible).
@@ -315,17 +318,20 @@ pub async fn clone_rootfs_cow(
 /// Sends an HTTP/1.1 `PUT` over a Unix socket without waiting for server EOF (safe against
 /// persistent `Connection: keep-alive` servers such as Cloud Hypervisor's `micro_http`).
 pub async fn unix_http_put(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
-    tokio::time::timeout(
-        HTTP_CONTROL_TIMEOUT,
-        unix_http_put_inner(socket, path, body),
-    )
-    .await
-    .map_err(|_| {
-        VmError::ControlProtocol(format!(
-            "PUT {path} timed out after {}s",
-            HTTP_CONTROL_TIMEOUT.as_secs()
-        ))
-    })?
+    unix_http_put_with_timeout(socket, path, body, HTTP_CONTROL_TIMEOUT).await
+}
+
+async fn unix_http_put_with_timeout(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(), VmError> {
+    tokio::time::timeout(timeout, unix_http_put_inner(socket, path, body))
+        .await
+        .map_err(|_| {
+            VmError::ControlProtocol(format!("PUT {path} timed out after {}s", timeout.as_secs()))
+        })?
 }
 
 async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
@@ -613,13 +619,20 @@ impl VmBackend for CloudHypervisorBackend {
 
             let timeout = socket_wait_timeout(spec.admission);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
-            unix_http_put(
+            unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.create",
                 &config_bytes,
+                VM_BOOT_TIMEOUT,
             )
             .await?;
-            unix_http_put(&handle.control_socket_path, "/api/v1/vm.boot", b"").await
+            unix_http_put_with_timeout(
+                &handle.control_socket_path,
+                "/api/v1/vm.boot",
+                b"",
+                VM_BOOT_TIMEOUT,
+            )
+            .await
         }
         .await;
         match booted {

@@ -484,3 +484,58 @@ sys.exit(42)
     backend.destroy(&handle).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn cloud_hypervisor_boot_tolerates_slow_vm_boot_over_control_timeout() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let fake_vmm = tmp.path().join("fake-ch-slow-boot.py");
+    tokio::fs::write(
+        &fake_vmm,
+        r#"#!/usr/bin/env python3
+import socket
+import sys
+import time
+
+sock_path = sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+while True:
+    conn, _ = s.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    if b"PUT /api/v1/vm.boot " in data:
+        time.sleep(11)
+    if data:
+        conn.sendall(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+    conn.close()
+    if b"PUT /api/v1/vm.shutdown " in data or b"PUT /api/v1/vmm.shutdown " in data:
+        sys.exit(0)
+"#,
+    )
+    .await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&fake_vmm, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+
+    let spec = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
+    if let BootSpec::LinuxDirect {
+        base_rootfs_path, ..
+    } = &spec.boot
+    {
+        tokio::fs::write(base_rootfs_path, b"img").await?;
+    }
+    let backend = CloudHypervisorBackend::new(&fake_vmm);
+    let mut handle = backend.prepare(&spec).await?;
+    let booted = backend.boot(&mut handle, &spec).await;
+    let destroyed = backend.destroy(&handle).await;
+    booted?;
+    destroyed?;
+    Ok(())
+}
