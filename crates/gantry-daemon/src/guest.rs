@@ -1,17 +1,38 @@
-//! Host side of the guest agent.
+//! Host side of the guest agent: connecting, and one function per guest operation.
+//!
+//! The guest is untrusted. Everything it returns is bounded here, and an operation whose end the host
+//! did not see is `undetermined`.
 
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use gantry_guest_protocol::{
-    AgentRequest, AgentResponse, AsyncIo, CloudHypervisorVsockTransport, DesktopState, GuestClient,
-    GuestTransport, PROTOCOL_VERSION, ProtocolError, VirtioSerialHostTransport,
+    AgentRequest, AgentResponse, AsyncIo, CloudHypervisorVsockTransport, DesktopState, ExecHandle,
+    FrameKind, GuestClient, GuestTransport, PROTOCOL_VERSION, ProtocolError, Reply,
+    ScreenshotFormat, SecretEnv, StreamEvent, VirtioSerialHostTransport,
 };
-use gantry_vm::LeaseRecord;
+use gantry_vm::{
+    GantryExitCode, LeaseRecord, WorkspaceOptions, compute_host_diff, extract_workspace_confined,
+    pack_workspace_tar, sanitize_guest_output,
+};
+use serde::{Deserialize, Serialize};
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant, sleep_until};
+
+use crate::cede_pause::PauseProbe;
+use crate::protocol::{DaemonError, ExecRequest};
 
 const AGENT_VSOCK_PORT: u32 = 52000;
 /// How long the agent may take to answer a request that needs no work.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The host ends an exec itself only if the guest has not done so this long after its timeout.
+const GUEST_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+const MAX_PNG_BYTES: usize = 32 << 20;
+/// Leaves room for JSON escapes in a 64 MiB message.
+const MAX_EXEC_OUTPUT_BYTES: usize = 8 << 20;
+const DAY: Duration = Duration::from_hours(24);
+
 /// Opens connections to the guest agent of a VM.
 #[async_trait]
 pub trait GuestConnector: Send + Sync {
@@ -61,4 +82,400 @@ pub(crate) async fn handshake(
         } => Err(ProtocolError::Version(protocol_version)),
         _ => Err(ProtocolError::Invalid),
     }
+}
+
+/// How a command ended. Every field except `exit_code` is a claim made by the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: GantryExitCode,
+    pub guest_exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    /// Without the values of `secret_env`, as in `stderr`.
+    pub stdout: String,
+    pub stderr: String,
+    pub detail: String,
+}
+
+fn lost(err: &ProtocolError) -> DaemonError {
+    match err {
+        ProtocolError::Busy => DaemonError::infra("too many operations are active in the guest"),
+        err => DaemonError::undetermined(format!("lost the guest agent: {err}")),
+    }
+}
+
+fn unexpected() -> DaemonError {
+    DaemonError::undetermined("unexpected reply from the guest agent")
+}
+
+/// Starts a stream. An error with `InfraFailed` means that the guest did not start the operation.
+pub(crate) async fn open(
+    client: &GuestClient,
+    request: AgentRequest,
+) -> Result<(AgentResponse, ExecHandle), DaemonError> {
+    match client.call(request, CALL_TIMEOUT).await {
+        Ok(Reply {
+            body,
+            stream: Some(stream),
+        }) => Ok((body, stream)),
+        Ok(Reply {
+            body: AgentResponse::ErrorReply { message, .. },
+            ..
+        }) => Err(DaemonError::infra(format!("the guest refused: {message}"))),
+        Ok(_) => Err(unexpected()),
+        Err(err) => Err(lost(&err)),
+    }
+}
+
+/// Runs a command. Time that Cede keeps the VM paused does not count toward the timeout.
+pub(crate) async fn exec(
+    client: &GuestClient,
+    args: ExecRequest,
+    probe: &PauseProbe,
+) -> ExecResult {
+    let limit = args.max_output_bytes.min(MAX_EXEC_OUTPUT_BYTES);
+    let mut output = Output {
+        limit,
+        ..Output::default()
+    };
+    let secrets = args.secret_env.clone();
+    let end = output.collect(client, args, probe).await;
+    let clean = |bytes: &[u8]| redact(bytes, &secrets, output.truncated);
+    let (stdout, stderr) = (clean(&output.stdout), clean(&output.stderr));
+    let (exit_code, detail) = match &end {
+        Ok(End::TimedOut) => (GantryExitCode::TimedOut, "timed out".to_owned()),
+        Ok(End::Exited(Some(0), _)) => (GantryExitCode::Ok, "exited with 0".to_owned()),
+        Ok(End::Exited(Some(code), _)) => {
+            (GantryExitCode::GuestNonZero, format!("exited with {code}"))
+        }
+        Ok(End::Exited(None, Some(signal))) => (
+            GantryExitCode::GuestNonZero,
+            format!("killed by signal {signal}"),
+        ),
+        Ok(End::Exited(None, None)) => (
+            GantryExitCode::Undetermined,
+            "the guest reported no exit status".to_owned(),
+        ),
+        Err(err) => (
+            err.exit_code,
+            redact(err.message.as_bytes(), &secrets, false),
+        ),
+    };
+    let (guest_exit_code, signal) = match end {
+        Ok(End::Exited(code, signal)) => (code, signal),
+        _ => (None, None),
+    };
+    ExecResult {
+        exit_code,
+        guest_exit_code,
+        signal,
+        timed_out: exit_code == GantryExitCode::TimedOut,
+        truncated: output.truncated,
+        stdout,
+        stderr,
+        detail,
+    }
+}
+
+enum End {
+    Exited(Option<i32>, Option<i32>),
+    TimedOut,
+}
+
+#[derive(Default)]
+struct Output {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl Output {
+    async fn collect(
+        &mut self,
+        client: &GuestClient,
+        args: ExecRequest,
+        probe: &PauseProbe,
+    ) -> Result<End, DaemonError> {
+        let allowed = Duration::from_secs(args.timeout_secs).min(DAY);
+        let paused_before = probe.status().await.pause_total_ms;
+        // The guest clock runs on while Cede pauses the VM, so then only the host can time it.
+        let (guest_timeout, grace) = if probe.has_job() {
+            (DAY, Duration::ZERO)
+        } else {
+            (allowed, GUEST_TIMEOUT_GRACE)
+        };
+        let request = AgentRequest::ExecStart {
+            argv: args.argv,
+            cwd: args.cwd,
+            env: args.env,
+            secret_env: args.secret_env,
+            timeout_ms: u64::try_from(guest_timeout.as_millis()).unwrap_or(u64::MAX),
+            session: args.session,
+            max_output_bytes: self.limit as u64,
+        };
+        let started = Instant::now();
+        let (_, mut stream) = open(client, request).await?;
+        // There is no input. Failing to say so also ends the output below.
+        let _ = stream.input.close().await;
+        let mut deadline = started + allowed + grace;
+        loop {
+            let event = tokio::select! {
+                event = stream.output.recv() => event.map_err(|err| lost(&err))?,
+                () = sleep_until(deadline) => {
+                    let pause = probe.status().await;
+                    let paused_ms = pause.pause_total_ms.saturating_sub(paused_before);
+                    let extended = started + allowed + grace + Duration::from_millis(paused_ms);
+                    if pause.paused {
+                        deadline = Instant::now() + Duration::from_secs(1);
+                    } else if extended > Instant::now() {
+                        deadline = extended;
+                    } else {
+                        let _ = stream.input.cancel(CALL_TIMEOUT).await;
+                        self.truncated = true;
+                        return Ok(End::TimedOut);
+                    }
+                    continue;
+                }
+            };
+            match event {
+                StreamEvent::Data(frame) => {
+                    let room = self.limit - self.stdout.len() - self.stderr.len();
+                    let kept = &frame.payload[..frame.payload.len().min(room)];
+                    self.truncated |= kept.len() < frame.payload.len();
+                    if frame.kind == FrameKind::ExecStderr {
+                        self.stderr.extend_from_slice(kept);
+                    } else {
+                        self.stdout.extend_from_slice(kept);
+                    }
+                }
+                StreamEvent::Finished(AgentResponse::ExecExit {
+                    code,
+                    signal,
+                    timed_out,
+                    truncated,
+                    ..
+                }) => {
+                    self.truncated |= truncated;
+                    return Ok(if timed_out {
+                        End::TimedOut
+                    } else {
+                        End::Exited(code, signal)
+                    });
+                }
+                StreamEvent::Finished(AgentResponse::ErrorReply { message, .. }) => {
+                    return Err(DaemonError::undetermined(format!(
+                        "the guest reported no exit status: {message}"
+                    )));
+                }
+                _ => return Err(unexpected()),
+            }
+        }
+    }
+}
+
+fn redact(bytes: &[u8], secrets: &SecretEnv, truncated: bool) -> String {
+    let values: Vec<&str> = secrets.0.values().map(String::as_str).collect();
+    let mut text = sanitize_guest_output(&String::from_utf8_lossy(bytes), &values);
+    if truncated {
+        // The cut can leave the first part of a secret, which does not match the whole value.
+        let partial = values
+            .iter()
+            .flat_map(|value| value.char_indices().map(|(end, _)| &value[..end]))
+            .filter(|prefix| !prefix.is_empty() && text.ends_with(prefix))
+            .map(str::len)
+            .max();
+        text.truncate(text.len() - partial.unwrap_or(0));
+    }
+    text
+}
+
+/// Packs `host_dir` without `.git` and `.mcp.json` and unpacks it in the guest. Returns the size of
+/// the archive.
+pub(crate) async fn sync_in(
+    client: &GuestClient,
+    host_dir: &Path,
+    guest_dir: &str,
+) -> Result<usize, DaemonError> {
+    let source = host_dir.to_owned();
+    let archive = blocking(move || pack_workspace_tar(&source, WorkspaceOptions::default()))
+        .await
+        .map_err(|err| DaemonError::usage(format!("pack {}: {err}", host_dir.display())))?;
+    let request = AgentRequest::CopyInStart {
+        dest_path: guest_dir.to_owned(),
+        max_bytes: archive.len() as u64,
+    };
+    let (_, mut stream) = open(client, request).await?;
+    let mut rest = archive.as_slice();
+    while !rest.is_empty() {
+        // If the guest has ended the copy, its reason is the next event.
+        let Ok(sent) = stream.input.send(rest).await else {
+            break;
+        };
+        rest = &rest[sent..];
+    }
+    if rest.is_empty() {
+        let _ = stream.input.close().await;
+    }
+    match stream.output.recv().await.map_err(|err| lost(&err))? {
+        StreamEvent::Finished(AgentResponse::CopyDone {
+            bytes_transferred, ..
+        }) if bytes_transferred == archive.len() as u64 => Ok(archive.len()),
+        StreamEvent::Finished(AgentResponse::ErrorReply { message, .. }) => Err(
+            DaemonError::infra(format!("copy into guest {guest_dir}: {message}")),
+        ),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Copies `guest_dir` into the existing empty directory `host_dir`, without `.git` and `.mcp.json`.
+pub(crate) async fn sync_out(
+    client: &GuestClient,
+    guest_dir: &str,
+    host_dir: &Path,
+) -> Result<usize, DaemonError> {
+    let options = WorkspaceOptions::default();
+    let request = AgentRequest::CopyOutStart {
+        src_path: guest_dir.to_owned(),
+        max_bytes: options.max_bytes as u64,
+    };
+    let (_, stream) = open(client, request).await?;
+    let (archive, end) = receive(stream, options.max_bytes).await?;
+    match end {
+        StreamEvent::Finished(AgentResponse::CopyDone {
+            bytes_transferred, ..
+        }) if bytes_transferred == archive.len() as u64 => {}
+        StreamEvent::Finished(AgentResponse::ErrorReply { message, .. }) => {
+            return Err(DaemonError::infra(format!(
+                "copy out of guest {guest_dir}: {message}"
+            )));
+        }
+        _ => return Err(unexpected()),
+    }
+    let (len, dest) = (archive.len(), host_dir.to_owned());
+    blocking(move || extract_workspace_confined(&archive, &dest, WorkspaceOptions::default()))
+        .await
+        .map_err(|err| DaemonError::infra(format!("unpack {}: {err}", host_dir.display())))?;
+    Ok(len)
+}
+
+/// Compares two host directories and writes the diff to `output`. Returns its size.
+pub(crate) async fn write_diff(
+    baseline: &Path,
+    exported: &Path,
+    output: &Path,
+) -> Result<usize, DaemonError> {
+    let paths = [baseline, exported, output].map(Path::to_owned);
+    blocking(move || {
+        let [baseline, exported, output] = paths;
+        let diff = compute_host_diff(&baseline, &exported, WorkspaceOptions::default())?;
+        std::fs::write(output, &diff)?;
+        Ok(diff.len())
+    })
+    .await
+    .map_err(|err| DaemonError::infra(format!("diff against {}: {err}", baseline.display())))
+}
+
+pub(crate) struct GuestScreenshot {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub backend: String,
+}
+
+pub(crate) async fn screenshot(client: &GuestClient) -> Result<GuestScreenshot, DaemonError> {
+    let request = AgentRequest::ScreenshotRequest {
+        format: ScreenshotFormat::Png,
+    };
+    let (started, stream) = open(client, request).await?;
+    let AgentResponse::ScreenshotReply {
+        width,
+        height,
+        backend,
+        ..
+    } = started
+    else {
+        return Err(unexpected());
+    };
+    let (png, end) = receive(stream, MAX_PNG_BYTES).await?;
+    if !matches!(end, StreamEvent::Closed) || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(DaemonError::infra("the guest sent no complete PNG"));
+    }
+    Ok(GuestScreenshot {
+        png,
+        width,
+        height,
+        backend,
+    })
+}
+
+/// Reads a stream until the guest ends it. Fails if it sends more than `limit` bytes.
+async fn receive(
+    mut stream: ExecHandle,
+    limit: usize,
+) -> Result<(Vec<u8>, StreamEvent), DaemonError> {
+    let mut bytes = Vec::new();
+    loop {
+        match stream.output.recv().await.map_err(|err| lost(&err))? {
+            StreamEvent::Data(frame) if frame.payload.len() <= limit - bytes.len() => {
+                bytes.extend(frame.payload);
+            }
+            StreamEvent::Data(_) => {
+                return Err(DaemonError::infra(format!(
+                    "the guest sent more than {limit} bytes"
+                )));
+            }
+            end => return Ok((bytes, end)),
+        }
+    }
+}
+
+pub(crate) async fn gui_launch(
+    client: &GuestClient,
+    request: AgentRequest,
+    wait_ms: u64,
+) -> Result<(Option<u32>, DesktopState), DaemonError> {
+    // The agent answers after `wait_ms`, plus up to 10 seconds in its desktop helper.
+    let limit = Duration::from_millis(wait_ms).min(DAY) + CALL_TIMEOUT * 3;
+    match client
+        .call(request, limit)
+        .await
+        .map_err(|e| lost(&e))?
+        .body
+    {
+        AgentResponse::GuiLaunchReply {
+            pid,
+            launched: true,
+            desktop_state,
+            ..
+        } => Ok((pid, desktop_state)),
+        AgentResponse::GuiLaunchReply {
+            desktop_state,
+            detail,
+            ..
+        } => {
+            // Without a desktop the program never ran, so it is not at fault.
+            let exit_code = if desktop_state == DesktopState::DesktopReady {
+                GantryExitCode::GuestNonZero
+            } else {
+                GantryExitCode::InfraFailed
+            };
+            let detail = detail.unwrap_or_else(|| "no detail".to_owned());
+            Err(DaemonError::new(
+                exit_code,
+                format!("GUI launch failed with desktop {desktop_state:?}: {detail}"),
+            ))
+        }
+        AgentResponse::ErrorReply { message, .. } => {
+            Err(DaemonError::infra(format!("GUI launch: {message}")))
+        }
+        _ => Err(unexpected()),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    spawn_blocking(work).await.map_err(std::io::Error::other)?
 }

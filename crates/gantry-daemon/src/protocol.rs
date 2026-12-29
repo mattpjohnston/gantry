@@ -1,14 +1,17 @@
 //! `gantry.daemon/v1`: one JSON request and one JSON response per connection, each prefixed with its
-//! length as a big-endian `u32`.
+//! length as a big-endian `u32`. After `TcpForwardReady` the connection carries raw bytes.
 
+use std::collections::BTreeMap;
 use std::io;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use gantry_guest_protocol::{DesktopState, ExecSession, SecretEnv};
 use gantry_policy::AdmissionMode;
 use gantry_vm::{
     BootSpec, ClonePolicy, DisplaySpec, GantryExitCode, GantryReceipt, GuestOs, LeaseRecord,
-    NetworkSpec, VmError, VmRuntimeState,
+    NetworkSpec, RunSpec, ScreenshotCaptureMode, ScreenshotEvidence, VmError, VmRuntimeState,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -16,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 use crate::cede_pause::CedePauseStatus;
+use crate::guest::ExecResult;
 
 pub const SCHEMA_V1: &str = "gantry.daemon/v1";
 pub const MAX_MESSAGE_BYTES: u32 = 64 << 20;
@@ -30,6 +34,11 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
     Ping,
+    /// Runs a spec in a VM, then destroys the VM. If `idempotency_key` names a lease that is still
+    /// active, the steps run in that VM and it is left running.
+    Run {
+        spec: Box<RunSpec>,
+    },
     CreateLease {
         owner: String,
         idempotency_key: Option<String>,
@@ -55,6 +64,47 @@ pub enum DaemonRequest {
         lease_id: String,
         owner: Option<String>,
     },
+    SyncIn {
+        lease_id: String,
+        owner: String,
+        host_dir: PathBuf,
+        guest_dir: String,
+    },
+    SyncOut {
+        lease_id: String,
+        owner: String,
+        guest_dir: String,
+        /// Created if missing. Must be empty.
+        host_dir: PathBuf,
+    },
+    Diff {
+        lease_id: String,
+        owner: String,
+        baseline_dir: PathBuf,
+        guest_dir: String,
+        output_path: Option<PathBuf>,
+    },
+    Exec(ExecRequest),
+    GuiLaunch {
+        lease_id: String,
+        owner: String,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        secret_env: SecretEnv,
+        #[serde(default)]
+        wait_ms: u64,
+    },
+    Screenshot {
+        lease_id: String,
+        owner: String,
+        name: String,
+        #[serde(default)]
+        source: ScreenshotCaptureMode,
+        output_path: Option<PathBuf>,
+    },
     DestroyLease {
         lease_id: String,
         owner: String,
@@ -62,9 +112,42 @@ pub enum DaemonRequest {
         #[serde(default)]
         force: bool,
     },
+    /// Connects to `127.0.0.1:<guest_port>` in the guest.
+    TcpForward {
+        lease_id: String,
+        owner: String,
+        guest_port: NonZeroU16,
+    },
     /// Reaps expired leases now and retries unfinished teardowns.
     Reconcile,
     Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecRequest {
+    pub lease_id: String,
+    pub owner: String,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    /// Not secret: `Debug` prints these values.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secret_env: SecretEnv,
+    pub timeout_secs: u64,
+    #[serde(default = "headless")]
+    pub session: ExecSession,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+const fn headless() -> ExecSession {
+    ExecSession::Headless
+}
+
+pub(crate) const fn default_max_output_bytes() -> usize {
+    1 << 20
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +157,12 @@ pub enum DaemonResponse {
         schema: String,
         version: String,
         admission: AdmissionMode,
+    },
+    /// The run ended with `ok`, `guest_nonzero` or `timed_out`. Every other outcome is an `Error`.
+    RunFinished {
+        receipt: Box<GantryReceipt>,
+        /// Which step failed and why.
+        message: Option<String>,
     },
     LeaseCreated {
         lease: Box<LeaseRecord>,
@@ -89,9 +178,26 @@ pub enum DaemonResponse {
         vm_state: Option<VmRuntimeState>,
         cede_pause: CedePauseStatus,
     },
+    Synced {
+        archive_bytes: usize,
+    },
+    DiffReady {
+        diff_path: PathBuf,
+        diff_bytes: usize,
+    },
+    /// The command was sent to the guest. `exit_code` tells what became of it.
+    ExecFinished(ExecResult),
+    GuiLaunched {
+        pid: Option<u32>,
+        desktop_state: DesktopState,
+    },
+    ScreenshotSaved {
+        screenshot: ScreenshotEvidence,
+    },
     LeaseDestroyed {
         lease: Box<LeaseRecord>,
     },
+    TcpForwardReady,
     Reconciled {
         released: Vec<String>,
         /// Teardown failed. These leases stay `destroying` and are retried.

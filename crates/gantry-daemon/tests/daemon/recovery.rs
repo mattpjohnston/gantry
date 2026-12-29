@@ -8,12 +8,14 @@ use std::sync::atomic::Ordering;
 use gantry_daemon::{Backends, DaemonConfig, DaemonRequest, DaemonResponse, LeaseManager};
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
-    CloudHypervisorBackend, LaunchMode, LeaseRecord, LeaseState, LeaseStore, QemuDesktopBackend,
-    pid_matches_live_process,
+    CloudHypervisorBackend, GantryExitCode, LaunchMode, LeaseRecord, LeaseState, LeaseStore,
+    QemuDesktopBackend, pid_matches_live_process,
 };
 use serde_json::json;
 
-use crate::support::{FakeGuest, Host, OWNER, TestResult, boot_spec, eventually, install};
+use crate::support::{
+    FakeGuest, Host, OWNER, TestResult, boot_spec, eventually, install, sh, spec,
+};
 
 fn is_running(lease: &LeaseRecord) -> bool {
     lease
@@ -28,6 +30,32 @@ async fn kill(lease: &LeaseRecord) -> TestResult {
         .status()?;
     assert!(killed.success());
     eventually("the VMM is dead", || Ok(!is_running(lease))).await
+}
+
+#[tokio::test]
+async fn a_ready_vm_survives_a_daemon_restart() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    let host = host.restart().await?;
+    assert_eq!(host.shell(&lease, "echo hi").await?.stdout, "hi\n");
+    assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 0);
+    assert_eq!(host.stored(&lease.lease_id)?.pid, lease.pid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_reuses_a_lease_that_an_earlier_daemon_created() -> TestResult {
+    let host = Host::start().await?;
+    let key = json!({"idempotency_key": "k"});
+    let (lease, _) = host.create(key.clone()).await?;
+    let host = host.restart().await?;
+    let (receipt, _) = host.run(spec(json!([sh("echo hi")]), key)).await?;
+    assert_eq!(receipt.lease_id, lease.lease_id);
+    assert_eq!(receipt.guest_reported.stdout_tail.as_deref(), Some("hi\n"));
+    // The run did not create the VM, so it leaves it running.
+    assert!(!receipt.host_observed.destroyed && is_running(&lease));
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Ready);
+    Ok(())
 }
 
 #[tokio::test]
@@ -47,6 +75,24 @@ async fn a_dead_vm_is_released_only_once_its_teardown_succeeds() -> TestResult {
     let host = host.restart().await?;
     assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
     assert!(!lease.runtime_dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_vm_of_an_interrupted_run_is_destroyed_on_restart() -> TestResult {
+    let host = Host::start().await?;
+    let client = host.client.clone();
+    let request = json!({"type": "run", "spec": spec(json!([sh("sleep 30")]), json!({}))});
+    let request = serde_json::from_value(request)?;
+    let run = tokio::spawn(async move { client.request(&request).await });
+    let lease = host.wait_for_state(LeaseState::Running).await?;
+    assert!(is_running(&lease));
+    let host = host.restart().await?;
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
+    assert!(!is_running(&lease));
+    // The caller cannot tell what became of its run.
+    let err = run.await?.err().ok_or("the run survived")?;
+    assert_eq!(err.exit_code, GantryExitCode::Undetermined);
     Ok(())
 }
 

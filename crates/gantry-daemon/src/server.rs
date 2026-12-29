@@ -1,18 +1,24 @@
 //! The Unix socket of the daemon.
 
 use std::fs::{self, DirBuilder, Permissions};
+use std::future::pending;
 use std::io;
+use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gantry_guest_protocol::{AgentRequest, ExecHandle, StreamEvent};
 use gantry_vm::GantryExitCode;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
-use crate::manager::LeaseManager;
+use crate::guest;
+use crate::manager::{LeaseManager, Slot};
 use crate::protocol::{DaemonError, DaemonRequest, DaemonResponse, read_message, write_message};
 
 /// How long a caller may take to start its request.
@@ -20,6 +26,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
 /// How long interrupted runs may take to destroy their VMs. A teardown can take about a minute.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(75);
+/// How often a TCP forward that carried data restarts the idle timer of its lease.
+const KEEPALIVE: Duration = Duration::from_secs(5);
+
 fn own_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
@@ -115,6 +124,23 @@ async fn reap(manager: Arc<LeaseManager>) {
 
 async fn serve(manager: Arc<LeaseManager>, mut stream: UnixStream) {
     let response = match read_request(&mut stream).await {
+        Ok(DaemonRequest::TcpForward {
+            lease_id,
+            owner,
+            guest_port,
+        }) => match manager.open_forward(&lease_id, &owner, guest_port).await {
+            Ok((slot, guest)) => {
+                if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
+                    .await
+                    .is_ok()
+                {
+                    // The caller sees the connection close, whatever the reason.
+                    let _ = relay(&manager, &lease_id, &slot, guest, stream).await;
+                }
+                return;
+            }
+            Err(err) => DaemonResponse::Error(err),
+        },
         Ok(request) => manager.handle(request).await,
         Err(err) => DaemonResponse::Error(err),
     };
@@ -135,4 +161,76 @@ async fn read_request(stream: &mut UnixStream) -> Result<DaemonRequest, DaemonEr
     read_message(stream, Some(REQUEST_TIMEOUT))
         .await
         .map_err(|err| DaemonError::usage(format!("invalid request: {err}")))
+}
+
+impl LeaseManager {
+    /// Opens a stream to a guest port. Other operations can use the lease while it is open.
+    async fn open_forward(
+        &self,
+        lease_id: &str,
+        owner: &str,
+        port: NonZeroU16,
+    ) -> Result<(Arc<Slot>, ExecHandle), DaemonError> {
+        let (held, client) = self.acquire(lease_id, owner).await?;
+        let opened = guest::open(&client, AgentRequest::TcpForwardStart { port });
+        let (_, stream) = self.bounded(&held, opened).await?;
+        Ok((held.slot, stream))
+    }
+}
+
+/// Copies bytes both ways until the guest closes the stream, the caller is gone, or the lease ends.
+async fn relay(
+    manager: &LeaseManager,
+    lease_id: &str,
+    slot: &Slot,
+    guest: ExecHandle,
+    stream: UnixStream,
+) -> io::Result<()> {
+    let ExecHandle {
+        mut output,
+        mut input,
+    } = guest;
+    let (mut from_caller, mut to_caller) = stream.into_split();
+    let active = AtomicBool::new(false);
+    let upload = async {
+        let mut buffer = vec![0; 16 * 1024];
+        loop {
+            let len = from_caller.read(&mut buffer).await?;
+            let mut rest = &buffer[..len];
+            while !rest.is_empty() {
+                let Ok(sent) = input.send(rest).await else {
+                    // The guest has closed the stream. Deliver what it sent before that.
+                    return pending().await;
+                };
+                rest = &rest[sent..];
+            }
+            if len == 0 {
+                let _ = input.close().await;
+                return pending().await;
+            }
+            active.store(true, Ordering::Relaxed);
+        }
+    };
+    let download = async {
+        while let Ok(StreamEvent::Data(frame)) = output.recv().await {
+            to_caller.write_all(&frame.payload).await?;
+            active.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+    let keep_alive = async {
+        loop {
+            sleep(KEEPALIVE).await;
+            if active.swap(false, Ordering::Relaxed) {
+                let _ = manager.renew(lease_id);
+            }
+        }
+    };
+    tokio::select! {
+        result = upload => result,
+        result = download => result,
+        () = keep_alive => Ok(()),
+        () = slot.stop.wait() => Ok(()),
+        () = manager.shutdown.wait() => Ok(()),
+    }
 }

@@ -13,13 +13,20 @@ use gantry_daemon::{
     Backends, DaemonClient, DaemonConfig, DaemonError, DaemonRequest, DaemonResponse, DaemonServer,
     GuestConnector, LeaseManager,
 };
+use gantry_guest_agent::session_broker::{
+    BootToken, Desktop, DesktopReply, SessionBroker, serve_helper,
+};
 use gantry_guest_agent::{AgentServer, ShutdownHook};
-use gantry_guest_protocol::{AsyncIo, DuplexTransport, GuestTransport, ProtocolError};
+use gantry_guest_protocol::{
+    AgentRequest, AgentResponse, AsyncIo, DesktopState, DuplexTransport, GuestTransport,
+    ProtocolError,
+};
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
-    AdmissionWrapper, BootSpec, GuestOs, HostReadiness, LaunchMode, LeaseRecord, LeaseStore,
-    QemuDesktopBackend, VmBackend, VmError, VmExitStatus, VmHandle, VmRuntimeState, VmSpec,
-    pid_matches_live_process, probe_host_readiness, read_linux_pid_start_ticks,
+    AdmissionWrapper, BootSpec, GantryReceipt, GuestOs, HostReadiness, LaunchMode, LeaseRecord,
+    LeaseState, LeaseStore, QemuDesktopBackend, RunSpec, VmBackend, VmError, VmExitStatus,
+    VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process, probe_host_readiness,
+    read_linux_pid_start_ticks,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -173,16 +180,74 @@ impl ShutdownHook for IgnoreShutdown {
     }
 }
 
+/// A desktop that is ready and shows one PNG larger than a stream window.
+struct ReadyDesktop;
+
+#[async_trait]
+impl Desktop for ReadyDesktop {
+    fn probe(&self) -> DesktopState {
+        DesktopState::DesktopReady
+    }
+
+    async fn handle(&self, _: AgentRequest) -> DesktopReply {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(100_000, 7);
+        DesktopReply {
+            body: AgentResponse::ScreenshotReply {
+                stream_id: 0,
+                width: 640,
+                height: 480,
+                backend: "dxgi".to_owned(),
+                desktop_state: DesktopState::DesktopReady,
+            },
+            png,
+        }
+    }
+}
+
 /// Connects to the real guest agent, which runs in this process.
 #[derive(Default)]
 pub(crate) struct FakeGuest {
+    broker: Option<SessionBroker>,
     sessions: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) connections: AtomicUsize,
     /// The agent does not answer, as if the guest had not booted.
     pub(crate) offline: AtomicBool,
 }
 
-impl FakeGuest {}
+impl FakeGuest {
+    pub(crate) async fn with_desktop() -> TestResult<Self> {
+        let (broker, token) = (SessionBroker::new(), BootToken::generate()?);
+        broker.service_ready();
+        let (service, helper) = tokio::io::duplex(64 * 1024);
+        let (server, encoded) = (broker.clone(), token.encode());
+        tokio::spawn(async move { server.serve(service, &token).await });
+        let token = BootToken::parse(encoded.as_bytes())?;
+        tokio::spawn(async move { serve_helper(helper, &token, ReadyDesktop).await });
+        eventually("desktop is ready", || {
+            Ok(broker.state() == DesktopState::DesktopReady)
+        })
+        .await?;
+        Ok(Self {
+            broker: Some(broker),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn lock_desktop(&self) {
+        if let Some(broker) = &self.broker {
+            broker.set_locked(true);
+        }
+    }
+
+    /// Cuts every connection, as if the guest had crashed.
+    pub(crate) fn crash(&self) {
+        self.offline.store(true, Ordering::Relaxed);
+        for session in lock(&self.sessions).drain(..) {
+            session.abort();
+        }
+    }
+}
 
 #[async_trait]
 impl GuestConnector for FakeGuest {
@@ -192,7 +257,10 @@ impl GuestConnector for FakeGuest {
         }
         self.connections.fetch_add(1, Ordering::Relaxed);
         let (transport, guest) = DuplexTransport::pair(64 * 1024);
-        let server = AgentServer::new(IgnoreShutdown);
+        let mut server = AgentServer::new(IgnoreShutdown);
+        if let Some(broker) = &self.broker {
+            server = server.with_desktop(broker.clone());
+        }
         let session = tokio::spawn(async move {
             let _ = server.serve(guest).await;
         });
@@ -233,6 +301,7 @@ impl Host {
         };
         config.cede_bin = dir.path().join("no-cede-here");
         config.ready_timeout = Duration::from_secs(2);
+        config.guest_workspace = Some(path_str(&dir.path().join("guest/workspace"))?);
         configure(&mut config);
         Self::serve(dir, config, Arc::default(), Arc::new(guest)).await
     }
@@ -277,6 +346,12 @@ impl Host {
         Self::serve(self.dir, self.config, self.backend, self.guest).await
     }
 
+    /// Asks the daemon to shut down and waits until it has.
+    pub(crate) async fn stop(self) -> TestResult {
+        self.request(json!({"type": "shutdown"})).await?;
+        Ok(tokio::time::timeout(Duration::from_secs(10), self.server).await??)
+    }
+
     /// Sends a request as a CLI would write it.
     pub(crate) async fn request(&self, request: Value) -> TestResult<DaemonResponse> {
         Ok(self
@@ -294,6 +369,15 @@ impl Host {
         }
     }
 
+    pub(crate) async fn run(&self, spec: Value) -> TestResult<(GantryReceipt, String)> {
+        match self.request(json!({"type": "run", "spec": spec})).await? {
+            DaemonResponse::RunFinished { receipt, message } => {
+                Ok((*receipt, message.unwrap_or_default()))
+            }
+            other => Err(format!("unexpected response: {other:?}").into()),
+        }
+    }
+
     pub(crate) async fn create(&self, changes: Value) -> TestResult<(LeaseRecord, bool)> {
         let lease = json!({
             "type": "create_lease", "owner": OWNER, "os": "linux", "boot": boot(),
@@ -305,10 +389,40 @@ impl Host {
         }
     }
 
+    /// Runs a shell command in the guest of a lease.
+    pub(crate) async fn shell(&self, lease: &LeaseRecord, script: &str) -> TestResult<ExecResult> {
+        match self.request(exec(lease, script, json!({}))).await? {
+            DaemonResponse::ExecFinished(result) => Ok(result),
+            other => Err(format!("unexpected response: {other:?}").into()),
+        }
+    }
+
+    pub(crate) async fn reconcile(&self) -> TestResult<(Vec<String>, Vec<String>)> {
+        match self.request(json!({"type": "reconcile"})).await? {
+            DaemonResponse::Reconciled { released, pending } => Ok((released, pending)),
+            other => Err(format!("unexpected response: {other:?}").into()),
+        }
+    }
+
     /// Reads a lease from disk, without asking the daemon.
     pub(crate) fn stored(&self, lease_id: &str) -> TestResult<LeaseRecord> {
         let store = LeaseStore::open(&self.config.state_dir)?;
         Ok(store.get(lease_id)?.ok_or("lease not found")?)
+    }
+
+    pub(crate) fn only_lease(&self) -> TestResult<LeaseRecord> {
+        let leases = LeaseStore::open(&self.config.state_dir)?.list(None)?;
+        assert_eq!(leases.len(), 1, "{leases:?}");
+        Ok(leases.into_iter().next().ok_or("no lease")?)
+    }
+
+    pub(crate) async fn wait_for_state(&self, state: LeaseState) -> TestResult<LeaseRecord> {
+        eventually("lease state", || {
+            let leases = LeaseStore::open(&self.config.state_dir)?.list(None)?;
+            Ok(leases.iter().any(|lease| lease.state == state))
+        })
+        .await?;
+        self.only_lease()
     }
 
     pub(crate) fn path(&self, name: &str) -> PathBuf {
@@ -316,9 +430,32 @@ impl Host {
     }
 }
 
+pub(crate) use gantry_daemon::ExecResult;
+
 pub(crate) fn boot() -> Value {
     json!({"kind": "linux-direct", "kernel_path": "/k", "initramfs_path": null,
            "base_rootfs_path": "/r"})
+}
+
+pub(crate) fn spec(steps: Value, changes: Value) -> Value {
+    let mut spec = json!({
+        "schema": RunSpec::SCHEMA_V1, "owner": OWNER, "os": "linux", "boot": boot(),
+        "vcpus": 1, "memory_mib": 64,
+    });
+    spec["steps"] = steps;
+    merge(spec, changes)
+}
+
+pub(crate) fn sh(script: &str) -> Value {
+    json!({"kind": "exec", "argv": ["/bin/sh", "-c", script], "timeout_secs": 30})
+}
+
+pub(crate) fn exec(lease: &LeaseRecord, script: &str, changes: Value) -> Value {
+    let request = json!({
+        "type": "exec", "lease_id": lease.lease_id, "owner": lease.owner,
+        "argv": ["/bin/sh", "-c", script], "timeout_secs": 30,
+    });
+    merge(request, changes)
 }
 
 pub(crate) fn merge(mut value: Value, changes: Value) -> Value {
@@ -326,6 +463,10 @@ pub(crate) fn merge(mut value: Value, changes: Value) -> Value {
         value.extend(changes);
     }
     value
+}
+
+pub(crate) fn path_str(path: &Path) -> TestResult<String> {
+    Ok(path.to_str().ok_or("path is not UTF-8")?.to_owned())
 }
 
 pub(crate) fn boot_spec(dir: &Path) -> BootSpec {

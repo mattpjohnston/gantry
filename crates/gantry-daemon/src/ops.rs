@@ -1,11 +1,22 @@
 //! Dispatch of `gantry.daemon/v1` requests, and operations on a lease that is already running.
 
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gantry_vm::{LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, check_owner_permission};
+use gantry_guest_protocol::{AgentRequest, GuestClient};
+use gantry_vm::{
+    GantryExitCode, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence,
+    ScreenshotSource, check_owner_permission, now_epoch_secs,
+};
+use uuid::Uuid;
 
-use crate::manager::LeaseManager;
+use crate::guest;
+use crate::manager::{Held, LeaseManager};
 use crate::protocol::{DaemonError, DaemonRequest, DaemonResponse, SCHEMA_V1};
+use crate::run::artifact_dir;
+use crate::templates::is_safe_name;
 
 impl LeaseManager {
     /// Serves one request. Do not drop the future early, because it may have to destroy a VM.
@@ -26,6 +37,7 @@ impl LeaseManager {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 admission: self.config.admission,
             },
+            DaemonRequest::Run { spec } => self.run(&spec).await?,
             DaemonRequest::CreateLease {
                 owner,
                 idempotency_key,
@@ -78,6 +90,107 @@ impl LeaseManager {
                 }
                 self.inspect(lease).await
             }
+            DaemonRequest::SyncIn {
+                lease_id,
+                owner,
+                host_dir,
+                guest_dir,
+            } => {
+                absolute(&host_dir)?;
+                let (held, client) = self.acquire(&lease_id, &owner).await?;
+                let work = guest::sync_in(&client, &host_dir, &guest_dir);
+                let archive_bytes = self.bounded(&held, work).await?;
+                DaemonResponse::Synced { archive_bytes }
+            }
+            DaemonRequest::SyncOut {
+                lease_id,
+                owner,
+                guest_dir,
+                host_dir,
+            } => {
+                absolute(&host_dir)?;
+                empty_dir(&host_dir)?;
+                let (held, client) = self.acquire(&lease_id, &owner).await?;
+                fs::create_dir_all(&host_dir)?;
+                let work = guest::sync_out(&client, &guest_dir, &host_dir);
+                let archive_bytes = self.bounded(&held, work).await?;
+                DaemonResponse::Synced { archive_bytes }
+            }
+            DaemonRequest::Diff {
+                lease_id,
+                owner,
+                baseline_dir,
+                guest_dir,
+                output_path,
+            } => {
+                absolute(&baseline_dir)?;
+                output_path.as_deref().map_or(Ok(()), absolute)?;
+                let (held, client) = self.acquire(&lease_id, &owner).await?;
+                let artifacts = artifact_dir(&held)?;
+                let diff_path = output_path.unwrap_or_else(|| artifacts.join("workspace.diff"));
+                let export = artifacts.join(format!(".export-{}", Uuid::new_v4()));
+                fs::create_dir(&export)?;
+                let work = async {
+                    guest::sync_out(&client, &guest_dir, &export).await?;
+                    guest::write_diff(&baseline_dir, &export, &diff_path).await
+                };
+                let diff_bytes = self.bounded(&held, work).await;
+                fs::remove_dir_all(&export)?;
+                DaemonResponse::DiffReady {
+                    diff_path,
+                    diff_bytes: diff_bytes?,
+                }
+            }
+            DaemonRequest::Exec(request) => {
+                program(&request.argv)?;
+                if request.timeout_secs == 0 {
+                    return Err(DaemonError::usage("timeout_secs must be positive"));
+                }
+                let (held, client) = self.acquire(&request.lease_id, &request.owner).await?;
+                let probe = self.probe(&held.lease);
+                let work = async { Ok(guest::exec(&client, request, &probe).await) };
+                DaemonResponse::ExecFinished(self.bounded(&held, work).await?)
+            }
+            DaemonRequest::GuiLaunch {
+                lease_id,
+                owner,
+                argv,
+                cwd,
+                env,
+                secret_env,
+                wait_ms,
+            } => {
+                program(&argv)?;
+                let (held, client) = self.acquire(&lease_id, &owner).await?;
+                let request = AgentRequest::GuiLaunch {
+                    argv,
+                    cwd,
+                    env,
+                    secret_env,
+                    wait_ms,
+                };
+                let work = guest::gui_launch(&client, request, wait_ms);
+                let (pid, desktop_state) = self.bounded(&held, work).await?;
+                DaemonResponse::GuiLaunched { pid, desktop_state }
+            }
+            DaemonRequest::Screenshot {
+                lease_id,
+                owner,
+                name,
+                source,
+                output_path,
+            } => {
+                output_path.as_deref().map_or(Ok(()), absolute)?;
+                if !is_safe_name(&name) {
+                    return Err(DaemonError::usage(format!(
+                        "invalid screenshot name {name:?}"
+                    )));
+                }
+                let (held, client) = self.acquire(&lease_id, &owner).await?;
+                let work = self.screenshot(&held, &client, &name, source, output_path);
+                let screenshot = self.bounded(&held, work).await?;
+                DaemonResponse::ScreenshotSaved { screenshot }
+            }
             DaemonRequest::DestroyLease {
                 lease_id,
                 owner,
@@ -92,6 +205,9 @@ impl LeaseManager {
                 DaemonResponse::LeaseDestroyed {
                     lease: Box::new(held.lease),
                 }
+            }
+            DaemonRequest::TcpForward { .. } => {
+                return Err(DaemonError::usage("tcp_forward needs a socket connection"));
             }
             DaemonRequest::Reconcile => {
                 let (released, pending) = self.sweep().await?;
@@ -137,4 +253,86 @@ impl LeaseManager {
             cede_pause,
         }
     }
+
+    /// Saves a screenshot. `Auto` asks the guest first, and uses the host's view of the display if
+    /// the guest cannot capture its desktop.
+    pub(crate) async fn screenshot(
+        &self,
+        held: &Held,
+        client: &GuestClient,
+        name: &str,
+        mode: ScreenshotCaptureMode,
+        output_path: Option<PathBuf>,
+    ) -> Result<ScreenshotEvidence, DaemonError> {
+        let artifacts = artifact_dir(held)?;
+        let save_as = |extension| {
+            let default = || artifacts.join(format!("{name}.{extension}"));
+            output_path.clone().unwrap_or_else(default)
+        };
+        let mut guest_error = None;
+        if mode != ScreenshotCaptureMode::Host {
+            match guest::screenshot(client).await {
+                Ok(shot) => {
+                    let path = save_as("png");
+                    fs::write(&path, &shot.png)?;
+                    return Ok(ScreenshotEvidence {
+                        path,
+                        source: match shot.backend.as_str() {
+                            "dxgi" => ScreenshotSource::GuestDxgi,
+                            "wgc" => ScreenshotSource::GuestWgc,
+                            _ => ScreenshotSource::GuestOther,
+                        },
+                        captured_at_epoch_s: now_epoch_secs(),
+                        width: Some(shot.width),
+                        height: Some(shot.height),
+                    });
+                }
+                Err(err) if mode == ScreenshotCaptureMode::Guest => return Err(err),
+                Err(err) => guest_error = Some(err),
+            }
+        }
+        // QEMU writes PPM.
+        let path = save_as("ppm");
+        let backend = self.backend(&held.lease.backend)?;
+        if let Err(err) = backend.screenshot(&held.handle(), &path).await {
+            let guest = guest_error.map_or_else(String::new, |err| format!("; guest: {err}"));
+            return Err(DaemonError::infra(format!("host screenshot: {err}{guest}")));
+        }
+        Ok(ScreenshotEvidence {
+            path,
+            source: ScreenshotSource::HostQmp,
+            captured_at_epoch_s: now_epoch_secs(),
+            width: None,
+            height: None,
+        })
+    }
+}
+
+fn program(argv: &[String]) -> Result<(), DaemonError> {
+    if argv.first().is_none_or(String::is_empty) {
+        return Err(DaemonError::usage("argv must start with a program"));
+    }
+    Ok(())
+}
+
+pub(crate) fn absolute(path: &Path) -> Result<(), DaemonError> {
+    if path.is_absolute() {
+        return Ok(());
+    }
+    let path = path.display();
+    Err(DaemonError::usage(format!(
+        "host path {path} must be absolute"
+    )))
+}
+
+/// Fails unless `dir` is missing or an empty directory. Exported files never replace others.
+pub(crate) fn empty_dir(dir: &Path) -> Result<(), DaemonError> {
+    let problem = match fs::read_dir(dir).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => return Ok(()),
+        Ok(false) => "it is not empty".to_owned(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => err.to_string(),
+    };
+    let message = format!("cannot export to {}: {problem}", dir.display());
+    Err(DaemonError::new(GantryExitCode::Usage, message))
 }

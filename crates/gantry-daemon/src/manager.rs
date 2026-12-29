@@ -1,7 +1,7 @@
 //! Lease lifecycle: admission, boot, reuse, expiry and proven teardown.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,7 +14,7 @@ use gantry_policy::{AdmissionMode, PolitenessConfig, evaluate_capacity, sample_l
 use gantry_vm::{
     AdmissionWrapper, BootSpec, CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestWorkload,
     LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec, VmBackend, VmError,
-    VmHandle, VmRuntimeState, VmSpec, now_epoch_secs, remove_dir_if_exists,
+    VmHandle, VmRuntimeState, VmSpec, check_owner_permission, now_epoch_secs, remove_dir_if_exists,
 };
 use serde::Deserialize;
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -33,6 +33,9 @@ const VMM_OVERHEAD_MIB: u32 = 512;
 const CEDE_DEFERRED: i32 = 75;
 /// How long a guest may take to power off before its disk is kept.
 const POWER_OFF_GRACE: Duration = Duration::from_secs(10);
+/// How long a guest that was ready before may take to answer a new connection.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -47,6 +50,8 @@ pub struct DaemonConfig {
     pub max_slots: u32,
     /// How long a VM may take from launch until its guest agent answers.
     pub ready_timeout: Duration,
+    /// Guest directory for `workspace_in` and `workspace_out`. The default depends on the OS.
+    pub guest_workspace: Option<String>,
 }
 
 impl DaemonConfig {
@@ -62,6 +67,7 @@ impl DaemonConfig {
             politeness: PolitenessConfig::default(),
             max_slots: 4,
             ready_timeout: Duration::from_secs(300),
+            guest_workspace: None,
         }
     }
 }
@@ -173,7 +179,11 @@ impl LeaseManager {
         private_dir(&config.state_dir)?;
         let state_lock = File::create(config.state_dir.join("gantryd.lock"))?;
         state_lock.try_lock().map_err(|err| {
-            DaemonError::infra(format!("lock {}: {err}", config.state_dir.display()))
+            let problem = match err {
+                TryLockError::WouldBlock => "another gantryd is using it".to_owned(),
+                TryLockError::Error(err) => err.to_string(),
+            };
+            DaemonError::infra(format!("lock {}: {problem}", config.state_dir.display()))
         })?;
         let store = LeaseStore::open(&config.state_dir)?;
         store.reconcile_on_startup(now_epoch_secs())?;
@@ -257,6 +267,40 @@ impl LeaseManager {
         let vm = Arc::clone(&slot.vm).lock_owned().await;
         let lease = self.lease(lease_id)?;
         Ok(Held { slot, vm, lease })
+    }
+
+    /// Holds a ready lease for an operation by `owner` and connects to its guest.
+    pub(crate) async fn acquire(
+        &self,
+        lease_id: &str,
+        owner: &str,
+    ) -> Result<(Held, GuestClient), DaemonError> {
+        check_owner_permission(&self.lease(lease_id)?, owner)?;
+        let mut held = self.hold(lease_id).await?;
+        let client = self.connect(&mut held).await?;
+        Ok((held, client))
+    }
+
+    /// Restarts the idle timer of a ready lease and returns a client that the guest answers.
+    pub(crate) async fn connect(&self, held: &mut Held) -> Result<GuestClient, DaemonError> {
+        let lease_id = held.lease.lease_id.clone();
+        let state = held.lease.state;
+        if state != LeaseState::Ready || now_epoch_secs() >= held.lease.hard_deadline_epoch_s {
+            return Err(DaemonError::usage(format!(
+                "lease `{lease_id}` is {state:?} or expired and cannot be used"
+            )));
+        }
+        held.lease = self.renew(&lease_id)?;
+        if let Some(client) = held.vm.client.clone()
+            && let Ok(_) = client.call(AgentRequest::Ping, guest::CALL_TIMEOUT).await
+        {
+            return Ok(client);
+        }
+        let ready = self.wait_ready(held, RECONNECT_TIMEOUT);
+        let (client, desktop) = self.bounded(held, ready).await?;
+        held.vm.client = Some(client.clone());
+        held.vm.desktop = Some(desktop);
+        Ok(client)
     }
 
     /// Runs `work` until it ends, the lease is to be destroyed or reaches its hard TTL, or the daemon

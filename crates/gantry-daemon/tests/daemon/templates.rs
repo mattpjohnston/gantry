@@ -3,10 +3,10 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use gantry_daemon::load_template;
-use gantry_vm::{BootSpec, GuestOs};
+use gantry_vm::{BootSpec, GantryExitCode, GuestOs};
 use serde_json::{Value, json};
 
-use crate::support::{TestResult, merge};
+use crate::support::{Host, TestResult, merge, sh, spec};
 
 const OVMF: &str = "/ovmf.fd";
 
@@ -132,5 +132,22 @@ fn templates_cannot_reach_outside_their_directory() -> TestResult {
     ] {
         assert!(load(name).is_err(), "accepted {name:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_records_the_digest_of_its_template() -> TestResult {
+    let host = Host::start().await?;
+    linux(&host.config.templates_dir.join("base"))?;
+    let named = json!({"boot": null, "template": "base"});
+    let (receipt, _) = host.run(spec(json!([sh("true")]), named.clone())).await?;
+    let digest = receipt.host_observed.image_digest.ok_or("no digest")?;
+    assert!(digest.starts_with("initrd.img=sha256:cccc"), "{digest}");
+
+    let windows = spec(json!([sh("true")]), merge(named, json!({"os": "windows"})));
+    let err = host
+        .refused(json!({"type": "run", "spec": windows}))
+        .await?;
+    assert_eq!(err.exit_code, GantryExitCode::Usage);
     Ok(())
 }

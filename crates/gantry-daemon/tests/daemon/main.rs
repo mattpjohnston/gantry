@@ -4,6 +4,7 @@
 
 mod leases;
 mod recovery;
+mod runs;
 mod socket;
 mod support;
 mod templates;

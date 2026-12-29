@@ -1,5 +1,6 @@
 //! Client side of `gantry.daemon/v1`.
 
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use tokio::net::UnixStream;
@@ -23,6 +24,24 @@ impl DaemonClient {
     /// [`DaemonResponse::Error`] as `Err`.
     pub async fn request(&self, request: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
         self.exchange(request).await.map(|(response, _)| response)
+    }
+
+    /// Returns a connection that carries raw bytes to and from a TCP port in the guest.
+    pub async fn tcp_forward(
+        &self,
+        lease_id: &str,
+        owner: &str,
+        guest_port: NonZeroU16,
+    ) -> Result<UnixStream, DaemonError> {
+        let request = DaemonRequest::TcpForward {
+            lease_id: lease_id.to_owned(),
+            owner: owner.to_owned(),
+            guest_port,
+        };
+        match self.exchange(&request).await? {
+            (DaemonResponse::TcpForwardReady, stream) => Ok(stream),
+            _ => Err(DaemonError::infra("unexpected response from gantryd")),
+        }
     }
 
     async fn exchange(

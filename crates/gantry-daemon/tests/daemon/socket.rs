@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::process::Command;
 
-use crate::support::{Host, TestResult, eventually};
+use crate::support::{Host, TestResult, eventually, sh, spec};
 
 #[tokio::test]
 async fn the_socket_is_private_and_belongs_to_one_daemon() -> TestResult {
@@ -29,7 +29,12 @@ async fn the_socket_is_private_and_belongs_to_one_daemon() -> TestResult {
 
     let (dir, config) = (Arc::clone(&host.dir), host.config.clone());
     let (backend, guest) = (Arc::clone(&host.backend), Arc::clone(&host.guest));
-    assert!(Host::serve(dir, config, backend, guest).await.is_err());
+    let second = Host::serve(dir, config, backend, guest).await;
+    let message = second
+        .err()
+        .ok_or("two daemons share a state directory")?
+        .to_string();
+    assert!(message.contains("another gantryd"), "{message}");
     assert!(matches!(
         host.request(json!({"type": "ping"})).await?,
         DaemonResponse::Pong { .. }
@@ -82,6 +87,26 @@ async fn malformed_requests_get_a_usage_error() -> TestResult {
         host.refused(traversal).await?.exit_code,
         GantryExitCode::Usage
     );
+    Ok(())
+}
+
+#[test]
+fn debug_output_of_requests_has_no_secret_values() -> TestResult {
+    let secret = json!({"KEY": "hunter2"});
+    let on_lease = |kind: &str| json!({"type": kind, "lease_id": "l", "owner": "o", "argv": ["x"], "secret_env": secret});
+    let mut exec = on_lease("exec");
+    exec["timeout_secs"] = json!(1);
+    let run = json!({"type": "run", "spec": spec(json!([sh("x")]), json!({"secret_env": secret}))});
+    for request in [exec, on_lease("gui_launch"), run] {
+        let parsed: DaemonRequest = serde_json::from_value(request)?;
+        let debug = format!("{parsed:?}");
+        assert!(
+            debug.contains("KEY") && !debug.contains("hunter2"),
+            "{debug}"
+        );
+        // It is still sent.
+        assert!(serde_json::to_string(&parsed)?.contains("hunter2"));
+    }
     Ok(())
 }
 
