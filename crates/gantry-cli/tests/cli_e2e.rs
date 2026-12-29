@@ -269,8 +269,8 @@ fn probe_scaleset_refuses_a_secret_target_before_it_connects() -> TestResult {
     Ok(())
 }
 
-/// Answers every request with HTTP 400 and this body, until the test process ends.
-fn refuse_requests(server: TcpListener, body: &'static str) {
+/// Answers every request with the given HTTP status line and body, until the test process ends.
+fn respond_with(server: TcpListener, status_line: &'static str, body: String) {
     thread::spawn(move || -> io::Result<()> {
         loop {
             let (mut stream, _) = server.accept()?;
@@ -282,7 +282,7 @@ fn refuse_requests(server: TcpListener, body: &'static str) {
             {}
             write!(
                 stream,
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )?;
         }
@@ -290,28 +290,39 @@ fn refuse_requests(server: TcpListener, body: &'static str) {
 }
 
 #[test]
-fn probe_scaleset_scrubs_urls_that_a_server_echoes() -> TestResult {
-    for (body, shown) in [
-        (
-            "HTTP://user:PASS_CANARY@127.0.0.1/bad?key=val)QUERY_CANARY#FRAG_CANARY",
-            "HTTP://127.0.0.1/bad",
-        ),
-        (
-            r#"{"message":"no 'https://CANARY@a.example/x#CANARY', see <http://b.example/y?CANARY>."}"#,
-            r#"{"message":"no 'https://a.example/x', see <http://b.example/y>."}"#,
-        ),
-        // A proxy URL can hold another URL, and a password can hold an `@`.
-        (
-            "http://c.example/https://user:CANARY@CANARY@d.example/@scope/z done",
-            "http://c.example/https://d.example/@scope/z done",
-        ),
+fn probe_scaleset_omits_untrusted_http_error_bodies() -> TestResult {
+    for body in [
+        "HTTP://user:PASS_CANARY@127.0.0.1/bad?key=val)QUERY_CANARY#FRAG_CANARY".to_owned(),
+        r#"{"url":"http:\/\/user:PASS_CANARY@host\/p?k=QUERY_CANARY"}"#.to_owned(),
+        format!("{}http://user:PASS_CANARY@host/p?k=Q", "a".repeat(495)),
+        "http://c.example/https://user:CANARY@CANARY@d.example/@scope/z done".to_owned(),
     ] {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let target = format!("http://{}/owner/repo", server.local_addr()?);
-        refuse_requests(server, body);
+        respond_with(server, "400 Bad Request", body);
         let stderr = failed_probe(&target, 70)?;
         assert!(stderr.contains("HTTP 400"), "{stderr}");
-        assert!(stderr.contains(shown), "{stderr}");
+        assert!(stderr.contains("127.0.0.1"), "{stderr}");
+        assert!(stderr.contains("response body omitted"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_scaleset_omits_raw_decode_payloads() -> TestResult {
+    for body in [
+        r#""CANARY_INVALID_TYPE""#.to_owned(),
+        r#"{"token":"CANARY_EOF""#.to_owned(),
+        r#"{"token":"CANARY_SYNTAX" bogus}"#.to_owned(),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let target = format!("http://{}/owner/repo", server.local_addr()?);
+        respond_with(server, "200 OK", body);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(stderr.contains("failed to decode JSON"), "{stderr}");
+        assert!(stderr.contains("127.0.0.1"), "{stderr}");
+        assert!(stderr.contains("line 1"), "{stderr}");
+        assert!(stderr.contains("response body omitted"), "{stderr}");
     }
     Ok(())
 }

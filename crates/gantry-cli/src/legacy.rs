@@ -453,9 +453,7 @@ async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
     .map_err(|err| usage(err.to_string()))?;
 
     let failed = |err: ScaleSetError| {
-        let err = anyhow::Error::new(err);
-        let message = scrub_urls(&format!("{err:#}"));
-        DaemonError::new(GantryExitCode::InfraFailed, message)
+        DaemonError::new(GantryExitCode::InfraFailed, format_scaleset_error(err))
     };
     let client = ScaleSetClient::new(config_url, ScaleSetAuth::PersonalAccessToken(token))
         .map_err(failed)?;
@@ -482,28 +480,40 @@ async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Removes credentials, queries and fragments from the URLs in an error, because a server can echo
-/// what it was sent. A query can contain `)`, so that does not end a URL.
-fn scrub_urls(text: &str) -> String {
-    let ends_url = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
-    let mut scrubbed = String::with_capacity(text.len());
-    for piece in text.split_inclusive(ends_url) {
-        let token = piece.strip_suffix(ends_url).unwrap_or(piece);
-        let Some((scheme, rest)) = token.split_once("://") else {
-            scrubbed.push_str(piece);
-            continue;
-        };
-        scrubbed.push_str(scheme);
-        let public = rest.split(['?', '#']).next().unwrap_or("");
-        // The path of a proxy URL can be another URL.
-        for url in public.split("://") {
-            let (authority, path) = url.split_at(url.find(['/', '\\']).unwrap_or(url.len()));
-            let host = authority.rsplit('@').next().unwrap_or("");
-            scrubbed.extend(["://", host, path]);
+/// Formats a `ScaleSetError` without echoing untrusted HTTP response bodies or raw JSON decode
+/// text that could contain server-reflected credentials or escaped/truncated URLs.
+fn format_scaleset_error(err: ScaleSetError) -> String {
+    match err {
+        ScaleSetError::HttpStatus {
+            endpoint, status, ..
+        } => format!("HTTP {status} from {endpoint} (response body omitted)"),
+        ScaleSetError::Decode { endpoint, source } => {
+            let kind = match source.classify() {
+                serde_json::error::Category::Io => "I/O error",
+                serde_json::error::Category::Syntax => "invalid JSON syntax",
+                serde_json::error::Category::Data => "invalid JSON schema or value",
+                serde_json::error::Category::Eof => "unexpected end of JSON input",
+            };
+            format!(
+                "failed to decode JSON from {endpoint}: {kind} at line {}, column {} (response body omitted)",
+                source.line(),
+                source.column(),
+            )
         }
-        scrubbed.push_str(&piece[token.len()..]);
+        ScaleSetError::Transport { endpoint, source } => {
+            let chain = anyhow::Error::new(source);
+            format!("HTTP request to {endpoint} failed: {chain:#}")
+        }
+        ScaleSetError::InvalidResponse { endpoint, reason } => {
+            format!("incomplete response from {endpoint}: {reason}")
+        }
+        ScaleSetError::InvalidConfigUrl { reason, .. } => {
+            format!("invalid GitHub config URL: {reason}")
+        }
+        ScaleSetError::InvalidAuth(reason) => {
+            format!("invalid authentication configuration: {reason}")
+        }
     }
-    scrubbed
 }
 
 const fn yes_no(value: bool) -> &'static str {
