@@ -156,14 +156,21 @@ impl LeaseManager {
                 let probe = self.probe(&held.lease);
                 let work = async { Ok(guest::exec(&client, request, &probe).await) };
                 let result = self.operate(&held, work).await;
-                let exit_code = match &result {
-                    Ok(result) => result.exit_code,
-                    Err(err) => err.exit_code,
-                };
-                if exit_code == GantryExitCode::Undetermined {
+                let unconfirmed = result.as_ref().map_or(true, |result| {
+                    result.exit_code == GantryExitCode::Undetermined
+                });
+                if unconfirmed {
                     // The command may still run. The guest ends it when its connection closes.
+                    client.close();
                     held.vm.client = None;
-                    drop(client);
+                }
+                if let Err(err) = &result
+                    && err.exit_code == GantryExitCode::TimedOut
+                {
+                    // The hard TTL cut the command off before the guest could confirm its end, so
+                    // only the end of the VM proves it.
+                    let stopped = self.teardown(&mut held, Ending::Done).await;
+                    stopped.map_err(|unproven| unproven.context(&err.to_string()))?;
                 }
                 DaemonResponse::ExecFinished(result?)
             }

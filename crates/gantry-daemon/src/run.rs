@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gantry_guest_protocol::{AgentRequest, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
     GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
-    ScreenshotEvidence, sanitize_guest_output,
+    ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
 };
 
 use crate::guest::{self, ExecResult};
@@ -113,12 +113,11 @@ impl LeaseManager {
         let id = held.lease.lease_id.clone();
         held.lease = self.update(&id, |lease| lease.state = LeaseState::Running)?;
         let outcome = self.bounded(held, self.steps(held, spec, evidence)).await;
-        if outcome
-            .as_ref()
-            .is_err_and(|err| err.exit_code == GantryExitCode::Undetermined)
-        {
+        if outcome.as_ref().is_err_and(|err| {
+            err.exit_code == GantryExitCode::Undetermined || has_reached_hard_ttl(held)
+        }) {
             // A command may still run. The guest ends it when its connection closes.
-            held.vm.client = None;
+            close_client(held);
             return outcome;
         }
         // The workspace of a failed run shows what went wrong.
@@ -139,12 +138,21 @@ impl LeaseManager {
     }
 
     /// Makes a lease that this run did not create ready again, or destroys it if that fails, because
-    /// then nothing could use it.
+    /// then nothing could use it. Also destroys it if its hard TTL is over: that can have cut off a
+    /// command, and only the end of the VM proves that it has stopped.
     async fn give_back(
         &self,
         held: &mut Held,
         outcome: Result<(), DaemonError>,
     ) -> Result<(), DaemonError> {
+        if has_reached_hard_ttl(held) {
+            close_client(held);
+            return match (self.teardown(held, Ending::Done).await, outcome) {
+                (Ok(()), outcome) => outcome,
+                (Err(unproven), Ok(())) => Err(unproven),
+                (Err(unproven), Err(err)) => Err(unproven.context(&err.to_string())),
+            };
+        }
         if held.lease.state == LeaseState::Ready {
             return outcome;
         }
@@ -285,6 +293,16 @@ impl Evidence {
             screenshots: Vec::new(),
         };
         Ok(())
+    }
+}
+
+fn has_reached_hard_ttl(held: &Held) -> bool {
+    now_epoch_secs() >= held.lease.hard_deadline_epoch_s
+}
+
+fn close_client(held: &mut Held) {
+    if let Some(client) = held.vm.client.take() {
+        client.close();
     }
 }
 

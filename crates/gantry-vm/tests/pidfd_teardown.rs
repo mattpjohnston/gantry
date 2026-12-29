@@ -221,8 +221,11 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
             fs::metadata(kept.join(disk_name))?,
         );
         assert_ne!((copy.dev(), copy.ino()), (disk.dev(), disk.ino()));
-        assert_eq!((copy.nlink(), disk.nlink()), (1, 1));
-        assert_eq!(copy.permissions().mode() & 0o777, 0o600);
+        // The second name of the copy keeps its inode from being used again.
+        let anchor = fs::metadata(kept.join(".gantry-kept.anchor"))?;
+        assert_eq!((copy.nlink(), disk.nlink()), (2, 1));
+        assert_eq!((anchor.dev(), anchor.ino()), (copy.dev(), copy.ino()));
+        assert_eq!(copy.permissions().mode() & 0o777, 0o444);
         assert_eq!(fs::read_to_string(kept.join("tpm/state"))?, "tpm");
         assert!(!kept.join("partial").exists() && !dir.join("kept.tmp").exists());
         let record: serde_json::Value =
@@ -232,7 +235,8 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
             serde_json::json!({"instance_id": "instance", "boot_id": "boot",
                 "disk_name": disk_name,
                 "source_disk_dev": disk.dev(), "source_disk_ino": disk.ino(),
-                "kept_disk_dev": copy.dev(), "kept_disk_ino": copy.ino()})
+                "kept_disk_dev": copy.dev(), "kept_disk_ino": copy.ino(),
+                "kept_disk_len": "guest disk".len()})
         );
 
         // Also after a teardown has deleted the disk, and then the marker.
@@ -244,7 +248,8 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
         assert_eq!(fs::read_to_string(kept.join(disk_name))?, "guest disk");
 
         // Without them there is nothing to show that a VM was here.
-        fs::remove_dir_all(&kept)?;
+        remove_kept_subdir_if_vacant(dir, "kept").await?;
+        assert!(!kept.exists(), "the read-only copy or its anchor was left");
         let missing = preserve_runtime_files_for_forensics(&handle, "kept").await;
         assert!(missing.is_err() && !kept.exists());
     }
@@ -258,6 +263,10 @@ async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResul
             "no record",
             "hard link",
             "other disk",
+            "renamed disk",
+            "grown disk",
+            "missing anchor",
+            "symlinked anchor",
             "other boot",
             "symlinked disk",
             "symlinked record",
@@ -270,13 +279,27 @@ async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResul
             preserve_runtime_files_for_forensics(&handle, "kept").await?;
             let (kept, elsewhere) = (dir.join("kept"), dir.join("elsewhere"));
             let (copy, record) = (kept.join(disk_name), kept.join(".gantry-kept.json"));
+            let anchor = kept.join(".gantry-kept.anchor");
             match spoof {
                 "no record" => fs::remove_file(record)?,
                 "hard link" => spoof_with_hard_link(&handle, &kept)?,
+                // As long as the original, and it would get the same inode if that was free.
                 "other disk" => {
-                    // Written before the copy is gone, so that it cannot get the same inode.
-                    fs::write(&elsewhere, "unrelated")?;
+                    fs::remove_file(&copy)?;
+                    fs::write(&copy, "other disk")?;
+                }
+                "renamed disk" => {
+                    fs::write(&elsewhere, "other disk")?;
                     fs::rename(&elsewhere, &copy)?;
+                }
+                "grown disk" => {
+                    fs::set_permissions(&copy, fs::Permissions::from_mode(0o600))?;
+                    fs::write(&copy, "guest disk and more")?;
+                }
+                "missing anchor" => fs::remove_file(anchor)?,
+                "symlinked anchor" => {
+                    fs::remove_file(&anchor)?;
+                    symlink(&copy, &anchor)?;
                 }
                 "other boot" => {
                     fs::write(
@@ -310,12 +333,15 @@ async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResul
     Ok(())
 }
 
-/// Replaces the kept disk with a hard link to the disk of the VM, and makes the record match.
+/// Replaces the kept disk with a hard link to the disk of the VM, and makes the anchor and the record
+/// match.
 fn spoof_with_hard_link(handle: &VmHandle, kept: &Path) -> TestResult {
     let disk = &handle.primary_disk_path;
     let copy = kept.join(disk.file_name().ok_or("no disk name")?);
-    fs::remove_file(&copy)?;
-    fs::hard_link(disk, &copy)?;
+    for name in [copy, kept.join(".gantry-kept.anchor")] {
+        fs::remove_file(&name)?;
+        fs::hard_link(disk, &name)?;
+    }
     let path = kept.join(".gantry-kept.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     let shared = fs::metadata(disk)?;

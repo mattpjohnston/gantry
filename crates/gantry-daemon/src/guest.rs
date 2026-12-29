@@ -248,6 +248,7 @@ impl Output {
             reply = &mut start => (reply, false),
         };
         let (_, mut stream) = started(reply)?;
+        let expected_id = stream.input.stream_id();
         if overdue || deadline.is_over().await {
             return self.stop_overdue(client, &mut stream, probe).await;
         }
@@ -283,12 +284,12 @@ impl Output {
                     }
                 }
                 StreamEvent::Finished(AgentResponse::ExecExit {
+                    stream_id,
                     code,
                     signal,
                     timed_out,
                     truncated,
-                    ..
-                }) => {
+                }) if stream_id == expected_id => {
                     self.truncated |= truncated;
                     // However it ended, it was too late if the time was up by then.
                     return Ok(if timed_out || deadline.is_over().await {
@@ -327,12 +328,13 @@ async fn cancel_and_confirm(
     stream: &mut ExecHandle,
     probe: &PauseProbe,
 ) -> Result<(), DaemonError> {
+    let expected_id = stream.input.stream_id();
     let request = AgentRequest::ExecCancel {
-        stream_id: stream.input.stream_id(),
+        stream_id: expected_id,
     };
     let reply = call_unpaused(client, request, CALL_TIMEOUT, probe).await;
     let ended = match reply.map(|reply| reply.body) {
-        Ok(AgentResponse::ExecExit { .. }) => true,
+        Ok(body) if is_exit_of(&body, expected_id) => true,
         // It ended first. Then its exit is on the way, or here already behind its output.
         Ok(AgentResponse::ErrorReply {
             code: ProtocolErrorCode::NotFound,
@@ -350,7 +352,7 @@ async fn cancel_and_confirm(
             tokio::select! {
                 biased;
                 event = exit => {
-                    matches!(event, Ok(StreamEvent::Finished(AgentResponse::ExecExit { .. })))
+                    matches!(event, Ok(StreamEvent::Finished(end)) if is_exit_of(&end, expected_id))
                 }
                 () = limit.reached() => false,
             }
@@ -360,6 +362,12 @@ async fn cancel_and_confirm(
     ended.then_some(()).ok_or_else(|| {
         DaemonError::undetermined("timed out and could not confirm the guest stopped the command")
     })
+}
+
+/// Whether `body` says that the command of stream `expected_id` has ended. An exit of another command
+/// proves nothing about it.
+fn is_exit_of(body: &AgentResponse, expected_id: u32) -> bool {
+    matches!(body, AgentResponse::ExecExit { stream_id, .. } if *stream_id == expected_id)
 }
 
 fn redact(bytes: &[u8], secrets: &SecretEnv, truncated: bool) -> String {

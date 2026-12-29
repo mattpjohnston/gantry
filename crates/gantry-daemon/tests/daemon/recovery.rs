@@ -577,6 +577,76 @@ async fn a_failed_cede_boot_that_was_not_recorded_keeps_the_marker() -> TestResu
     Ok(())
 }
 
+/// Like the last one, but the daemon that knew of the failure is gone. All that shows it is the marker,
+/// which names no boot.
+#[tokio::test]
+async fn a_failed_cede_boot_that_was_not_recorded_is_released_by_a_later_daemon() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let (leases, artifacts) = (dir.join("state/leases"), dir.join("state/artifacts"));
+    // Cede defers the job, and from then on no lease can be saved.
+    let script = "#!/bin/sh\nchmod 555 \"$(dirname \"$0\")/state/leases\"\nexit 75\n";
+    install(&dir.join("cede"), script)?;
+    fs::write(dir.join("base.raw"), "disk")?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    assert!(create(&manager, dir).await.is_err());
+    drop(manager);
+    let store = LeaseStore::open(dir.join("state"))?;
+    let stored = || -> TestResult<LeaseRecord> {
+        let lease = store.list(None)?.into_iter().next();
+        Ok(lease.ok_or("no lease")?)
+    };
+    let lease = stored()?;
+    assert_eq!(lease.launch_mode, LaunchMode::Cede);
+    assert!(lease.boot_id.is_some() && lease.cede_job_id.is_none() && lease.pid.is_none());
+    let marker = lease.runtime_dir.join(".instance.json");
+    let clean = fs::read_to_string(&marker)?;
+    let recorded: Value = serde_json::from_str(&clean)?;
+    assert!(recorded.get("boot_id").is_none(), "{clean}");
+    assert_eq!(
+        recorded["instance_id"].as_str(),
+        lease.instance_id.as_deref()
+    );
+
+    // No daemon starts without a ledger. One that loses it later must not delete the marker first.
+    let refused = open(dir, AdmissionMode::Cede).await;
+    set_mode(&leases, 0o755)?;
+    assert!(refused.is_err());
+    assert_eq!(fs::read_to_string(&marker)?, clean);
+    let mut pending = recorded.clone();
+    pending["cede_job_pending"] = json!(true);
+    fs::write(&marker, pending.to_string())?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    fs::write(&marker, &clean)?;
+    set_mode(&leases, 0o555)?;
+    let swept = manager.sweep().await;
+    set_mode(&leases, 0o755)?;
+    assert_eq!(swept?, (vec![], vec![lease.lease_id.clone()]));
+    assert_eq!(fs::read_to_string(&marker)?, clean);
+    assert!(lease.runtime_dir.join("rootfs.raw").exists());
+    assert_eq!(stored()?.launch_mode, LaunchMode::Cede);
+    drop(manager);
+
+    // Once it can, it records the launch before the marker is gone. The artifacts hold up the rest.
+    store.save(&LeaseRecord {
+        cleanup_artifacts_on_release: true,
+        ..stored()?
+    })?;
+    set_mode(&artifacts, 0o555)?;
+    let manager = open(dir, AdmissionMode::Cede).await;
+    set_mode(&artifacts, 0o755)?;
+    drop(manager?);
+    let recovered = stored()?;
+    assert_eq!(recovered.state, LeaseState::Destroying);
+    assert_eq!(recovered.launch_mode, LaunchMode::Unknown);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+
+    open(dir, AdmissionMode::Cede).await?;
+    assert_eq!(stored()?.state, LeaseState::Released);
+    assert_eq!(store.total_committed_memory_mib()?, 0);
+    Ok(())
+}
+
 /// The real driver refuses to destroy a VM whose handle does not match its own marker.
 #[tokio::test]
 async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResult {

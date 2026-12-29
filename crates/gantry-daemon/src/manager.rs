@@ -480,7 +480,9 @@ impl LeaseManager {
             if answered {
                 return Ok(client);
             }
-            // The port of a QEMU guest takes one connection at a time.
+            // The port of a QEMU guest takes one connection at a time, and an open TCP forward would
+            // keep this one.
+            client.close();
             held.vm.client = None;
         }
         let ready = self.wait_ready(held, RECONNECT_TIMEOUT);
@@ -876,6 +878,8 @@ impl LeaseManager {
         let client = held.vm.client.take();
         if retain {
             preserve_disk(&*backend, &handle, client).await?;
+        } else if let Some(client) = client {
+            client.close();
         }
         backend.destroy(&handle).await?;
         held.vm.handle = None;
@@ -1048,6 +1052,7 @@ async fn preserve_disk(
         if reply.is_ok_and(|r| r.body == AgentResponse::ShutdownReply { accepted: true }) {
             let _ = timeout(POWER_OFF_GRACE, backend.wait(handle)).await;
         }
+        client.close();
     }
     let kept = preserve_runtime_files_for_forensics(handle, KEPT_DIR).await;
     kept.map_err(|err| {

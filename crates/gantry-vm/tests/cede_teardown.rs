@@ -14,7 +14,7 @@ use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
     GuestWorkload, LaunchMode, NetworkSpec, QemuDesktopBackend, TerminateOutcome, VmBackend,
     VmError, VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process,
-    read_linux_pid_start_ticks, terminate_verified_pid,
+    read_linux_pid_start_ticks, resolve_recorded_launch, terminate_verified_pid,
 };
 use serde_json::{Value, json};
 
@@ -1198,6 +1198,76 @@ async fn failed_spawn_of_cede_gives_up_the_reservation() -> TestResult {
         host.backend.boot(&mut handle, &host.spec).await?;
         host.backend.destroy(&handle).await?;
         assert!(!handle.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+/// The daemon recorded that Cede was to launch the VM, and then not that this failed. The marker shows
+/// that nothing runs, but only to a handle that names nothing itself.
+#[tokio::test]
+async fn failed_cede_boot_that_was_only_planned_is_recovered_from_a_clean_marker() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let without_cede = backend(driver, host.dir.path(), &host.path("missing-cede"));
+        let mut handle = without_cede.prepare(&host.spec).await?;
+        handle.boot_id = Some("boot-1".to_owned());
+        let planned = VmHandle {
+            launch_mode: LaunchMode::Cede,
+            ..handle.clone()
+        };
+        assert!(without_cede.boot(&mut handle, &host.spec).await.is_err());
+        let clean = host.marker()?;
+        assert!(clean.get("boot_id").is_none(), "{clean}");
+
+        let other = Sleeper(Command::new("sleep").arg("60").spawn()?);
+        let pid = other.0.id();
+        let start_ticks = read_linux_pid_start_ticks(pid);
+        let without_boot = VmHandle {
+            boot_id: None,
+            ..planned.clone()
+        };
+        let with_pid = VmHandle {
+            pid: Some(pid),
+            pid_start_ticks: start_ticks,
+            ..planned.clone()
+        };
+        let with_helper = VmHandle {
+            aux_pid: Some(pid),
+            aux_pid_start_ticks: start_ticks,
+            ..planned.clone()
+        };
+        let restarted = host.restarted();
+        for unproven in [&without_boot, &with_pid, &with_helper] {
+            assert!(resolve_recorded_launch(unproven).await.is_err());
+            assert!(restarted.destroy(unproven).await.is_err());
+        }
+        for (field, value) in [
+            ("instance_id", json!("another")),
+            ("instance_id", Value::Null),
+            ("boot_id", json!("boot-0")),
+            ("spawn_pending", json!(true)),
+            ("cede_job_pending", json!(true)),
+        ] {
+            host.edit_marker(|marker| marker[field] = value)?;
+            assert!(resolve_recorded_launch(&planned).await.is_err(), "{field}");
+            assert!(restarted.destroy(&planned).await.is_err(), "{field}");
+            host.edit_marker(|marker| *marker = clean.clone())?;
+        }
+        let marker = planned.runtime_dir.join(".instance.json");
+        fs::rename(&marker, host.path("away"))?;
+        assert!(resolve_recorded_launch(&planned).await.is_err());
+        assert!(restarted.destroy(&planned).await.is_err());
+        fs::rename(host.path("away"), &marker)?;
+        assert!(pid_matches_live_process(pid, start_ticks));
+        assert!(planned.primary_disk_path.exists());
+
+        let known = resolve_recorded_launch(&planned).await?;
+        assert_eq!(known.launch_mode, LaunchMode::Unknown);
+        assert_eq!((known.pid, &known.cede_job_id), (None, &None));
+        restarted.destroy(&planned).await?;
+        assert!(!planned.primary_disk_path.exists() && !marker.exists());
+        // What the daemon saved before that is enough to finish without the marker.
+        restarted.destroy(&known).await?;
     }
     Ok(())
 }

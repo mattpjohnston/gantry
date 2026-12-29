@@ -1,19 +1,33 @@
 use std::fs;
 use std::num::NonZeroU16;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use gantry_daemon::{CedePauseStatus, DaemonConfig, DaemonResponse, parse_pause_status};
+use async_trait::async_trait;
+use gantry_daemon::{
+    Backends, CedePauseStatus, DaemonConfig, DaemonResponse, GuestConnector, LeaseManager,
+    parse_pause_status,
+};
+use gantry_guest_protocol::{
+    AgentRequest, AgentResponse, AsyncIo, DesktopState, Frame, PROTOCOL_VERSION, ProtocolError,
+    RpcRequest, RpcResponse, read_frame, write_frame,
+};
 use gantry_policy::AdmissionMode;
-use gantry_vm::{GantryExitCode, LeaseRecord, LeaseState, VmRuntimeState};
+use gantry_vm::{
+    GantryExitCode, LeaseRecord, LeaseState, QemuDesktopBackend, VmRuntimeState,
+    pid_matches_live_process,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixStream};
+use tokio::task::JoinHandle;
 
 use crate::support::{
-    FakeGuest, Host, OWNER, TestResult, eventually, exec, install, merge, runtime_files,
+    FakeBackend, FakeGuest, Host, OWNER, TestResult, eventually, exec, install, merge,
+    runtime_files, sh, spec,
 };
 
 fn on(lease: &LeaseRecord, kind: &str, fields: Value) -> Value {
@@ -244,10 +258,8 @@ async fn leases_run_in_parallel_and_destroy_waits_unless_forced() -> TestResult 
     Ok(())
 }
 
-#[tokio::test]
-async fn a_tcp_forward_carries_bytes_both_ways_until_the_lease_ends() -> TestResult {
-    let host = Host::start().await?;
-    let (lease, _) = host.create(json!({})).await?;
+/// A guest service that sends back whatever it gets.
+async fn echo_service() -> TestResult<(NonZeroU16, JoinHandle<()>)> {
     let service = TcpListener::bind("127.0.0.1:0").await?;
     let port = NonZeroU16::new(service.local_addr()?.port()).ok_or("no port")?;
     let echo = tokio::spawn(async move {
@@ -258,6 +270,33 @@ async fn a_tcp_forward_carries_bytes_both_ways_until_the_lease_ends() -> TestRes
             });
         }
     });
+    Ok((port, echo))
+}
+
+/// A TCP forward that has carried bytes both ways and stays open.
+async fn active_forward(host: &Host, lease: &LeaseRecord) -> TestResult<UnixStream> {
+    let (port, _) = echo_service().await?;
+    let mut proxy = host
+        .client
+        .tcp_forward(&lease.lease_id, OWNER, port)
+        .await?;
+    proxy.write_all(b"hello").await?;
+    let mut received = [0; 5];
+    proxy.read_exact(&mut received).await?;
+    assert_eq!(&received, b"hello");
+    Ok(proxy)
+}
+
+async fn assert_disconnected(mut proxy: UnixStream) {
+    let closed = tokio::time::timeout(Duration::from_secs(2), proxy.read(&mut [0; 8])).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_tcp_forward_carries_bytes_both_ways_until_the_lease_ends() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    let (port, echo) = echo_service().await?;
     let mut proxy = host
         .client
         .tcp_forward(&lease.lease_id, OWNER, port)
@@ -672,6 +711,170 @@ async fn a_late_command_that_the_guest_does_not_confirm_is_undetermined() -> Tes
         check(&cancel, "exec_cancel"),
     );
     one.and(two).and(three)
+}
+
+/// The forward shares the connection of the command, and must not keep it open.
+#[tokio::test]
+async fn an_undetermined_command_closes_the_connection_of_an_open_tcp_forward() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    let proxy = active_forward(&host, &lease).await?;
+    host.guest.stall("exec_start", Duration::from_secs(6));
+    let result = host.shell(&lease, "true").await?;
+    assert_eq!(result.exit_code, GantryExitCode::Undetermined);
+    assert_disconnected(proxy).await;
+    assert_eq!(host.guest.connections.load(Ordering::Relaxed), 1);
+
+    host.guest.clear_stall();
+    let next = host.shell(&lease, "echo next").await?;
+    assert_eq!(next.stdout, "next\n", "{}", next.detail);
+    assert_eq!(host.guest.connections.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+fn vmm_is_running(lease: &LeaseRecord) -> bool {
+    lease
+        .pid
+        .is_some_and(|pid| pid_matches_live_process(pid, lease.pid_start_ticks))
+}
+
+/// The hard TTL ends the wait for the guest, which then never confirms that the command has stopped.
+/// Only the end of the VM shows that.
+#[tokio::test]
+async fn a_command_cut_off_by_the_hard_ttl_has_timed_out_only_once_its_vm_is_gone() -> TestResult {
+    let check = async |(host, stalled): (&Host, &'static str), destroyable: bool| {
+        let limits = json!({"ttl_secs": 3, "idle_timeout_secs": 3});
+        let (lease, _) = host.create(limits).await?;
+        let proxy = active_forward(host, &lease).await?;
+        host.backend
+            .fail_destroy
+            .store(!destroyable, Ordering::Relaxed);
+        host.guest.stall(stalled, Duration::from_secs(6));
+        let request = exec(&lease, "sleep 30", json!({"timeout_secs": 1}));
+        let err = host.refused(request).await?;
+        let stored = host.stored(&lease.lease_id)?;
+        let expected = if destroyable {
+            (GantryExitCode::TimedOut, LeaseState::Released)
+        } else {
+            (GantryExitCode::Undetermined, LeaseState::Destroying)
+        };
+        assert_eq!((err.exit_code, stored.state), expected, "{stalled}: {err}");
+        assert!(err.message.contains("hard TTL"), "{err}");
+        assert_eq!(vmm_is_running(&lease), !destroyable);
+        assert!(host.backend.destroys.load(Ordering::Relaxed) > 0);
+        assert_disconnected(proxy).await;
+        TestResult::Ok(())
+    };
+    let (start, start_undestroyable) = (Host::start().await?, Host::start().await?);
+    // Without Cede the guest itself ends the command in time, so it is never asked to.
+    let (cancel, _bin) = cede_host().await?;
+    let (cancel_undestroyable, _other_bin) = cede_host().await?;
+    let (one, two, three, four) = tokio::join!(
+        check((&start, "exec_start"), true),
+        check((&start_undestroyable, "exec_start"), false),
+        check((&cancel, "exec_cancel"), true),
+        check((&cancel_undestroyable, "exec_cancel"), false),
+    );
+    one.and(two).and(three).and(four)
+}
+
+/// The run borrows the lease, so it normally leaves the VM to its creator.
+#[tokio::test]
+async fn a_run_cut_off_by_the_hard_ttl_of_a_borrowed_lease_destroys_its_vm() -> TestResult {
+    let check = async |destroyable: bool| {
+        let host = Host::start().await?;
+        let lease = json!({"idempotency_key": "k", "ttl_secs": 3, "idle_timeout_secs": 3});
+        let (lease, _) = host.create(lease).await?;
+        let proxy = active_forward(&host, &lease).await?;
+        host.backend
+            .fail_destroy
+            .store(!destroyable, Ordering::Relaxed);
+        let run = spec(json!([sh("sleep 30")]), json!({"idempotency_key": "k"}));
+        if destroyable {
+            let (receipt, message) = host.run(run).await?;
+            assert_eq!(receipt.lease_id, lease.lease_id);
+            assert_eq!(receipt.exit_code, 124, "{message}");
+        } else {
+            let err = host.refused(json!({"type": "run", "spec": run})).await?;
+            assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{err}");
+        }
+        let state = host.stored(&lease.lease_id)?.state;
+        assert_eq!(state == LeaseState::Released, destroyable, "{state:?}");
+        assert_eq!(vmm_is_running(&lease), !destroyable);
+        assert_disconnected(proxy).await;
+        TestResult::Ok(())
+    };
+    let (one, two) = tokio::join!(check(true), check(false));
+    one.and(two)
+}
+
+/// Starts every command, and answers a cancel with the end of another one.
+struct ConfusedGuest;
+
+#[async_trait]
+impl GuestConnector for ConfusedGuest {
+    async fn connect(&self, _: &LeaseRecord) -> Result<Box<dyn AsyncIo>, ProtocolError> {
+        let (host, mut guest) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            while let Ok(frame) = read_frame(&mut guest).await {
+                // Anything else is not a request, such as the end of input.
+                let Ok(RpcRequest { id, body }) = serde_json::from_slice(&frame.payload) else {
+                    continue;
+                };
+                let body = match body {
+                    AgentRequest::Ping => AgentResponse::Ready {
+                        protocol_version: PROTOCOL_VERSION,
+                        os: "linux".to_owned(),
+                        arch: "x86_64".to_owned(),
+                        agent_version: "test".to_owned(),
+                        desktop_state: DesktopState::ServiceReady,
+                        capabilities: Vec::new(),
+                    },
+                    AgentRequest::ExecStart { .. } => AgentResponse::ExecStarted {
+                        stream_id: 1,
+                        initial_window: 1024,
+                    },
+                    _ => AgentResponse::ExecExit {
+                        stream_id: 2,
+                        code: None,
+                        signal: None,
+                        timed_out: false,
+                        truncated: false,
+                    },
+                };
+                let reply = Frame::control(&RpcResponse { id, body })?;
+                write_frame(&mut guest, &reply).await?;
+            }
+            Ok::<_, ProtocolError>(())
+        });
+        Ok(Box::new(host))
+    }
+}
+
+#[tokio::test]
+async fn the_end_of_another_command_does_not_confirm_a_timeout() -> TestResult {
+    let host = Host::start().await?;
+    let mut config = host.config.clone();
+    config.state_dir = host.path("confused");
+    let backends = Backends {
+        linux_direct: Arc::new(FakeBackend::default()),
+        qemu_uefi: Arc::new(QemuDesktopBackend::default()),
+    };
+    let manager = LeaseManager::open(config, backends, Arc::new(ConfusedGuest)).await?;
+    let create = json!({"type": "create_lease", "owner": OWNER, "os": "linux",
+        "boot": crate::support::boot(), "vcpus": 1, "memory_mib": 64, "ttl_secs": 600,
+        "idle_timeout_secs": 300});
+    let created = manager.handle(serde_json::from_value(create)?).await;
+    let DaemonResponse::LeaseCreated { lease, .. } = created else {
+        return Err(format!("unexpected response: {created:?}").into());
+    };
+    let request = exec(&lease, "sleep 30", json!({"timeout_secs": 1}));
+    let finished = manager.handle(serde_json::from_value(request)?).await;
+    let DaemonResponse::ExecFinished(result) = finished else {
+        return Err(format!("unexpected response: {finished:?}").into());
+    };
+    assert_eq!(result.exit_code, GantryExitCode::Undetermined);
+    Ok(())
 }
 
 #[test]

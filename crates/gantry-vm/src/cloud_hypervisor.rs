@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
@@ -1702,21 +1702,39 @@ impl InstanceMarker {
         (self.aux_pid, self.aux_pid_start_ticks)
     }
 
+    /// Returns `true` if this marker shows that nothing was started: it is as `prepare` wrote it, or
+    /// as a boot that failed and stopped everything restored it.
+    fn is_clean_prepared(&self) -> bool {
+        self.boot_id.is_none()
+            && self.pid.is_none()
+            && self.aux_pid.is_none()
+            && self.cede_job_id.is_none()
+            && self.launch_mode == LaunchMode::Unknown
+            && !self.cede_job_pending
+            && !self.spawn_pending
+    }
+
     /// Returns `true` if this marker is proven to be from the boot that `own` was recorded for, so
     /// that what it names can be stopped for `own`.
     ///
     /// Until the VMM is reserved, the marker has no launch mode to compare: that boot has only come
-    /// to its helper process.
+    /// to its helper process. A clean marker names no boot at all. It still answers for one that was
+    /// only planned, because a boot reserves the marker before it starts anything.
     fn is_of_same_boot(&self, own: &Self) -> bool {
+        let same_instance = self.instance_id.is_some() && self.instance_id == own.instance_id;
+        let same_boot = self.boot_id.is_some() && self.boot_id == own.boot_id;
         let precedes_vmm = self.launch_mode == LaunchMode::Unknown
             && self.pid.is_none()
             && self.cede_job_id.is_none()
             && !self.cede_job_pending;
-        self.instance_id.is_some()
-            && self.instance_id == own.instance_id
-            && self.boot_id.is_some()
-            && self.boot_id == own.boot_id
-            && (self.launch_mode == own.launch_mode || precedes_vmm)
+        let clean_prepared_for_planned_boot = own.boot_id.is_some()
+            && own.pid.is_none()
+            && own.aux_pid.is_none()
+            && own.cede_job_id.is_none()
+            && self.is_clean_prepared();
+        same_instance
+            && ((same_boot && (self.launch_mode == own.launch_mode || precedes_vmm))
+                || clean_prepared_for_planned_boot)
     }
 
     /// Returns `true` if both are proven to name the same VMM process. A PID without a start time
@@ -2112,29 +2130,34 @@ impl RuntimeDirLock {
             return Err(refuse("its handle does not identify it".to_owned()));
         };
         // Missing if an earlier teardown got as far as deleting it.
-        let disk = regular_file_id(&dir.join(disk_name))?;
+        let disk = regular_file(&dir.join(disk_name))?.map(|meta| file_id(&meta));
         let kept = dir.join(subdir);
         if let Some(meta) = metadata_if_exists(&kept)? {
-            let kept_disk = meta
-                .is_dir()
-                .then(|| regular_file_id(&kept.join(disk_name)))
-                .transpose()?
-                .flatten();
-            let is_own = |copy: (u64, u64), record: &KeptProvenance| {
+            let (copy, anchor, record) = if meta.is_dir() {
+                (
+                    regular_file(&kept.join(disk_name))?,
+                    regular_file(&kept.join(KEPT_ANCHOR_FILE))?,
+                    KeptProvenance::read(&kept)?,
+                )
+            } else {
+                (None, None, None)
+            };
+            let is_own = |(copy, record): (std::fs::Metadata, KeptProvenance)| {
                 let source = (record.source_disk_dev, record.source_disk_ino);
                 record.instance_id == *instance_id
                     && record.boot_id == handle.boot_id
                     && record.disk_name == disk_name
-                    && copy == (record.kept_disk_dev, record.kept_disk_ino)
+                    && file_id(&copy) == (record.kept_disk_dev, record.kept_disk_ino)
+                    && copy.len() == record.kept_disk_len
+                    // Without it, a file that replaced the copy could have got the same inode.
+                    && anchor.is_some_and(|anchor| file_id(&anchor) == file_id(&copy))
                     // Whoever writes to a shared file changes the evidence.
-                    && copy != source
+                    && file_id(&copy) != source
                     && disk.is_none_or(|disk| disk == source)
             };
-            let accepted = match kept_disk {
-                Some(copy) => KeptProvenance::read(&kept)?.is_some_and(|r| is_own(copy, &r)),
-                None => false,
-            };
-            return accepted
+            return copy
+                .zip(record)
+                .is_some_and(is_own)
                 .then_some(())
                 .ok_or_else(|| refuse(format!("{} is not a copy of its disk", kept.display())));
         }
@@ -2154,17 +2177,24 @@ impl RuntimeDirLock {
                 source,
             };
             copy_tree(dir, &partial, &[&kept, &partial]).map_err(failed)?;
-            let kept_disk = regular_file_id(&partial.join(disk_name))?
-                .filter(|kept_disk| *kept_disk != source_disk)
+            let copy = partial.join(disk_name);
+            let kept_disk = regular_file(&copy)?
+                .filter(|meta| file_id(meta) != source_disk)
                 .ok_or_else(|| refuse(format!("{disk_name} was not copied")))?;
+            std::fs::hard_link(&copy, partial.join(KEPT_ANCHOR_FILE)).map_err(failed)?;
+            // Against writing to it by accident. It can still be deleted with its directory.
+            #[cfg(unix)]
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o444))
+                .map_err(failed)?;
             let record = KeptProvenance {
                 instance_id: instance_id.clone(),
                 boot_id: handle.boot_id.clone(),
                 disk_name: disk_name.to_owned(),
                 source_disk_dev: source_disk.0,
                 source_disk_ino: source_disk.1,
-                kept_disk_dev: kept_disk.0,
-                kept_disk_ino: kept_disk.1,
+                kept_disk_dev: kept_disk.dev(),
+                kept_disk_ino: kept_disk.ino(),
+                kept_disk_len: kept_disk.len(),
             };
             record.write(&partial).map_err(failed)?;
             std::fs::rename(&partial, &kept).map_err(failed)
@@ -2175,6 +2205,10 @@ impl RuntimeDirLock {
         })
     }
 }
+
+/// A second name for the kept disk, beside it. While it exists, no other file can get the inode in
+/// [`KeptProvenance`], even if the kept disk is deleted.
+const KEPT_ANCHOR_FILE: &str = ".gantry-kept.anchor";
 
 /// Recorded in a directory of kept files, so that no other directory is taken for one. The device
 /// number of some filesystems changes when they are mounted again. The files are then still there,
@@ -2190,6 +2224,7 @@ struct KeptProvenance {
     /// The private copy of it beside this record.
     kept_disk_dev: u64,
     kept_disk_ino: u64,
+    kept_disk_len: u64,
 }
 
 impl KeptProvenance {
@@ -2198,7 +2233,7 @@ impl KeptProvenance {
     /// Returns `None` if `dir` has no valid record.
     fn read(dir: &Path) -> Result<Option<Self>, VmError> {
         let path = dir.join(Self::FILE);
-        if regular_file_id(&path)?.is_none() {
+        if regular_file(&path)?.is_none() {
             return Ok(None);
         }
         let raw = std::fs::read(path).map_err(|source| VmError::Io {
@@ -2224,11 +2259,15 @@ fn metadata_if_exists(path: &Path) -> Result<Option<std::fs::Metadata>, VmError>
     }
 }
 
-/// The device and inode of a regular file. `None` if there is no file, or if it is something else,
-/// such as a symlink.
-fn regular_file_id(path: &Path) -> Result<Option<(u64, u64)>, VmError> {
-    let meta = metadata_if_exists(path)?.filter(std::fs::Metadata::is_file);
-    Ok(meta.map(|meta| (meta.dev(), meta.ino())))
+/// The metadata of a regular file. `None` if there is no file, or if it is something else, such as a
+/// symlink.
+fn regular_file(path: &Path) -> Result<Option<std::fs::Metadata>, VmError> {
+    Ok(metadata_if_exists(path)?.filter(std::fs::Metadata::is_file))
+}
+
+/// The device and inode, which no two files have at the same time.
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
 }
 
 /// Where the files for `subdir` are collected until they are complete.
