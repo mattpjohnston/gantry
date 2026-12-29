@@ -329,6 +329,46 @@ async fn screenshots_are_filed_by_who_captured_them() -> TestResult {
 }
 
 #[tokio::test]
+async fn windows_gui_run_waits_for_desktop_ready_before_launching() -> TestResult {
+    let guest = FakeGuest::with_delayed_desktop(Duration::from_millis(600))?;
+    let host = Host::start_with(guest, |_| {}).await?;
+    let steps = json!([
+        {"kind": "gui_launch", "argv": ["ok"], "wait_ms": 0},
+        shot("guest-desk", "guest"),
+        shot("host-desk", "host"),
+    ]);
+    let changes = json!({
+        "os": "windows",
+        "boot": {
+            "kind": "qemu-uefi",
+            "base_disk_path": "/d",
+            "ovmf_code_path": "/o",
+            "base_nvram_path": "/n",
+            "base_tpm_dir": null,
+            "secure_boot": true,
+            "hyperv_enlightenments": true
+        },
+        "display": {"kind": "virtual-console", "width": 1280, "height": 720},
+    });
+    let (receipt, _) = host.run(spec(steps, changes)).await?;
+    assert_eq!(receipt.exit_code, 0);
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("desktop_ready")
+    );
+    assert_eq!(receipt.guest_reported.screenshots.len(), 1);
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+    assert_eq!(
+        host_shot.path.extension().and_then(|ext| ext.to_str()),
+        Some("png")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_hard_ttl_ends_a_run() -> TestResult {
     let host = Host::start().await?;
     let started = Instant::now();

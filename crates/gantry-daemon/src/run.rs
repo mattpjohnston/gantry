@@ -4,10 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use gantry_guest_protocol::{AgentRequest, ExecSession, GuestClient, SecretEnv};
+use gantry_guest_protocol::{AgentRequest, DesktopState, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
-    GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
-    ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
+    DisplaySpec, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState,
+    RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs,
+    sanitize_guest_output,
 };
 
 use crate::guest::{self, ExecResult};
@@ -40,6 +41,7 @@ struct Evidence {
     guest: GuestReportedEvidence,
     screenshots: Vec<ScreenshotEvidence>,
     diff_path: Option<PathBuf>,
+    desktop: Option<DesktopState>,
 }
 
 impl LeaseManager {
@@ -114,6 +116,9 @@ impl LeaseManager {
         let id = held.lease.lease_id.clone();
         held.lease = self.update(&id, |lease| lease.state = LeaseState::Running)?;
         let outcome = self.bounded(held, self.steps(held, spec, evidence)).await;
+        if let Some(state) = evidence.desktop {
+            held.vm.desktop = Some(state);
+        }
         if is_unconfirmed(held, &outcome) {
             // A command may still run. The guest ends it when its connection closes.
             close_client(held);
@@ -242,6 +247,12 @@ impl LeaseManager {
                     env,
                     wait_ms,
                 } => {
+                    if spec.os == GuestOs::Windows && spec.display != DisplaySpec::None {
+                        let state = self
+                            .wait_desktop_ready(held, &client, self.config.ready_timeout)
+                            .await?;
+                        evidence.desktop = Some(state);
+                    }
                     let request = AgentRequest::GuiLaunch {
                         argv: argv.clone(),
                         cwd: cwd(dir),
@@ -251,14 +262,42 @@ impl LeaseManager {
                     };
                     guest::gui_launch(&client, request, *wait_ms)
                         .await
-                        .map(drop)
+                        .map(|(_, desktop_state)| evidence.desktop = Some(desktop_state))
                 }
-                RunStep::Screenshot { name, source } => self
-                    .screenshot(held, Some(&client), name, *source, None)
-                    .await
-                    .map(|shot| evidence.screenshots.push(shot)),
+                RunStep::Screenshot { name, source } => {
+                    self.ensure_desktop(held, &client, spec, *source, evidence)
+                        .await?;
+                    self.screenshot(held, Some(&client), name, *source, None)
+                        .await
+                        .map(|shot| evidence.screenshots.push(shot))
+                }
             };
             result.map_err(|err| err.context(&format!("steps[{index}]")))?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_desktop(
+        &self,
+        held: &Held,
+        client: &GuestClient,
+        spec: &RunSpec,
+        source: ScreenshotCaptureMode,
+        evidence: &mut Evidence,
+    ) -> Result<(), DaemonError> {
+        if spec.os != GuestOs::Windows
+            || spec.display == DisplaySpec::None
+            || source == ScreenshotCaptureMode::Host
+        {
+            return Ok(());
+        }
+        let waited = self
+            .wait_desktop_ready(held, client, self.config.ready_timeout)
+            .await;
+        match (source, waited) {
+            (ScreenshotCaptureMode::Guest, state) => evidence.desktop = Some(state?),
+            (ScreenshotCaptureMode::Auto, Ok(state)) => evidence.desktop = Some(state),
+            (ScreenshotCaptureMode::Auto, Err(_)) | (ScreenshotCaptureMode::Host, _) => {}
         }
         Ok(())
     }

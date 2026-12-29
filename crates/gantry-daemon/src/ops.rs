@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gantry_guest_protocol::{AgentRequest, GuestClient};
 use gantry_vm::{
-    GantryExitCode, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence,
-    ScreenshotSource, check_owner_permission, now_epoch_secs,
+    GantryExitCode, GuestOs, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode,
+    ScreenshotEvidence, ScreenshotSource, check_owner_permission, now_epoch_secs,
 };
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -189,7 +189,7 @@ impl LeaseManager {
                 wait_ms,
             } => {
                 program(&argv)?;
-                let (held, client) = self.acquire(&lease_id, &owner).await?;
+                let (mut held, client) = self.acquire(&lease_id, &owner).await?;
                 let request = AgentRequest::GuiLaunch {
                     argv,
                     cwd,
@@ -197,8 +197,16 @@ impl LeaseManager {
                     secret_env,
                     wait_ms,
                 };
-                let work = guest::gui_launch(&client, request, wait_ms);
+                let work = async {
+                    if held.lease.os == GuestOs::Windows {
+                        let _ = self
+                            .wait_desktop_ready(&held, &client, self.config.ready_timeout)
+                            .await?;
+                    }
+                    guest::gui_launch(&client, request, wait_ms).await
+                };
                 let (pid, desktop_state) = self.operate(&held, work).await?;
+                held.vm.desktop = Some(desktop_state);
                 DaemonResponse::GuiLaunched { pid, desktop_state }
             }
             DaemonRequest::Screenshot {
@@ -223,7 +231,27 @@ impl LeaseManager {
                         client.ok().and_then(Result::ok)
                     }
                 };
-                let work = self.screenshot(&held, client.as_ref(), &name, source, output_path);
+                let work = async {
+                    if held.lease.os == GuestOs::Windows
+                        && let Some(ref client) = client
+                    {
+                        match source {
+                            ScreenshotCaptureMode::Guest => {
+                                let _ = self
+                                    .wait_desktop_ready(&held, client, self.config.ready_timeout)
+                                    .await?;
+                            }
+                            ScreenshotCaptureMode::Auto => {
+                                let _ = self
+                                    .wait_desktop_ready(&held, client, AUTO_GUEST_LIMIT)
+                                    .await;
+                            }
+                            ScreenshotCaptureMode::Host => {}
+                        }
+                    }
+                    self.screenshot(&held, client.as_ref(), &name, source, output_path)
+                        .await
+                };
                 let screenshot = self.operate(&held, work).await?;
                 DaemonResponse::ScreenshotSaved { screenshot }
             }
@@ -340,8 +368,8 @@ impl LeaseManager {
                 Err(err) => guest_error = Some(err),
             }
         }
-        // QEMU writes PPM.
-        let path = save_as("ppm");
+        // QEMU writes PNG when given a .png path.
+        let path = save_as("png");
         let backend = self.backend(&held.lease.backend)?;
         if let Err(err) = backend.screenshot(&held.handle(), &path).await {
             let guest = guest_error.map_or_else(String::new, |err| format!("; guest: {err}"));

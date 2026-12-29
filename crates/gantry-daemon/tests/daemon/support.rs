@@ -24,9 +24,8 @@ use gantry_guest_protocol::{
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
     AdmissionWrapper, BootSpec, GantryReceipt, GuestOs, HostReadiness, LaunchMode, LeaseRecord,
-    LeaseState, LeaseStore, QemuDesktopBackend, RunSpec, VmBackend, VmError, VmExitStatus,
-    VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process, probe_host_readiness,
-    read_linux_pid_start_ticks,
+    LeaseState, LeaseStore, RunSpec, VmBackend, VmError, VmExitStatus, VmHandle, VmRuntimeState,
+    VmSpec, pid_matches_live_process, probe_host_readiness, read_linux_pid_start_ticks,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -249,6 +248,13 @@ impl Desktop for ReadyDesktop {
                     code: ProtocolErrorCode::Internal,
                     message: detail,
                 }
+            } else if argv == ["ok"] {
+                AgentResponse::GuiLaunchReply {
+                    pid: Some(42),
+                    launched: true,
+                    desktop_state: DesktopState::DesktopReady,
+                    detail: None,
+                }
             } else {
                 AgentResponse::GuiLaunchReply {
                     pid: None,
@@ -302,6 +308,23 @@ impl FakeGuest {
             Ok(broker.state() == DesktopState::DesktopReady)
         })
         .await?;
+        Ok(Self {
+            broker: Some(broker),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn with_delayed_desktop(delay: Duration) -> TestResult<Self> {
+        let (broker, token) = (SessionBroker::new(), BootToken::generate()?);
+        broker.service_ready();
+        let (service, helper) = tokio::io::duplex(64 * 1024);
+        let (server, encoded) = (broker.clone(), token.encode());
+        tokio::spawn(async move { server.serve(service, &token).await });
+        let token = BootToken::parse(encoded.as_bytes())?;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = serve_helper(helper, &token, ReadyDesktop).await;
+        });
         Ok(Self {
             broker: Some(broker),
             ..Self::default()
@@ -429,7 +452,7 @@ impl Host {
     ) -> TestResult<Self> {
         let backends = Backends {
             linux_direct: Arc::<FakeBackend>::clone(&backend),
-            qemu_uefi: Arc::new(QemuDesktopBackend::default()),
+            qemu_uefi: Arc::<FakeBackend>::clone(&backend),
         };
         let connector = Arc::<FakeGuest>::clone(&guest);
         let manager = LeaseManager::open(config.clone(), backends, connector).await?;

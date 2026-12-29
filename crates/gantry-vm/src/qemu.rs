@@ -267,12 +267,26 @@ async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<Stri
 }
 
 /// Captures a host-side diagnostic screenshot via QMP `screendump` (works even when the guest hangs).
+/// Writes PNG when `output_path` ends with `.png` (QEMU native PNG encoder), otherwise raw PPM.
 pub async fn qmp_screendump(qmp_socket: &Path, output_path: &Path) -> Result<(), VmError> {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert(
+        "filename".to_owned(),
+        serde_json::Value::String(output_path.display().to_string()),
+    );
+    if output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        arguments.insert(
+            "format".to_owned(),
+            serde_json::Value::String("png".to_owned()),
+        );
+    }
     let cmd = serde_json::json!({
         "execute": "screendump",
-        "arguments": {
-            "filename": output_path.display().to_string()
-        }
+        "arguments": arguments,
     })
     .to_string();
     let _ = qmp_execute(qmp_socket, &cmd).await?;

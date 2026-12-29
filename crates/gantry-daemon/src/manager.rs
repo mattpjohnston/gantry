@@ -803,6 +803,51 @@ impl LeaseManager {
         }
     }
 
+    /// Polls `DesktopStateQuery` (never a second `Ping`, which terminates Windows GUI apps) until
+    /// a Windows guest reaches `DesktopReady` or a terminal locked/secure-desktop state.
+    pub(crate) async fn wait_desktop_ready(
+        &self,
+        held: &Held,
+        client: &GuestClient,
+        limit: Duration,
+    ) -> Result<DesktopState, DaemonError> {
+        if held.vm.desktop == Some(DesktopState::DesktopReady) {
+            return Ok(DesktopState::DesktopReady);
+        }
+        if held.lease.os != GuestOs::Windows {
+            return Ok(held.vm.desktop.unwrap_or(DesktopState::ServiceReady));
+        }
+        let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
+        let probe = self.probe(&held.lease);
+        let limit = probe.limit(limit).await;
+        let mut last = held.vm.desktop.unwrap_or(DesktopState::ServiceReady);
+        let ready = async {
+            loop {
+                let state = guest::desktop_state(client).await?;
+                if matches!(
+                    state,
+                    DesktopState::DesktopReady
+                        | DesktopState::DesktopLocked
+                        | DesktopState::SecureDesktopActive
+                ) {
+                    return Ok(state);
+                }
+                if matches!(backend.inspect(&handle).await, Ok(VmRuntimeState::Stopped)) {
+                    return Err(DaemonError::infra(format!(
+                        "the VM stopped while waiting for desktop readiness (last state: {state:?})"
+                    )));
+                }
+                last = state;
+                sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = ready => result,
+            () = limit.reached() => Ok(last),
+        }
+    }
+
     /// Tears down a VM that could not be started. Returns `err` with a receipt.
     pub(crate) async fn abandon(
         &self,

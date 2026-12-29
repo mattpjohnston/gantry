@@ -587,6 +587,22 @@ async fn launch(
     }
 }
 
+/// Queries the guest agent's current desktop state without resetting the active Windows session.
+pub(crate) async fn desktop_state(client: &GuestClient) -> Result<DesktopState, DaemonError> {
+    match client
+        .call(AgentRequest::DesktopStateQuery, CALL_TIMEOUT)
+        .await
+        .map_err(|err| lost(&err))?
+        .body
+    {
+        AgentResponse::DesktopStateReply { state, .. } => Ok(state),
+        AgentResponse::ErrorReply { message, .. } => {
+            Err(DaemonError::infra(format!("desktop state: {message}")))
+        }
+        _ => Err(unexpected()),
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
