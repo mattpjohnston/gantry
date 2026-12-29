@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use gantry_guest_protocol::{
     AgentRequest, AgentResponse, AsyncIo, CloudHypervisorVsockTransport, DesktopState, ExecHandle,
-    FrameKind, GuestClient, GuestTransport, PROTOCOL_VERSION, ProtocolError, Reply,
-    ScreenshotFormat, SecretEnv, StreamEvent, VirtioSerialHostTransport,
+    FrameKind, GuestClient, GuestTransport, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
+    Reply, ScreenshotFormat, SecretEnv, StreamEvent, VirtioSerialHostTransport,
 };
 use gantry_vm::{
     GantryExitCode, LeaseRecord, WorkspaceOptions, compute_host_diff, extract_workspace_confined,
@@ -238,24 +238,28 @@ impl Output {
             session: args.session,
             max_output_bytes: self.limit as u64,
         };
-        let start = async {
-            // Cede can pause the VM before it answers.
-            let reply = call_unpaused(client, request, CALL_TIMEOUT, probe).await;
-            let (_, mut stream) = started(reply)?;
-            // There is no input. Failing to say so also ends the output below.
-            let _ = stream.input.close().await;
-            Ok::<_, DaemonError>(stream)
-        };
-        let started = tokio::select! {
+        // Cede can pause the VM before it answers.
+        let start = call_unpaused(client, request, CALL_TIMEOUT, probe);
+        tokio::pin!(start);
+        let (reply, overdue) = tokio::select! {
             biased;
-            () = deadline.reached() => return Ok(End::TimedOut),
-            started = start => started,
+            // The guest may still start the command. Only its answer names what is to be stopped.
+            () = deadline.reached() => (start.await, true),
+            reply = &mut start => (reply, false),
         };
-        // Dropping the call or the stream cancels the command, also if the guest starts it later.
-        if deadline.is_over().await {
-            return Ok(End::TimedOut);
+        let (_, mut stream) = started(reply)?;
+        if overdue || deadline.is_over().await {
+            return self.stop_overdue(client, &mut stream, probe).await;
         }
-        let mut stream = started?;
+        tokio::select! {
+            biased;
+            () = deadline.reached() => {}
+            // There is no input. Failing to say so also ends the output below.
+            _ = stream.input.close() => {}
+        }
+        if deadline.is_over().await {
+            return self.stop_overdue(client, &mut stream, probe).await;
+        }
         let cut_off = deadline.extended(grace);
         let cut_off = cut_off.reached();
         tokio::pin!(cut_off);
@@ -263,9 +267,7 @@ impl Output {
             let event = tokio::select! {
                 biased;
                 () = &mut cut_off => {
-                    let _ = stream.input.cancel(CALL_TIMEOUT).await;
-                    self.truncated = true;
-                    return Ok(End::TimedOut);
+                    return self.stop_overdue(client, &mut stream, probe).await;
                 }
                 event = stream.output.recv() => event.map_err(|err| lost(&err))?,
             };
@@ -304,6 +306,60 @@ impl Output {
             }
         }
     }
+
+    /// Ends a command whose time is up. It has only timed out once the guest has stopped it.
+    async fn stop_overdue(
+        &mut self,
+        client: &GuestClient,
+        stream: &mut ExecHandle,
+        probe: &PauseProbe,
+    ) -> Result<End, DaemonError> {
+        self.truncated = true;
+        cancel_and_confirm(client, stream, probe).await?;
+        Ok(End::TimedOut)
+    }
+}
+
+/// Cancels a command and waits until the guest says that it has ended. An error means that it may
+/// still run.
+async fn cancel_and_confirm(
+    client: &GuestClient,
+    stream: &mut ExecHandle,
+    probe: &PauseProbe,
+) -> Result<(), DaemonError> {
+    let request = AgentRequest::ExecCancel {
+        stream_id: stream.input.stream_id(),
+    };
+    let reply = call_unpaused(client, request, CALL_TIMEOUT, probe).await;
+    let ended = match reply.map(|reply| reply.body) {
+        Ok(AgentResponse::ExecExit { .. }) => true,
+        // It ended first. Then its exit is on the way, or here already behind its output.
+        Ok(AgentResponse::ErrorReply {
+            code: ProtocolErrorCode::NotFound,
+            ..
+        }) => {
+            let limit = probe.limit(CALL_TIMEOUT).await;
+            let exit = async {
+                loop {
+                    match stream.output.recv().await {
+                        Ok(StreamEvent::Data(_)) => {}
+                        event => break event,
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                event = exit => {
+                    matches!(event, Ok(StreamEvent::Finished(AgentResponse::ExecExit { .. })))
+                }
+                () = limit.reached() => false,
+            }
+        }
+        _ => false,
+    };
+    ended.then_some(()).ok_or_else(|| {
+        DaemonError::undetermined("timed out and could not confirm the guest stopped the command")
+    })
 }
 
 fn redact(bytes: &[u8], secrets: &SecretEnv, truncated: bool) -> String {

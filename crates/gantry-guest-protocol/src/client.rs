@@ -182,6 +182,11 @@ impl StreamInput {
         Ok(())
     }
 
+    /// The ID of this stream, for an `ExecCancel` with other limits than `cancel` has.
+    pub fn stream_id(&self) -> u32 {
+        self.stream.id
+    }
+
     pub async fn cancel(&self, limit: Duration) -> Result<Reply> {
         let request = AgentRequest::ExecCancel {
             stream_id: self.stream.id,

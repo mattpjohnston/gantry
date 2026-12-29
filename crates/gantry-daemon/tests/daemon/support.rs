@@ -54,7 +54,7 @@ pub(crate) struct FakeBackend {
     pub(crate) destroys: AtomicUsize,
     /// The handle of the latest `destroy`.
     pub(crate) destroyed: Mutex<Option<VmHandle>>,
-    /// `boot` succeeds, but the leases in this state directory cannot be read or saved any more.
+    /// Once `boot` ends, the leases in this state directory cannot be read or saved any more.
     pub(crate) lose_ledger: Mutex<Option<PathBuf>>,
     pub(crate) no_display: AtomicBool,
 }
@@ -105,7 +105,17 @@ impl VmBackend for FakeBackend {
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
         lock(&self.boots).push(spec.admission);
+        let lose = || {
+            let ledger = lock(&self.lose_ledger).take();
+            ledger
+                .map_or(Ok(()), |state_dir| lose_ledger(&state_dir))
+                .map_err(|source| VmError::Io {
+                    op: "lose ledger",
+                    source,
+                })
+        };
         if let Some(code) = *lock(&self.refuse) {
+            lose()?;
             return Err(VmError::CommandFailed {
                 cmd: "vmm/admission launcher".to_owned(),
                 code,
@@ -128,13 +138,7 @@ impl VmBackend for FakeBackend {
         };
         lock(&self.children).insert(handle.vm_id.clone(), child);
         write_marker(handle)?;
-        let ledger = lock(&self.lose_ledger).take();
-        ledger
-            .map_or(Ok(()), |state_dir| lose_ledger(&state_dir))
-            .map_err(|source| VmError::Io {
-                op: "lose ledger",
-                source,
-            })
+        lose()
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
@@ -312,6 +316,11 @@ impl FakeGuest {
 
     pub(crate) fn stall(&self, text: &'static str, time: Duration) {
         *lock(&self.stall) = Some((text, time));
+    }
+
+    /// Ends the stall for data that is sent from now on.
+    pub(crate) fn clear_stall(&self) {
+        *lock(&self.stall) = None;
     }
 
     /// Cuts every connection, as if the guest had crashed.

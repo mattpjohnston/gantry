@@ -117,6 +117,8 @@ impl LeaseManager {
             .as_ref()
             .is_err_and(|err| err.exit_code == GantryExitCode::Undetermined)
         {
+            // A command may still run. The guest ends it when its connection closes.
+            held.vm.client = None;
             return outcome;
         }
         // The workspace of a failed run shows what went wrong.

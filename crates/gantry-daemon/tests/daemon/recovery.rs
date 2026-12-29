@@ -1,6 +1,7 @@
 //! What a new daemon does with the leases of one that died.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::support::{
     FakeGuest, Host, JOB, NO_FILES, OWNER, TestResult, boot_spec, eventually, install, lock_ledger,
-    runtime_files, sh, spec,
+    restore_ledger, runtime_files, sh, spec,
 };
 
 fn is_running(lease: &LeaseRecord) -> bool {
@@ -458,6 +459,121 @@ async fn a_vm_whose_boot_the_daemon_did_not_survive_is_destroyed_unless_unproven
         );
         assert_eq!(runtime_files(&lease)?, NO_FILES);
     }
+    Ok(())
+}
+
+/// Boots a VM under Cede whose daemon dies before it can record the outcome. Only the marker of the
+/// driver names the job.
+async fn crash_during_cede_boot(dir: &Path) -> TestResult<(LeaseStore, LeaseRecord)> {
+    install(&dir.join("fake-vmm"), FAKE_VMM)?;
+    install(&dir.join("cede"), &FAKE_CEDE.replace("JOB", JOB))?;
+    fs::write(dir.join("base.raw"), "disk")?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    let lease = create(&manager, dir).await?;
+    drop(manager);
+    let store = LeaseStore::open(dir.join("state"))?;
+    forget_boot(&store, &lease)?;
+    Ok((store, lease))
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// The driver deletes its marker with the VM. The teardown then fails, and a later daemon has to
+/// finish it from the lease alone.
+#[tokio::test]
+async fn a_recovered_job_is_still_known_after_the_driver_has_forgotten_it() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let (store, lease) = crash_during_cede_boot(dir).await?;
+    let stored =
+        || -> TestResult<LeaseRecord> { Ok(store.get(&lease.lease_id)?.ok_or("no lease")?) };
+    assert_eq!(stored()?.cede_job_id, None);
+    store.save(&LeaseRecord {
+        cleanup_artifacts_on_release: true,
+        ..stored()?
+    })?;
+    // Nothing can be deleted from here.
+    let artifacts = dir.join("state/artifacts");
+    set_mode(&artifacts, 0o555)?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    drop(manager);
+    let pending = stored()?;
+    set_mode(&artifacts, 0o755)?;
+    assert!(!is_running(&lease) && dir.join("stopped").exists());
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    assert_eq!(pending.state, LeaseState::Destroying);
+    assert_eq!(pending.cede_job_id.as_deref(), Some(JOB));
+    assert_eq!(store.total_committed_memory_mib()?, 64);
+
+    open(dir, AdmissionMode::Cede).await?;
+    assert_eq!(stored()?.state, LeaseState::Released);
+    assert_eq!(store.total_committed_memory_mib()?, 0);
+    assert!(!lease.artifact_dir.ok_or("no artifacts")?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recovered_job_is_not_stopped_before_it_is_recorded() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let (store, lease) = crash_during_cede_boot(dir).await?;
+    let stored =
+        || -> TestResult<LeaseRecord> { Ok(store.get(&lease.lease_id)?.ok_or("no lease")?) };
+    // A daemon that cannot save leases does not even start, so the ledger fails once it has. Until
+    // then an incomplete marker keeps it from tearing the VM down.
+    let complete = forget_vmm(&lease, "cede_job_pending")?.to_string();
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    let marker = lease.runtime_dir.join(".instance.json");
+    fs::write(&marker, &complete)?;
+
+    let leases = dir.join("state/leases");
+    set_mode(&leases, 0o555)?;
+    let swept = manager.sweep().await;
+    set_mode(&leases, 0o755)?;
+    let (released, pending) = swept?;
+    assert_eq!((released.len(), pending), (0, vec![lease.lease_id.clone()]));
+    assert!(is_running(&lease) && !dir.join("cancelled").exists());
+    assert!(lease.runtime_dir.join("rootfs.raw").exists());
+    assert_eq!(fs::read_to_string(&marker)?, complete);
+    let unchanged = stored()?;
+    assert_eq!(unchanged.state, LeaseState::Destroying);
+    assert_eq!((unchanged.pid, unchanged.cede_job_id), (None, None));
+
+    let (released, _) = manager.sweep().await?;
+    assert_eq!(released, [lease.lease_id.as_str()]);
+    assert_eq!(stored()?.state, LeaseState::Released);
+    assert!(!is_running(&lease) && dir.join("stopped").exists());
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    Ok(())
+}
+
+/// The lease still says that Cede was to launch the VM. Without the marker, nothing would show that
+/// it never did.
+#[tokio::test]
+async fn a_failed_cede_boot_that_was_not_recorded_keeps_the_marker() -> TestResult {
+    let host = Host::start_with(FakeGuest::default(), |config| {
+        config.admission = AdmissionMode::Cede;
+    })
+    .await?;
+    let state_dir = host.config.state_dir.clone();
+    *host.backend.refuse.lock().map_err(|err| err.to_string())? = Some(1);
+    *host
+        .backend
+        .lose_ledger
+        .lock()
+        .map_err(|err| err.to_string())? = Some(state_dir.clone());
+    assert!(host.create(json!({})).await.is_err());
+    assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 0);
+    restore_ledger(&state_dir)?;
+    let lease = host.only_lease()?;
+    assert_eq!(lease.launch_mode, LaunchMode::Cede);
+    assert_eq!(runtime_files(&lease)?, [".instance.json", "rootfs.raw"]);
+
+    host.reconcile().await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::Released);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
     Ok(())
 }
 

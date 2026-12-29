@@ -19,7 +19,7 @@ pub use backend::{
 pub use cloud_hypervisor::{
     CloudHypervisorBackend, CloudHypervisorVmConfig, TerminateOutcome, build_vm_config,
     build_vmm_launch_argv, clone_rootfs_cow, preserve_runtime_files_for_forensics,
-    remove_kept_subdir_if_vacant, terminate_verified_pid, unix_http_put,
+    remove_kept_subdir_if_vacant, resolve_recorded_launch, terminate_verified_pid, unix_http_put,
 };
 pub use firewall::{EgressPolicy, FirewallSpec, render_nftables_ruleset};
 pub use lease::{

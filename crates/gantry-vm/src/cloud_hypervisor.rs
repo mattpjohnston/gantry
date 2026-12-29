@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
@@ -528,10 +528,14 @@ impl CloudHypervisorBackend {
 
         let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
+        // Never write into a file of an earlier VM, which may have other names.
+        let config_path = spec.runtime_dir.join("vm-config.json");
+        remove_path(&rootfs_clone_path)?;
+        remove_path(&config_path)?;
         let _used_cow =
             clone_rootfs_cow(base_rootfs_path, &rootfs_clone_path, spec.clone_policy).await?;
 
-        tokio::fs::write(spec.runtime_dir.join("vm-config.json"), config_json)
+        tokio::fs::write(config_path, config_json)
             .await
             .map_err(|source| VmError::Io {
                 op: "write vm-config.json",
@@ -1285,6 +1289,19 @@ fn recover_launch(handle: &VmHandle, marker: Option<&InstanceMarker>) -> Result<
     Ok(known)
 }
 
+/// Completes a handle that a daemon recorded before a boot during which it died, from the driver's own
+/// record of that boot. `destroy` does the same, but deletes that record. So save the result first,
+/// or nothing can prove any more that the VMM has stopped.
+///
+/// Stops nothing. Fails if a process may have been started that no record names.
+pub async fn resolve_recorded_launch(handle: &VmHandle) -> Result<VmHandle, VmError> {
+    let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
+    let marker = lock
+        .as_ref()
+        .map_or(Ok(None), RuntimeDirLock::read_marker)?;
+    recover_launch(handle, marker.as_ref())
+}
+
 /// Finds the Cede job that runs the VMM of `handle`, from the handle and the marker of its runtime
 /// directory. Returns `None` if the VMM was launched directly or never booted.
 ///
@@ -1368,8 +1385,8 @@ impl From<SpawnError> for VmError {
 ///
 /// The VMM can run before anything about it is recorded. So the marker first reserves the launch,
 /// which protects the disk if this daemon dies or cannot write the marker again. The reservation
-/// stays if a `cede run` client was started but lost. If nothing was started, the handle and the
-/// marker name no VMM.
+/// stays if a `cede run` client was started but lost, and the handle then matches it. If nothing was
+/// started, the handle names no VMM, and no boot unless its helper process is from this one.
 pub(crate) async fn launch_vmm(
     children: &OwnedChildren,
     lock: &RuntimeDirLock,
@@ -1380,6 +1397,14 @@ pub(crate) async fn launch_vmm(
     cede: Option<&CedeCli>,
 ) -> Result<Arc<OwnedChild>, VmError> {
     children.ensure_vacant(&handle.vm_id).await?;
+    // Forget an earlier boot, or a retry after a failure below would use its ID again. A copy of the
+    // handle from that boot would then name the VMM of the retry.
+    let has_current_aux =
+        handle.aux_pid.is_some() && handle.boot_id.as_deref() == Some(boot_id.as_str());
+    if !has_current_aux {
+        handle.boot_id = None;
+        (handle.aux_pid, handle.aux_pid_start_ticks) = (None, None);
+    }
     (handle.pid, handle.pid_start_ticks, handle.cede_job_id) = (None, None, None);
     handle.launch_mode = LaunchMode::Unknown;
     let launch_mode = match cede {
@@ -1398,7 +1423,10 @@ pub(crate) async fn launch_vmm(
             Ok(vmm)
         }
         Err(SpawnError::NotStarted(err)) => Err(lock.give_up_reservation(handle, err)),
-        Err(err) => Err(err.into()),
+        Err(SpawnError::LostClient(err)) => {
+            (handle.boot_id, handle.launch_mode) = (Some(boot_id), launch_mode);
+            Err(err)
+        }
     }
 }
 
@@ -2083,13 +2111,6 @@ impl RuntimeDirLock {
         let (Some(instance_id), Some(disk_name)) = (&handle.instance_id, disk_name) else {
             return Err(refuse("its handle does not identify it".to_owned()));
         };
-        let provenance = |(disk_dev, disk_ino)| KeptProvenance {
-            instance_id: instance_id.clone(),
-            boot_id: handle.boot_id.clone(),
-            disk_name: disk_name.to_owned(),
-            disk_dev,
-            disk_ino,
-        };
         // Missing if an earlier teardown got as far as deleting it.
         let disk = regular_file_id(&dir.join(disk_name))?;
         let kept = dir.join(subdir);
@@ -2099,13 +2120,21 @@ impl RuntimeDirLock {
                 .then(|| regular_file_id(&kept.join(disk_name)))
                 .transpose()?
                 .flatten();
-            let is_own = match kept_disk {
-                Some(id) if disk.is_none_or(|disk| disk == id) => {
-                    KeptProvenance::read(&kept)? == Some(provenance(id))
-                }
-                _ => false,
+            let is_own = |copy: (u64, u64), record: &KeptProvenance| {
+                let source = (record.source_disk_dev, record.source_disk_ino);
+                record.instance_id == *instance_id
+                    && record.boot_id == handle.boot_id
+                    && record.disk_name == disk_name
+                    && copy == (record.kept_disk_dev, record.kept_disk_ino)
+                    // Whoever writes to a shared file changes the evidence.
+                    && copy != source
+                    && disk.is_none_or(|disk| disk == source)
             };
-            return is_own
+            let accepted = match kept_disk {
+                Some(copy) => KeptProvenance::read(&kept)?.is_some_and(|r| is_own(copy, &r)),
+                None => false,
+            };
+            return accepted
                 .then_some(())
                 .ok_or_else(|| refuse(format!("{} is not a copy of its disk", kept.display())));
         }
@@ -2114,21 +2143,35 @@ impl RuntimeDirLock {
                 "no .instance.json shows that they are its own".to_owned(),
             ));
         }
-        let Some(disk) = disk else {
+        let Some(source_disk) = disk else {
             return Err(refuse(format!("{disk_name} is missing")));
         };
         let partial = dir.join(partial_name(subdir));
         remove_path(&partial)?;
-        let copied = link_tree(dir, &partial, &[&kept, &partial])
-            .and_then(|()| provenance(disk).write(&partial))
-            .and_then(|()| std::fs::rename(&partial, &kept));
-        copied.map_err(|source| {
-            // The disk has another name still. Do not let this one outlive it.
-            let _ = remove_path(&partial);
-            VmError::Io {
+        let copy = || {
+            let failed = |source| VmError::Io {
                 op: "keep runtime files",
                 source,
-            }
+            };
+            copy_tree(dir, &partial, &[&kept, &partial]).map_err(failed)?;
+            let kept_disk = regular_file_id(&partial.join(disk_name))?
+                .filter(|kept_disk| *kept_disk != source_disk)
+                .ok_or_else(|| refuse(format!("{disk_name} was not copied")))?;
+            let record = KeptProvenance {
+                instance_id: instance_id.clone(),
+                boot_id: handle.boot_id.clone(),
+                disk_name: disk_name.to_owned(),
+                source_disk_dev: source_disk.0,
+                source_disk_ino: source_disk.1,
+                kept_disk_dev: kept_disk.0,
+                kept_disk_ino: kept_disk.1,
+            };
+            record.write(&partial).map_err(failed)?;
+            std::fs::rename(&partial, &kept).map_err(failed)
+        };
+        copy().inspect_err(|_| {
+            // An incomplete copy only takes up space.
+            let _ = remove_path(&partial);
         })
     }
 }
@@ -2141,8 +2184,12 @@ struct KeptProvenance {
     instance_id: String,
     boot_id: Option<String>,
     disk_name: String,
-    disk_dev: u64,
-    disk_ino: u64,
+    /// The disk of the VM, which teardown deletes.
+    source_disk_dev: u64,
+    source_disk_ino: u64,
+    /// The private copy of it beside this record.
+    kept_disk_dev: u64,
+    kept_disk_ino: u64,
 }
 
 impl KeptProvenance {
@@ -2189,8 +2236,8 @@ fn partial_name(subdir: &str) -> String {
     format!("{subdir}.tmp")
 }
 
-/// Hard-links the regular files below `from`, except hidden ones and those below `skip`.
-fn link_tree(from: &Path, to: &Path, skip: &[&Path]) -> std::io::Result<()> {
+/// Copies the regular files below `from`, except hidden ones and those below `skip`.
+fn copy_tree(from: &Path, to: &Path, skip: &[&Path]) -> std::io::Result<()> {
     let entries: Vec<_> = std::fs::read_dir(from)?.collect::<Result<_, _>>()?;
     std::fs::create_dir(to)?;
     for entry in entries {
@@ -2199,18 +2246,47 @@ fn link_tree(from: &Path, to: &Path, skip: &[&Path]) -> std::io::Result<()> {
             continue;
         }
         if kind.is_dir() {
-            link_tree(&path, &to.join(name), skip)?;
+            copy_tree(&path, &to.join(name), skip)?;
         } else if kind.is_file() && !name.as_encoded_bytes().starts_with(b".") {
-            std::fs::hard_link(path, to.join(name))?;
+            copy_regular_file(&path, &to.join(name))?;
         }
     }
     Ok(())
 }
 
+/// Copies `src` to the new file `dst`, with its permissions. Never a hard link: a later VM in the same
+/// runtime directory could write through it. Shares the blocks if the filesystem can.
+fn copy_regular_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let not_a_file = || {
+        let problem = format!("{} is not a regular file", src.display());
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, problem)
+    };
+    // Opening anything else, such as a FIFO, could block.
+    if !std::fs::symlink_metadata(src)?.is_file() {
+        return Err(not_a_file());
+    }
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(src)?;
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(meta.mode() & 0o777)
+        .open(dst)?;
+    std::io::copy(&mut source, &mut copy).map(drop)
+}
+
 const MARKER_FILE: &str = ".instance.json";
 
-/// Hard-links the files of a VM into `subdir` of its runtime directory, under the lock of that
-/// directory. The links outlive `destroy`, which is the only way to stop a VMM and deletes its disk.
+/// Copies the files of a VM into `subdir` of its runtime directory, under the lock of that directory.
+/// The copies outlive `destroy`, which is the only way to stop a VMM and deletes its disk, and a later
+/// VM in the same directory. A guest that still runs can write to its disk meanwhile, so power it off
+/// first if it answers.
 ///
 /// Can be repeated. `subdir` appears only once it is complete, with a record of the VM and its disk.
 /// An existing one is accepted only if that record matches, also after `destroy` has deleted the disk.
@@ -2282,7 +2358,7 @@ fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
 }
 
 /// Removes a file or a directory tree. Succeeds if there is none.
-fn remove_path(path: &Path) -> Result<(), VmError> {
+pub(crate) fn remove_path(path: &Path) -> Result<(), VmError> {
     let removed = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),

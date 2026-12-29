@@ -609,26 +609,69 @@ async fn an_expired_lease_is_not_renewed_while_an_operation_waits_for_admission(
     Ok(())
 }
 
-/// The command would end at once, but the guest gets the request only after its time is up.
+/// The guest gets the request only after the time of the command is up. One command would end at once.
+/// The other would still run after the caller was told that it has timed out.
 #[tokio::test]
 async fn a_command_that_starts_too_late_has_timed_out() -> TestResult {
+    const STALL: Duration = Duration::from_millis(1500);
     let direct = Host::start().await?;
     let (under_cede, _bin) = cede_host().await?;
     for host in [direct, under_cede] {
         let (lease, _) = host.create(json!({})).await?;
-        host.guest.stall("exec_start", Duration::from_millis(1500));
-        let request = exec(&lease, "echo done", json!({"timeout_secs": 1}));
-        let DaemonResponse::ExecFinished(result) = host.request(request).await? else {
-            return Err("unexpected response".into());
-        };
-        assert_eq!(result.exit_code, GantryExitCode::TimedOut);
-        assert_eq!((result.guest_exit_code, result.stdout.as_str()), (None, ""));
+        host.guest.stall("exec_start", STALL);
+        let late = host.path("late");
+        let slow = format!("sleep 1; echo late > {}", late.display());
+        for script in ["echo done", &slow] {
+            let begun = Instant::now();
+            let request = exec(&lease, script, json!({"timeout_secs": 1}));
+            let DaemonResponse::ExecFinished(result) = host.request(request).await? else {
+                return Err("unexpected response".into());
+            };
+            // Until the guest has the request, nobody can know that the command will not run.
+            assert!(begun.elapsed() >= STALL);
+            assert_eq!(result.exit_code, GantryExitCode::TimedOut);
+            assert_eq!((result.guest_exit_code, result.stdout.as_str()), (None, ""));
+        }
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!late.exists(), "the command outlived its timeout");
         // The connection can still be used.
         let next = host.shell(&lease, "echo next").await?;
         assert_eq!(next.stdout, "next\n", "{}", next.detail);
         assert_eq!(host.guest.connections.load(Ordering::Relaxed), 1);
     }
     Ok(())
+}
+
+/// Whether the command has stopped is unknown, so nothing may use its connection again.
+#[tokio::test]
+async fn a_late_command_that_the_guest_does_not_confirm_is_undetermined() -> TestResult {
+    let direct = Host::start().await?;
+    let (under_cede, _bin) = cede_host().await?;
+    // Without Cede the guest itself ends the command in time, so it is never asked to.
+    let (cancel, _other_bin) = cede_host().await?;
+    let check = async |host: &Host, stalled| {
+        let (lease, _) = host.create(json!({})).await?;
+        host.guest.stall(stalled, Duration::from_secs(6));
+        let request = exec(&lease, "sleep 30", json!({"timeout_secs": 1}));
+        let DaemonResponse::ExecFinished(result) = host.request(request).await? else {
+            return Err("unexpected response".into());
+        };
+        assert_eq!(result.exit_code, GantryExitCode::Undetermined, "{stalled}");
+        assert!(!result.timed_out && result.guest_exit_code.is_none());
+        assert_eq!(host.guest.connections.load(Ordering::Relaxed), 1);
+
+        host.guest.clear_stall();
+        let next = host.shell(&lease, "echo next").await?;
+        assert_eq!(next.stdout, "next\n", "{}", next.detail);
+        assert_eq!(host.guest.connections.load(Ordering::Relaxed), 2);
+        TestResult::Ok(())
+    };
+    let (one, two, three) = tokio::join!(
+        check(&direct, "exec_start"),
+        check(&under_cede, "exec_start"),
+        check(&cancel, "exec_cancel"),
+    );
+    one.and(two).and(three)
 }
 
 #[test]

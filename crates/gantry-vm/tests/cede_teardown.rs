@@ -894,14 +894,145 @@ async fn failed_direct_spawn_gives_up_the_reservation() -> TestResult {
     Ok(())
 }
 
+/// Boots a VM as a daemon does, lets it exit, fails to boot it again and then succeeds. What the daemon
+/// had recorded before the first boot must not name the VMM of the last one.
+async fn reboot_after_failure(
+    driver: Driver,
+    admission: AdmissionWrapper,
+    has_tpm: bool,
+    failure: &str,
+) -> TestResult {
+    let (host, mut handle, recorded) = boot_and_crash_with(driver, admission, has_tpm).await?;
+    let vmm = match admission {
+        AdmissionWrapper::Direct => handle.pid.zip(handle.pid_start_ticks),
+        AdmissionWrapper::Cede { .. } => host.recorded_vmm(),
+    };
+    let (vmm, ticks) = vmm.ok_or("no VMM was recorded")?;
+    let _ = terminate_verified_pid(vmm, Some(ticks)).await;
+    host.backend.wait(&handle).await?;
+    // The first backend has not reaped swtpm, so only another one can boot the VM again.
+    let other = host.restarted();
+    let backend = if let Some(swtpm) = handle.aux_pid {
+        let _ = terminate_verified_pid(swtpm, handle.aux_pid_start_ticks).await;
+        &other
+    } else {
+        &host.backend
+    };
+
+    let socket = handle.control_socket_path.clone();
+    let blocker = handle.runtime_dir.join(".instance.json.tmp");
+    match failure {
+        "marker" => fs::create_dir(&blocker)?,
+        "socket" => {
+            fs::remove_file(&socket)?;
+            fs::create_dir(&socket)?;
+        }
+        _ => fs::rename(host.path("fake-vmm"), host.path("away"))?,
+    }
+    let error = backend.boot(&mut handle, &host.spec).await;
+    let expected = match &error {
+        Err(VmError::Io { op, .. }) if failure == "marker" => *op == "write .instance.json",
+        Err(VmError::Io { op, .. }) => *op == "remove stale control socket",
+        Err(VmError::MissingCapability(_)) => failure == "missing VMM",
+        _ => false,
+    };
+    assert!(expected, "{failure}: {error:?}");
+    assert_eq!((&handle.boot_id, handle.pid), (&None, None));
+    assert_eq!(handle.launch_mode, LaunchMode::Unknown);
+    if failure != "marker" {
+        assert!(host.marker()?.get("boot_id").is_none());
+    }
+    match failure {
+        "marker" => fs::remove_dir(&blocker)?,
+        "socket" => fs::remove_dir(&socket)?,
+        _ => fs::rename(host.path("away"), host.path("fake-vmm"))?,
+    }
+
+    backend.boot(&mut handle, &host.spec).await?;
+    assert!(handle.boot_id.is_some());
+    assert_ne!(handle.boot_id, recorded.boot_id);
+    assert_eq!(
+        host.marker()?["boot_id"].as_str(),
+        handle.boot_id.as_deref()
+    );
+    for backend in [backend, &host.restarted()] {
+        assert!(backend.destroy(&recorded).await.is_err());
+    }
+    // The fake daemons take 300 ms to exit after a `SIGTERM`.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(is_running(&handle) && handle.primary_disk_path.exists());
+    backend.destroy(&handle).await?;
+    assert!(!is_running(&handle) && !handle.primary_disk_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_after_a_failed_reboot_is_not_taken_for_the_first_boot() -> TestResult {
+    use AdmissionWrapper::Direct;
+    for (driver, has_tpm) in [
+        (Driver::CloudHypervisor, false),
+        (Driver::Qemu, false),
+        (Driver::Qemu, true),
+    ] {
+        for (admission, failure) in [
+            (Direct, "marker"),
+            (Direct, "socket"),
+            (Direct, "missing VMM"),
+            (CEDE, "marker"),
+            (CEDE, "socket"),
+        ] {
+            reboot_after_failure(driver, admission, has_tpm, failure)
+                .await
+                .map_err(|err| format!("{driver:?} {admission:?} {has_tpm} {failure}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reboot_without_a_tpm_does_not_forget_an_unreaped_swtpm() -> TestResult {
+    let (host, mut handle, _) = boot_and_crash(Driver::Qemu, AdmissionWrapper::Direct).await?;
+    for (pid, ticks) in [
+        (handle.pid, handle.pid_start_ticks),
+        (handle.aux_pid, handle.aux_pid_start_ticks),
+    ] {
+        let _ = terminate_verified_pid(pid.ok_or("no pid")?, ticks).await;
+    }
+    host.backend.wait(&handle).await?;
+    fs::remove_dir_all(handle.runtime_dir.join("tpm"))?;
+    let (before, marker) = (handle.clone(), host.marker()?);
+    let error = host.backend.boot(&mut handle, &host.spec).await;
+    assert!(
+        format!("{error:?}").contains("is already booted"),
+        "{error:?}"
+    );
+    assert_eq!((&handle, host.marker()?), (&before, marker));
+    host.backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
+    Ok(())
+}
+
 /// Boots a VM as a daemon does, and returns its handle with what that daemon had recorded before the
 /// boot. It is all that is left if the daemon dies before it can record the outcome.
 async fn boot_and_crash(
     driver: Driver,
     admission: AdmissionWrapper,
 ) -> TestResult<(FakeHost, VmHandle, VmHandle)> {
+    boot_and_crash_with(driver, admission, driver == Driver::Qemu).await
+}
+
+async fn boot_and_crash_with(
+    driver: Driver,
+    admission: AdmissionWrapper,
+    has_tpm: bool,
+) -> TestResult<(FakeHost, VmHandle, VmHandle)> {
     let mut host = FakeHost::new(driver, json!({}))?;
     host.spec.admission = admission;
+    if let BootSpec::QemuUefi { base_tpm_dir, .. } = &mut host.spec.boot
+        && !has_tpm
+    {
+        *base_tpm_dir = None;
+    }
     let mut booted = host.backend.prepare(&host.spec).await?;
     booted.boot_id = Some("boot-1".to_owned());
     let mut recorded = booted.clone();

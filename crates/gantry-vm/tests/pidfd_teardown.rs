@@ -171,12 +171,18 @@ async fn cancelled_removal_of_kept_files_keeps_the_runtime_lock_until_it_ends() 
     let first = fs::read_dir(&kept)?.next().ok_or("no files")??.path();
     while first.exists() {
         assert!(Instant::now() < deadline, "removal never started");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
     }
     removing.abort();
     let _ = removing.await;
 
-    fs::File::open(dir.join(".runtime.lock"))?.lock()?;
+    let lock_file = fs::File::open(dir.join(".runtime.lock"))?;
+    // Otherwise the removal was over before it could be cancelled, and this would prove nothing.
+    assert!(matches!(
+        lock_file.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    lock_file.lock()?;
     assert!(!kept.exists(), "the lock was free during the removal");
     Ok(())
 }
@@ -203,6 +209,7 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let handle = prepared_vm(dir, disk_name)?;
+        fs::set_permissions(dir.join(disk_name), fs::Permissions::from_mode(0o600))?;
         // An earlier attempt was interrupted.
         fs::create_dir(dir.join("kept.tmp"))?;
         fs::write(dir.join("kept.tmp/partial"), "")?;
@@ -213,7 +220,9 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
             fs::metadata(dir.join(disk_name))?,
             fs::metadata(kept.join(disk_name))?,
         );
-        assert_eq!((copy.dev(), copy.ino()), (disk.dev(), disk.ino()));
+        assert_ne!((copy.dev(), copy.ino()), (disk.dev(), disk.ino()));
+        assert_eq!((copy.nlink(), disk.nlink()), (1, 1));
+        assert_eq!(copy.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read_to_string(kept.join("tpm/state"))?, "tpm");
         assert!(!kept.join("partial").exists() && !dir.join("kept.tmp").exists());
         let record: serde_json::Value =
@@ -221,7 +230,9 @@ async fn kept_files_outlive_the_vm_and_name_the_disk_they_came_from() -> TestRes
         assert_eq!(
             record,
             serde_json::json!({"instance_id": "instance", "boot_id": "boot",
-                "disk_name": disk_name, "disk_dev": disk.dev(), "disk_ino": disk.ino()})
+                "disk_name": disk_name,
+                "source_disk_dev": disk.dev(), "source_disk_ino": disk.ino(),
+                "kept_disk_dev": copy.dev(), "kept_disk_ino": copy.ino()})
         );
 
         // Also after a teardown has deleted the disk, and then the marker.
@@ -245,6 +256,7 @@ async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResul
     for disk_name in ["rootfs.raw", "disk.qcow2"] {
         for spoof in [
             "no record",
+            "hard link",
             "other disk",
             "other boot",
             "symlinked disk",
@@ -260,9 +272,11 @@ async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResul
             let (copy, record) = (kept.join(disk_name), kept.join(".gantry-kept.json"));
             match spoof {
                 "no record" => fs::remove_file(record)?,
+                "hard link" => spoof_with_hard_link(&handle, &kept)?,
                 "other disk" => {
-                    fs::remove_file(&copy)?;
-                    fs::write(&copy, "unrelated")?;
+                    // Written before the copy is gone, so that it cannot get the same inode.
+                    fs::write(&elsewhere, "unrelated")?;
+                    fs::rename(&elsewhere, &copy)?;
                 }
                 "other boot" => {
                     fs::write(
@@ -292,6 +306,102 @@ async fn only_files_kept_from_the_same_disk_and_boot_are_accepted() -> TestResul
             let disk = fs::read_to_string(&handle.primary_disk_path)?;
             assert_eq!(disk, "guest disk", "{spoof}");
         }
+    }
+    Ok(())
+}
+
+/// Replaces the kept disk with a hard link to the disk of the VM, and makes the record match.
+fn spoof_with_hard_link(handle: &VmHandle, kept: &Path) -> TestResult {
+    let disk = &handle.primary_disk_path;
+    let copy = kept.join(disk.file_name().ok_or("no disk name")?);
+    fs::remove_file(&copy)?;
+    fs::hard_link(disk, &copy)?;
+    let path = kept.join(".gantry-kept.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let shared = fs::metadata(disk)?;
+    assert_eq!(record["source_disk_ino"], shared.ino());
+    record["kept_disk_dev"] = shared.dev().into();
+    record["kept_disk_ino"] = shared.ino().into();
+    Ok(fs::write(path, record.to_string())?)
+}
+
+#[tokio::test]
+async fn hard_linked_evidence_is_refused_also_once_the_disk_is_gone() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let handle = prepared_vm(tmp.path(), "rootfs.raw")?;
+    preserve_runtime_files_for_forensics(&handle, "kept").await?;
+    spoof_with_hard_link(&handle, &tmp.path().join("kept"))?;
+    fs::remove_file(&handle.primary_disk_path)?;
+    let refused = preserve_runtime_files_for_forensics(&handle, "kept").await;
+    assert!(matches!(refused, Err(VmError::InvalidSpec(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_vm_in_the_same_directory_cannot_change_kept_files() -> TestResult {
+    let (ch_dir, qemu_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for (dir, host, names) in [
+        (
+            ch_dir.path(),
+            FakeHost::cloud_hypervisor(ch_dir.path(), "204 No Content")?,
+            &["rootfs.raw", "vm-config.json"][..],
+        ),
+        (
+            qemu_dir.path(),
+            FakeHost::qemu(qemu_dir.path())?,
+            &["disk.qcow2", "nvram.qcow2", "tpm/state", "qemu-argv.json"],
+        ),
+    ] {
+        let run_dir = &host.spec.runtime_dir;
+        let prepare = async |bytes: &str| -> TestResult<VmHandle> {
+            fs::create_dir_all(dir.join("base-tpm"))?;
+            for base in ["base.raw", "nvram.fd", "base-tpm/state"] {
+                fs::write(dir.join(base), bytes)?;
+            }
+            let handle = host.backend.prepare(&host.spec).await?;
+            // The fake `qemu-img` creates an empty disk. This writes to it as a guest would.
+            fs::write(&handle.primary_disk_path, bytes)?;
+            Ok(handle)
+        };
+        let read = |dir: &Path| -> TestResult<Vec<(Vec<u8>, u64)>> {
+            let file = |name: &&str| {
+                Ok((
+                    fs::read(dir.join(name))?,
+                    fs::metadata(dir.join(name))?.ino(),
+                ))
+            };
+            names.iter().map(file).collect()
+        };
+        let first = prepare("vm1-bytes").await?;
+        preserve_runtime_files_for_forensics(&first, "kept").await?;
+        let kept = read(&run_dir.join("kept"))?;
+        // Files with another name must not change either, whatever gave them that name.
+        let linked = dir.join("linked");
+        fs::create_dir_all(linked.join("tpm"))?;
+        for name in names {
+            fs::hard_link(run_dir.join(name), linked.join(name))?;
+        }
+        let links = read(&linked)?;
+
+        let second = prepare("vm2-bytes").await?;
+        let active = read(run_dir)?;
+        host.backend.destroy(&first).await?;
+        assert_eq!(read(&run_dir.join("kept"))?, kept);
+        assert_eq!(read(&linked)?, links);
+        assert_eq!(read(run_dir)?, active);
+        for (index, name) in names.iter().enumerate() {
+            assert_ne!(kept[index].1, active[index].1, "{name}");
+            // The driver writes the same configuration for both VMs.
+            if !["vm-config.json", "qemu-argv.json"].contains(name) {
+                assert_eq!(kept[index].0, b"vm1-bytes", "{name}");
+                assert_eq!(active[index].0, b"vm2-bytes", "{name}");
+            }
+        }
+        // The kept files are not those of the second VM.
+        let refused = preserve_runtime_files_for_forensics(&second, "kept").await;
+        assert!(matches!(refused, Err(VmError::InvalidSpec(_))));
+        host.backend.destroy(&second).await?;
+        assert_eq!(read(&run_dir.join("kept"))?, kept);
     }
     Ok(())
 }

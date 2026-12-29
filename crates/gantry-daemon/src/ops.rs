@@ -152,10 +152,20 @@ impl LeaseManager {
                 if request.timeout_secs == 0 {
                     return Err(DaemonError::usage("timeout_secs must be positive"));
                 }
-                let (held, client) = self.acquire(&request.lease_id, &request.owner).await?;
+                let (mut held, client) = self.acquire(&request.lease_id, &request.owner).await?;
                 let probe = self.probe(&held.lease);
                 let work = async { Ok(guest::exec(&client, request, &probe).await) };
-                DaemonResponse::ExecFinished(self.operate(&held, work).await?)
+                let result = self.operate(&held, work).await;
+                let exit_code = match &result {
+                    Ok(result) => result.exit_code,
+                    Err(err) => err.exit_code,
+                };
+                if exit_code == GantryExitCode::Undetermined {
+                    // The command may still run. The guest ends it when its connection closes.
+                    held.vm.client = None;
+                    drop(client);
+                }
+                DaemonResponse::ExecFinished(result?)
             }
             DaemonRequest::GuiLaunch {
                 lease_id,

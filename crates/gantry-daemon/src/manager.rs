@@ -17,6 +17,7 @@ use gantry_vm::{
     GuestWorkload, LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec,
     VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_owner_permission, now_epoch_secs,
     preserve_runtime_files_for_forensics, remove_dir_if_exists, remove_kept_subdir_if_vacant,
+    resolve_recorded_launch,
 };
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
@@ -736,15 +737,7 @@ impl LeaseManager {
         let booted = backend.boot(&mut handle, &vm_spec).await;
         // A failed boot can leave processes that teardown must know about.
         held.vm.handle = Some(handle.clone());
-        held.lease = self.update(&id, |lease| {
-            lease.boot_id = handle.boot_id;
-            lease.pid = handle.pid;
-            lease.pid_start_ticks = handle.pid_start_ticks;
-            lease.aux_pid = handle.aux_pid;
-            lease.aux_pid_start_ticks = handle.aux_pid_start_ticks;
-            lease.cede_job_id = handle.cede_job_id;
-            lease.launch_mode = handle.launch_mode;
-        })?;
+        held.lease = self.update(&id, |lease| record_launch(lease, &handle))?;
         booted.map_err(|err| match err {
             VmError::CommandFailed { code, .. }
                 if code == CEDE_DEFERRED && self.config.admission == AdmissionMode::Cede =>
@@ -860,13 +853,23 @@ impl LeaseManager {
             return Ok(held.lease.clone());
         }
         let id = held.lease.lease_id.clone();
-        let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
+        let (backend, mut handle) = (self.backend(&held.lease.backend)?, held.handle());
         let Disposal { retain, cleanup } = disposal;
         held.vm.retain = retain;
-        // What is to be kept or deleted has to outlive this daemon, so record it first.
-        match self.update(&id, |lease| disposal.record(lease)) {
+        let recovered = held.vm.handle.is_none();
+        if recovered {
+            handle = resolve_recorded_launch(&handle).await?;
+        }
+        // What is to be kept or deleted has to outlive this daemon, so record it first. So does what
+        // only the driver's own record says about the VM, because `destroy` deletes that.
+        let must_persist = retain || cleanup || needs_launch(&held.lease, &handle, recovered);
+        let recorded = self.update(&id, |lease| {
+            disposal.record(lease);
+            record_launch(lease, &handle);
+        });
+        match recorded {
             Ok(lease) => held.lease = lease,
-            Err(err) if retain || cleanup => return Err(err),
+            Err(err) if must_persist => return Err(err),
             // Stop the VM regardless. Its disk may be what fills up the filesystem of the leases.
             Err(err) => eprintln!("gantryd: cannot record the teardown of lease {id}: {err}"),
         }
@@ -1054,10 +1057,38 @@ async fn preserve_disk(
     })
 }
 
+/// Records how the VM was launched, which is what [`recover_handle`] needs to tell it by.
+fn record_launch(lease: &mut LeaseRecord, handle: &VmHandle) {
+    lease.boot_id.clone_from(&handle.boot_id);
+    lease.pid = handle.pid;
+    lease.pid_start_ticks = handle.pid_start_ticks;
+    lease.aux_pid = handle.aux_pid;
+    lease.aux_pid_start_ticks = handle.aux_pid_start_ticks;
+    lease.cede_job_id.clone_from(&handle.cede_job_id);
+    lease.launch_mode = handle.launch_mode;
+}
+
+/// Whether `lease` must have what `handle` says about the launch before the VM may be destroyed.
+///
+/// A lease launched through Cede without a job ID can never be released once the driver's record is
+/// gone. That is also so if `handle` shows that the boot failed and left no job. A PID is only needed
+/// if it was `recovered` from that record: a VM that this process booted without Cede is destroyed even
+/// if nothing can be recorded, and does not run on.
+fn needs_launch(lease: &LeaseRecord, handle: &VmHandle, recovered: bool) -> bool {
+    let is_new = |known: Option<u32>, recorded| known.is_some() && known != recorded;
+    let job = handle.cede_job_id.is_some() && handle.cede_job_id != lease.cede_job_id;
+    let no_job = lease.launch_mode == LaunchMode::Cede
+        && lease.cede_job_id.is_none()
+        && handle.launch_mode == LaunchMode::Unknown;
+    let process = is_new(handle.pid, lease.pid) || is_new(handle.aux_pid, lease.aux_pid);
+    job || no_job || (recovered && process)
+}
+
 /// Rebuilds the handle of a VM that an earlier daemon booted, from the lease alone.
 ///
 /// The driver compares it with its own marker in the runtime directory, and refuses to destroy a VM
-/// if they disagree. Reading that marker here would defeat the check.
+/// if they disagree. Reading that marker here would defeat the check: only the driver may complete the
+/// handle from it, in [`resolve_recorded_launch`].
 pub(crate) fn recover_handle(lease: &LeaseRecord) -> VmHandle {
     let dir = &lease.runtime_dir;
     let (disk, socket) = if lease.backend == "cloud-hypervisor" {
