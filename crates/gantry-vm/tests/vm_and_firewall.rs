@@ -634,3 +634,92 @@ while True:
     assert!(!handle.primary_disk_path.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn cloud_hypervisor_boot_timeout_caps_cede_receipt_and_handles_duration_max() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let fake_vmm = tmp.path().join("fake-ch-fast.py");
+    tokio::fs::write(
+        &fake_vmm,
+        r#"#!/usr/bin/env python3
+import socket
+import sys
+
+sock_path = sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+while True:
+    conn, _ = s.accept()
+    stream = conn.makefile("rb")
+    request = stream.readline().decode()
+    if request:
+        size = 0
+        while True:
+            header = stream.readline().strip().lower()
+            if not header:
+                break
+            if header.startswith(b"content-length:"):
+                size = int(header.split(b":", 1)[1])
+        if size:
+            stream.read(size)
+        conn.sendall(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+    stream.close()
+    conn.close()
+    if "PUT /api/v1/vm.shutdown " in request or "PUT /api/v1/vmm.shutdown " in request:
+        sys.exit(0)
+"#,
+    )
+    .await?;
+    let slow_cede = tmp.path().join("slow-cede.sh");
+    tokio::fs::write(
+        &slow_cede,
+        "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\nsleep 15\n",
+    )
+    .await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&fake_vmm, std::fs::Permissions::from_mode(0o755)).await?;
+        tokio::fs::set_permissions(&slow_cede, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+
+    // Subtest A: `Duration::MAX` must never overflow `Instant::checked_add`.
+    let mut spec_max = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
+    spec_max.boot_timeout = Some(std::time::Duration::MAX);
+    if let BootSpec::LinuxDirect {
+        base_rootfs_path, ..
+    } = &spec_max.boot
+    {
+        tokio::fs::write(base_rootfs_path, b"img").await?;
+    }
+    let backend = CloudHypervisorBackend::new(&fake_vmm);
+    let mut handle = backend.prepare(&spec_max).await?;
+    let booted = backend.boot(&mut handle, &spec_max).await;
+    let destroyed = backend.destroy(&handle).await;
+    booted?;
+    destroyed?;
+
+    // Subtest B: `boot_timeout` caps the Cede receipt wait instead of waiting 10s.
+    let mut spec_cede = sample_linux_spec(tmp.path(), NetworkSpec::None)?;
+    spec_cede.vm_id = "job-cede-cap".to_owned();
+    spec_cede.runtime_dir = tmp.path().join("run-cede-cap");
+    spec_cede.admission = AdmissionWrapper::Cede {
+        need_mib: 512,
+        limit_mib: 512,
+        wait_secs: 30,
+    };
+    spec_cede.boot_timeout = Some(std::time::Duration::from_secs(2));
+    let cede_backend = CloudHypervisorBackend::new(&fake_vmm).with_cede_binary(&slow_cede);
+    let mut handle = cede_backend.prepare(&spec_cede).await?;
+    let begun = std::time::Instant::now();
+    let booted = cede_backend.boot(&mut handle, &spec_cede).await;
+    assert!(booted.is_err(), "expected slow cede boot to fail");
+    // Uncapped wait would be >= 10s for CEDE_RECEIPT_TIMEOUT before abort_boot even begins.
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(8),
+        "cede receipt wait took {:?}",
+        begun.elapsed()
+    );
+    Ok(())
+}

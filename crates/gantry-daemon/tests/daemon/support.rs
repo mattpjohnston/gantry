@@ -58,6 +58,7 @@ pub(crate) struct FakeBackend {
     pub(crate) lose_ledger: Mutex<Option<PathBuf>>,
     pub(crate) no_display: AtomicBool,
     pub(crate) screenshot_delay: Mutex<Option<Duration>>,
+    pub(crate) prepare_delay: Mutex<Option<Duration>>,
 }
 
 #[async_trait]
@@ -75,6 +76,10 @@ impl VmBackend for FakeBackend {
     }
 
     async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+        let delay = *lock(&self.prepare_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let disk = spec.runtime_dir.join("rootfs.raw");
         let write = || {
             fs::create_dir_all(&spec.runtime_dir)?;

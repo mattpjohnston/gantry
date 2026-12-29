@@ -745,6 +745,11 @@ impl LeaseManager {
             workload: GuestWorkload::default(),
         };
         let mut handle = backend.prepare(&vm_spec).await?;
+        // Record the prepared handle before checking TTL so teardown can delete its disk.
+        held.vm.handle = Some(handle.clone());
+        held.lease = self.update(&id, |lease| {
+            lease.instance_id.clone_from(&handle.instance_id);
+        })?;
         let remaining_ttl = Duration::from_secs(
             held.lease
                 .hard_deadline_epoch_s
@@ -767,7 +772,6 @@ impl LeaseManager {
         // A later daemon has only this to tell the VM by if this one dies during the boot.
         held.lease = self.update(&id, |lease| {
             lease.state = LeaseState::Booting;
-            lease.instance_id.clone_from(&handle.instance_id);
             lease.boot_id.clone_from(&handle.boot_id);
             lease.launch_mode = match self.config.admission {
                 AdmissionMode::Cede => LaunchMode::Cede,

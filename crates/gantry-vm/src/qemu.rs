@@ -500,6 +500,9 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
+        let lease_deadline = spec
+            .boot_timeout
+            .and_then(|t| tokio::time::Instant::now().checked_add(t));
         let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
             let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle, &self.cede).await?);
@@ -515,7 +518,6 @@ impl VmBackend for QemuDesktopBackend {
             // that was not reaped, also if this boot has no TPM.
             self.children.ensure_vacant(&handle.vm_id).await?;
             self.aux_children.ensure_vacant(&handle.vm_id).await?;
-            let lease_deadline = spec.boot_timeout.map(|t| tokio::time::Instant::now() + t);
             let boot_id = handle.next_boot_id();
             let tpm_dir = handle.runtime_dir.join("tpm");
             if tpm_dir.is_dir() {
@@ -564,7 +566,7 @@ impl VmBackend for QemuDesktopBackend {
             lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
             held = None;
-            record_cede_job(handle, &vmm).await?;
+            record_cede_job(handle, &vmm, lease_deadline).await?;
 
             let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await

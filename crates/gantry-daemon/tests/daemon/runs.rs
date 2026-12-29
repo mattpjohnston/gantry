@@ -908,6 +908,37 @@ async fn boot_is_bounded_by_the_remaining_lease_ttl() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn hard_ttl_during_prepare_cleans_up_prepared_disk() -> TestResult {
+    let host = Host::start().await?;
+    *host
+        .backend
+        .prepare_delay
+        .lock()
+        .map_err(|err| err.to_string())? = Some(Duration::from_millis(1200));
+    let changes = json!({"ttl_secs": 1, "idle_timeout_secs": 1});
+    let err = host
+        .refused(json!({"type": "run", "spec": spec(json!([sh("true")]), changes)}))
+        .await?;
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (124, true)
+    );
+    assert_eq!(
+        host.backend
+            .boots
+            .lock()
+            .map_err(|err| err.to_string())?
+            .len(),
+        0
+    );
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    Ok(())
+}
+
 /// A kept disk has its own time limit, which starts when the VM ends.
 #[tokio::test]
 async fn a_disk_kept_after_the_hard_ttl_is_not_reaped_with_the_vm() -> TestResult {

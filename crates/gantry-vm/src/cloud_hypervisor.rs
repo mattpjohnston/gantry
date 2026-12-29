@@ -594,6 +594,9 @@ impl VmBackend for CloudHypervisorBackend {
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
+        let lease_deadline = spec
+            .boot_timeout
+            .and_then(|t| tokio::time::Instant::now().checked_add(t));
         let (program, args) = build_vmm_launch_argv(
             self.cede.binary(),
             spec.admission,
@@ -620,26 +623,29 @@ impl VmBackend for CloudHypervisorBackend {
             lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
             held = None;
-            record_cede_job(handle, &vmm).await?;
+            record_cede_job(handle, &vmm, lease_deadline).await?;
 
-            let lease_deadline = spec.boot_timeout.map(|t| tokio::time::Instant::now() + t);
             let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
             wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
-            let http_deadline = tokio::time::Instant::now() + VM_BOOT_TIMEOUT;
-            let http_deadline =
-                lease_deadline.map_or(http_deadline, |lease_end| http_deadline.min(lease_end));
+            let http_deadline = match (
+                tokio::time::Instant::now().checked_add(VM_BOOT_TIMEOUT),
+                lease_deadline,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.create",
                 &config_bytes,
-                http_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                capped_timeout(VM_BOOT_TIMEOUT, http_deadline),
             )
             .await?;
             unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.boot",
                 b"",
-                http_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                capped_timeout(VM_BOOT_TIMEOUT, http_deadline),
             )
             .await
         }
@@ -736,7 +742,7 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
     owned: &OwnedChild,
     timeout: Duration,
 ) -> Result<(), VmError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
     loop {
         if path.exists() && UnixStream::connect(path).await.is_ok() {
             return Ok(());
@@ -756,7 +762,7 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
                 ),
             });
         }
-        if tokio::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
             return Err(VmError::ControlProtocol(format!(
                 "timed out after {}s waiting for control socket {}",
                 timeout.as_secs(),
@@ -1257,11 +1263,13 @@ fn announce_cede_job(line: &[u8], found: &watch::Sender<Option<String>>) {
 pub(crate) async fn record_cede_job(
     handle: &mut VmHandle,
     vmm: &OwnedChild,
+    lease_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), VmError> {
     let Some(client) = &vmm.cede else {
         return Ok(());
     };
-    handle.cede_job_id = client.job_id_within(CEDE_RECEIPT_TIMEOUT).await;
+    let receipt_timeout = capped_timeout(CEDE_RECEIPT_TIMEOUT, lease_deadline);
+    handle.cede_job_id = client.job_id_within(receipt_timeout).await;
     if handle.cede_job_id.is_none() {
         let exited = vmm.exited_within(Duration::from_millis(250)).await?;
         let detail = client.stderr_detail().await;
