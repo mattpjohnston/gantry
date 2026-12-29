@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use async_trait::async_trait;
 use clap::{Parser, ValueEnum};
+#[cfg(unix)]
 use gantry_guest_agent::{AgentServer, ShutdownHook};
 use std::{io, path::PathBuf};
 #[cfg(unix)]
@@ -10,6 +12,7 @@ use std::{
     task::{Context, Poll, ready},
     time::Duration,
 };
+#[cfg(unix)]
 use tokio::process::Command;
 #[cfg(unix)]
 use tokio::{
@@ -36,8 +39,10 @@ struct Args {
     socket: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 struct PowerOff;
 
+#[cfg(unix)]
 #[async_trait]
 impl ShutdownHook for PowerOff {
     async fn shutdown(&self, force: bool) -> io::Result<()> {

@@ -1,4 +1,4 @@
-use crate::{archive, exec, resync::Decoder};
+use crate::{archive, exec, resync::Decoder, session_broker::SessionBroker};
 use async_trait::async_trait;
 use gantry_guest_protocol::{
     AgentRequest as Request, AgentResponse as Response, AsyncIo, DesktopState, ExecSession, Frame,
@@ -31,11 +31,38 @@ pub trait ShutdownHook: Send + Sync {
 }
 
 #[derive(Debug)]
-pub struct AgentServer<H>(Arc<H>);
+pub struct AgentServer<H> {
+    hook: Arc<H>,
+    broker: Option<SessionBroker>,
+}
 
 impl<H: ShutdownHook + 'static> AgentServer<H> {
     pub fn new(hook: H) -> Self {
-        Self(Arc::new(hook))
+        Self {
+            hook: Arc::new(hook),
+            broker: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_desktop(mut self, broker: SessionBroker) -> Self {
+        self.broker = Some(broker);
+        self
+    }
+
+    fn ready(&self, state: DesktopState) -> Response {
+        Response::Ready {
+            protocol_version: PROTOCOL_VERSION,
+            os: env::consts::OS.into(),
+            arch: env::consts::ARCH.into(),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            desktop_state: state,
+            capabilities: "exec copy_in copy_out tcp_forward desktop_state gui_launch shutdown"
+                .split_ascii_whitespace()
+                .chain(self.broker.as_ref().map(|_| "screenshot"))
+                .map(String::from)
+                .collect(),
+        }
     }
 
     pub async fn serve(&self, io: impl AsyncIo) -> Result<()> {
@@ -99,7 +126,7 @@ impl<H: ShutdownHook + 'static> AgentServer<H> {
                         } else if awaiting_ping {
                             return Err(Error::Invalid);
                         }
-                        session.request(rpc, &out, &self.0).await?;
+                        session.request(rpc, &out, self).await?;
                     } else if let Some(route) = session.routes.get_mut(&frame.stream_id)
                         && route.accept(frame).is_err()
                     {
@@ -141,7 +168,7 @@ fn desktop() -> DesktopState {
     }
 }
 
-fn error(code: Code, message: &str) -> Response {
+pub(crate) fn error(code: Code, message: &str) -> Response {
     Response::ErrorReply {
         code,
         message: message.into(),
@@ -176,6 +203,7 @@ struct Session {
     routes: HashMap<u32, Route>,
     jobs: JoinSet<Completion>,
     replies: JoinSet<()>,
+    launched: Option<SessionBroker>,
 }
 
 impl Route {
@@ -199,12 +227,23 @@ impl Route {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(broker) = self.launched.take() {
+            broker.disconnect();
+        }
+    }
+}
+
 impl Session {
     async fn reset(&mut self) {
         // A late reply could match a request ID the next host has reused.
         self.replies.shutdown().await;
         self.jobs.shutdown().await;
         self.routes.clear();
+        if let Some(broker) = self.launched.take() {
+            broker.disconnect();
+        }
     }
 
     /// Answer without holding up the requests that follow.
@@ -246,23 +285,16 @@ impl Session {
         &mut self,
         rpc: RpcRequest,
         out: &Output,
-        hook: &Arc<impl ShutdownHook + 'static>,
+        server: &AgentServer<impl ShutdownHook + 'static>,
     ) -> Result<()> {
         let RpcRequest { id, body } = rpc;
         while self.replies.try_join_next().is_some() {}
-        let state = desktop();
+        let state = server
+            .broker
+            .as_ref()
+            .map_or_else(desktop, SessionBroker::state);
         let response = match body {
-            Request::Ping => Response::Ready {
-                protocol_version: PROTOCOL_VERSION,
-                os: env::consts::OS.into(),
-                arch: env::consts::ARCH.into(),
-                agent_version: env!("CARGO_PKG_VERSION").into(),
-                desktop_state: state,
-                capabilities: "exec copy_in copy_out tcp_forward desktop_state gui_launch shutdown"
-                    .split_ascii_whitespace()
-                    .map(String::from)
-                    .collect(),
-            },
+            Request::Ping => server.ready(state),
             Request::DesktopStateQuery => Response::DesktopStateReply {
                 state,
                 detail: None,
@@ -272,6 +304,12 @@ impl Session {
                 if self.replies.len() >= MAX_ACTIVE =>
             {
                 error(Code::QuotaExceeded, "too many unanswered requests")
+            }
+            Request::GuiLaunch { .. } if server.broker.is_some() => {
+                let broker = server.broker.clone().ok_or(Error::Invalid)?;
+                self.launched = Some(broker.clone());
+                self.defer(id, out, async move { broker.call(body).await.body });
+                return Ok(());
             }
             Request::GuiLaunch {
                 argv,
@@ -285,11 +323,11 @@ impl Session {
                 self.defer(id, out, exec::launch(argv, cwd, env, wait_ms, state));
                 return Ok(());
             }
-            Request::ScreenshotRequest { .. } => {
+            Request::ScreenshotRequest { .. } if server.broker.is_none() => {
                 error(Code::Unsupported, "guest screenshot unavailable")
             }
             Request::ShutdownRequest { force } => {
-                let hook = Arc::clone(hook);
+                let hook = Arc::clone(&server.hook);
                 let task = tokio::spawn(async move { hook.shutdown(force).await });
                 self.defer(id, out, async move {
                     Response::ShutdownReply {
@@ -337,22 +375,31 @@ impl Session {
             Request::ExecStart {
                 session: ExecSession::Interactive,
                 ..
-            } if state != DesktopState::DesktopReady => {
+            } if server.broker.is_some() || state != DesktopState::DesktopReady => {
                 error(Code::Unsupported, "no graphical session")
             }
             _ if self.routes.len() >= MAX_ACTIVE => {
                 error(Code::QuotaExceeded, "too many active streams")
             }
-            _ => return self.start(id, body, out).await,
+            _ => return self.start(id, body, out, server.broker.clone()).await,
         };
         reply(out, id, response).await
     }
 
-    async fn start(&mut self, request: u64, body: Request, out: &Output) -> Result<()> {
+    async fn start(
+        &mut self,
+        request: u64,
+        body: Request,
+        out: &Output,
+        broker: Option<SessionBroker>,
+    ) -> Result<()> {
         use Response::{CopyAccepted, ExecStarted, TcpForwardStarted};
         self.next = self.next.checked_add(1).ok_or(Error::Busy)?;
         let stream_id = self.next;
-        let initial_window = if matches!(body, Request::CopyOutStart { .. }) {
+        let initial_window = if matches!(
+            body,
+            Request::CopyOutStart { .. } | Request::ScreenshotRequest { .. }
+        ) {
             0
         } else {
             RECEIVE_WINDOW
@@ -360,28 +407,31 @@ impl Session {
         let (kind, response) = match body {
             Request::ExecStart { .. } => (
                 FrameKind::ExecStdin,
-                ExecStarted {
+                Some(ExecStarted {
                     stream_id,
                     initial_window,
-                },
+                }),
             ),
             Request::TcpForwardStart { .. } => (
                 FrameKind::StreamData,
-                TcpForwardStarted {
+                Some(TcpForwardStarted {
                     stream_id,
                     initial_window,
-                },
+                }),
             ),
             Request::CopyInStart { .. } | Request::CopyOutStart { .. } => (
                 FrameKind::CopyData,
-                CopyAccepted {
+                Some(CopyAccepted {
                     stream_id,
                     initial_window,
-                },
+                }),
             ),
+            Request::ScreenshotRequest { .. } => (FrameKind::CopyData, None),
             _ => return Err(Error::Invalid),
         };
-        reply(out, request, response).await?;
+        if let Some(response) = response {
+            reply(out, request, response).await?;
+        }
         // Even a full window of single-byte frames must fit without blocking dispatch.
         let (input, rx) = mpsc::channel(RECEIVE_WINDOW as usize);
         let (cancel, stop) = oneshot::channel();
@@ -405,8 +455,17 @@ impl Session {
                 failure: None,
             },
         );
-        self.jobs
-            .spawn(async move { (stream_id, stream.run(body, rx, stop).await) });
+        self.jobs.spawn(async move {
+            let result = if matches!(body, Request::ScreenshotRequest { .. }) {
+                tokio::select! {
+                    _ = stop => Err(Error::Disconnected),
+                    result = stream.screenshot(request, body, broker) => result,
+                }
+            } else {
+                stream.run(body, rx, stop).await
+            };
+            (stream_id, result)
+        });
         Ok(())
     }
 }
@@ -430,6 +489,22 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    async fn screenshot(
+        &self,
+        request: u64,
+        body: Request,
+        broker: Option<SessionBroker>,
+    ) -> Result<Option<Response>> {
+        let mut shot = broker.ok_or(Error::Invalid)?.call(body).await;
+        let Response::ScreenshotReply { stream_id, .. } = &mut shot.body else {
+            return Ok(Some(shot.body));
+        };
+        *stream_id = self.id;
+        reply(&self.out, request, shot.body).await?;
+        self.data(FrameKind::CopyData, &shot.png).await?;
+        Ok(None)
+    }
+
     async fn run(
         &self,
         body: Request,
