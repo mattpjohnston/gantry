@@ -228,7 +228,9 @@ impl ShutdownHook for IgnoreShutdown {
 
 /// A desktop that is ready and shows one PNG larger than a stream window. Launching a program fails
 /// and repeats its secrets, with an error reply if the program is `refuse`.
-struct ReadyDesktop;
+struct ReadyDesktop {
+    fail_screenshot: Arc<Mutex<Option<ProtocolErrorCode>>>,
+}
 
 #[async_trait]
 impl Desktop for ReadyDesktop {
@@ -247,6 +249,11 @@ impl Desktop for ReadyDesktop {
                 AgentResponse::ErrorReply {
                     code: ProtocolErrorCode::Internal,
                     message: detail,
+                }
+            } else if argv == ["lock-err"] {
+                AgentResponse::ErrorReply {
+                    code: ProtocolErrorCode::DesktopLocked,
+                    message: "interactive desktop unavailable".to_owned(),
                 }
             } else if argv == ["ok"] {
                 AgentResponse::GuiLaunchReply {
@@ -275,6 +282,15 @@ impl Desktop for ReadyDesktop {
                 png: Vec::new(),
             };
         }
+        if let Some(code) = *lock(&self.fail_screenshot) {
+            return DesktopReply {
+                body: AgentResponse::ErrorReply {
+                    code,
+                    message: "interactive desktop unavailable".to_owned(),
+                },
+                png: Vec::new(),
+            };
+        }
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.resize(100_000, 7);
         DesktopReply {
@@ -294,6 +310,7 @@ impl Desktop for ReadyDesktop {
 #[derive(Default)]
 pub(crate) struct FakeGuest {
     broker: Option<SessionBroker>,
+    fail_screenshot: Arc<Mutex<Option<ProtocolErrorCode>>>,
     sessions: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) connections: AtomicUsize,
     /// The agent does not answer, as if the guest had not booted.
@@ -305,37 +322,51 @@ pub(crate) struct FakeGuest {
 impl FakeGuest {
     pub(crate) async fn with_desktop() -> TestResult<Self> {
         let (broker, token) = (SessionBroker::new(), BootToken::generate()?);
+        let fail_screenshot = Arc::new(Mutex::new(None));
         broker.service_ready();
         let (service, helper) = tokio::io::duplex(64 * 1024);
         let (server, encoded) = (broker.clone(), token.encode());
         tokio::spawn(async move { server.serve(service, &token).await });
         let token = BootToken::parse(encoded.as_bytes())?;
-        tokio::spawn(async move { serve_helper(helper, &token, ReadyDesktop).await });
+        let desktop = ReadyDesktop {
+            fail_screenshot: Arc::clone(&fail_screenshot),
+        };
+        tokio::spawn(async move { serve_helper(helper, &token, desktop).await });
         eventually("desktop is ready", || {
             Ok(broker.state() == DesktopState::DesktopReady)
         })
         .await?;
         Ok(Self {
             broker: Some(broker),
+            fail_screenshot,
             ..Self::default()
         })
     }
 
     pub(crate) fn with_delayed_desktop(delay: Duration) -> TestResult<Self> {
         let (broker, token) = (SessionBroker::new(), BootToken::generate()?);
+        let fail_screenshot = Arc::new(Mutex::new(None));
         broker.service_ready();
         let (service, helper) = tokio::io::duplex(64 * 1024);
         let (server, encoded) = (broker.clone(), token.encode());
         tokio::spawn(async move { server.serve(service, &token).await });
         let token = BootToken::parse(encoded.as_bytes())?;
+        let desktop = ReadyDesktop {
+            fail_screenshot: Arc::clone(&fail_screenshot),
+        };
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let _ = serve_helper(helper, &token, ReadyDesktop).await;
+            let _ = serve_helper(helper, &token, desktop).await;
         });
         Ok(Self {
             broker: Some(broker),
+            fail_screenshot,
             ..Self::default()
         })
+    }
+
+    pub(crate) fn fail_screenshot_with(&self, code: Option<ProtocolErrorCode>) {
+        *lock(&self.fail_screenshot) = code;
     }
 
     pub(crate) fn lock_desktop(&self) {

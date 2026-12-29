@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gantry_daemon::DaemonResponse;
-use gantry_guest_protocol::ProtocolError;
+use gantry_guest_protocol::{ProtocolError, ProtocolErrorCode};
 use gantry_policy::AdmissionMode;
 use gantry_vm::{
     AdmissionWrapper, GantryExitCode, GantryReceipt, LaunchMode, LeaseState, ScreenshotSource,
@@ -618,6 +618,97 @@ async fn same_name_guest_and_host_screenshots_do_not_overwrite_each_other() -> T
     );
     assert!(fs::read(&guest_shot.path)?.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(fs::read_to_string(&host_shot.path)?, "P6 host frame");
+    Ok(())
+}
+
+#[tokio::test]
+async fn error_reply_desktop_codes_update_launch_and_screenshot_evidence() -> TestResult {
+    let display = json!({"kind": "virtual-console", "width": 1280, "height": 720});
+
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let err = host
+        .refused(json!({
+            "type": "run",
+            "spec": spec(
+                json!([{"kind": "gui_launch", "argv": ["lock-err"], "wait_ms": 0}]),
+                windows_changes(&display),
+            ),
+        }))
+        .await?;
+    assert_eq!(err.exit_code, GantryExitCode::InfraFailed, "{err}");
+    assert_eq!(
+        err.receipt
+            .ok_or("no receipt")?
+            .host_observed
+            .desktop_state
+            .as_deref(),
+        Some("desktop_locked")
+    );
+
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    host.guest
+        .fail_screenshot_with(Some(ProtocolErrorCode::SecureDesktopActive));
+    let (receipt, _) = host
+        .run(spec(
+            json!([shot("race-auto", "auto")]),
+            windows_changes(&display),
+        ))
+        .await?;
+    assert_eq!(receipt.exit_code, 0);
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("secure_desktop_active")
+    );
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    host.guest
+        .fail_screenshot_with(Some(ProtocolErrorCode::DesktopLocked));
+    let err = host
+        .refused(json!({
+            "type": "run",
+            "spec": spec(
+                json!([shot("race-guest", "guest")]),
+                windows_changes(&display),
+            ),
+        }))
+        .await?;
+    assert_eq!(err.exit_code, GantryExitCode::InfraFailed, "{err}");
+    assert_eq!(
+        err.receipt
+            .ok_or("no receipt")?
+            .host_observed
+            .desktop_state
+            .as_deref(),
+        Some("desktop_locked")
+    );
+
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let mut changes = windows_changes(&display);
+    changes["idempotency_key"] = json!("win-shot-err-race");
+    let (lease, created) = host.create(changes.clone()).await?;
+    assert!(created);
+    host.guest
+        .fail_screenshot_with(Some(ProtocolErrorCode::SecureDesktopActive));
+    let DaemonResponse::ScreenshotSaved { screenshot } = host
+        .request(json!({
+            "type": "screenshot", "lease_id": lease.lease_id, "owner": OWNER,
+            "name": "race-i", "source": "auto",
+        }))
+        .await?
+    else {
+        return Err("expected screenshot response".into());
+    };
+    assert_eq!(screenshot.source, ScreenshotSource::HostQmp);
+    let (receipt, _) = host.run(spec(json!([sh("true")]), changes)).await?;
+    assert_eq!(receipt.exit_code, 0);
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("secure_desktop_active")
+    );
     Ok(())
 }
 

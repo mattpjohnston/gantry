@@ -479,30 +479,87 @@ pub(crate) struct GuestScreenshot {
     pub backend: String,
 }
 
-pub(crate) async fn screenshot(client: &GuestClient) -> Result<GuestScreenshot, DaemonError> {
+fn desktop_state_from_error_code(code: ProtocolErrorCode) -> Option<DesktopState> {
+    match code {
+        ProtocolErrorCode::DesktopLocked => Some(DesktopState::DesktopLocked),
+        ProtocolErrorCode::SecureDesktopActive => Some(DesktopState::SecureDesktopActive),
+        _ => None,
+    }
+}
+
+pub(crate) enum GuestScreenshotReply {
+    Captured {
+        screenshot: GuestScreenshot,
+        desktop_state: DesktopState,
+    },
+    Failed {
+        error: DaemonError,
+        desktop_state: Option<DesktopState>,
+    },
+}
+
+pub(crate) async fn screenshot(client: &GuestClient) -> GuestScreenshotReply {
     let request = AgentRequest::ScreenshotRequest {
         format: ScreenshotFormat::Png,
     };
-    let (started, stream) = open(client, request).await?;
-    let AgentResponse::ScreenshotReply {
-        width,
-        height,
-        backend,
-        ..
-    } = started
-    else {
-        return Err(unexpected());
+    let reply = match client.call(request, CALL_TIMEOUT).await {
+        Ok(reply) => reply,
+        Err(err) => {
+            return GuestScreenshotReply::Failed {
+                error: lost(&err),
+                desktop_state: None,
+            };
+        }
     };
-    let (png, end) = receive(stream, MAX_PNG_BYTES).await?;
-    if !matches!(end, StreamEvent::Closed) || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(DaemonError::infra("the guest sent no complete PNG"));
+    match reply {
+        Reply {
+            body:
+                AgentResponse::ScreenshotReply {
+                    width,
+                    height,
+                    backend,
+                    desktop_state,
+                    ..
+                },
+            stream: Some(stream),
+        } => {
+            let (png, end) = match receive(stream, MAX_PNG_BYTES).await {
+                Ok(received) => received,
+                Err(error) => {
+                    return GuestScreenshotReply::Failed {
+                        error,
+                        desktop_state: None,
+                    };
+                }
+            };
+            if !matches!(end, StreamEvent::Closed) || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return GuestScreenshotReply::Failed {
+                    error: DaemonError::infra("the guest sent no complete PNG"),
+                    desktop_state: Some(desktop_state),
+                };
+            }
+            GuestScreenshotReply::Captured {
+                screenshot: GuestScreenshot {
+                    png,
+                    width,
+                    height,
+                    backend,
+                },
+                desktop_state,
+            }
+        }
+        Reply {
+            body: AgentResponse::ErrorReply { code, message },
+            ..
+        } => GuestScreenshotReply::Failed {
+            error: DaemonError::infra(format!("the guest refused: {message}")),
+            desktop_state: desktop_state_from_error_code(code),
+        },
+        _ => GuestScreenshotReply::Failed {
+            error: unexpected(),
+            desktop_state: None,
+        },
     }
-    Ok(GuestScreenshot {
-        png,
-        width,
-        height,
-        backend,
-    })
 }
 
 /// Reads a stream until the guest ends it. Fails if it sends more than `limit` bytes.
@@ -602,9 +659,9 @@ async fn launch(client: &GuestClient, request: AgentRequest, wait_ms: u64) -> Gu
                 desktop_state: Some(desktop_state),
             }
         }
-        AgentResponse::ErrorReply { message, .. } => GuiLaunchReply::Failed {
+        AgentResponse::ErrorReply { code, message } => GuiLaunchReply::Failed {
             error: DaemonError::infra(format!("GUI launch: {message}")),
-            desktop_state: None,
+            desktop_state: desktop_state_from_error_code(code),
         },
         _ => GuiLaunchReply::Failed {
             error: unexpected(),

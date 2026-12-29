@@ -17,7 +17,7 @@ use gantry_guest_protocol::{
 };
 use gantry_policy::AdmissionMode;
 use gantry_vm::{
-    GantryExitCode, LeaseRecord, LeaseState, QemuDesktopBackend, VmRuntimeState,
+    GantryExitCode, LeaseRecord, LeaseState, QemuDesktopBackend, ScreenshotSource, VmRuntimeState,
     pid_matches_live_process,
 };
 use serde_json::{Value, json};
@@ -566,6 +566,44 @@ fn windows_lease(display: &Value) -> Value {
         },
         "display": display,
     })
+}
+
+#[tokio::test]
+async fn windows_auto_screenshot_enforces_wall_clock_deadline_during_cede_pause() -> TestResult {
+    let mut installed = Ok(());
+    let bin = tempfile::tempdir()?;
+    let host = Host::start_with(
+        FakeGuest::with_delayed_desktop(Duration::from_secs(60))?,
+        |config| {
+            config.ready_timeout = Duration::from_secs(300);
+            installed = with_cede(config, bin.path());
+        },
+    )
+    .await?;
+    installed?;
+    set_pause(bin.path(), &view(true, 1000))?;
+    let mut changes =
+        windows_lease(&json!({"kind": "virtual-console", "width": 1280, "height": 720}));
+    changes["ttl_secs"] = json!(7);
+    changes["idle_timeout_secs"] = json!(7);
+    let begun = Instant::now();
+    let (receipt, _) = host
+        .run(spec(
+            json!([{"kind": "screenshot", "name": "auto-paused", "source": "auto"}]),
+            changes,
+        ))
+        .await?;
+    assert_eq!(receipt.exit_code, 0);
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+    assert!(
+        begun.elapsed() < Duration::from_secs(6),
+        "auto screenshot took {:?} during Cede pause",
+        begun.elapsed()
+    );
+    Ok(())
 }
 
 #[tokio::test]

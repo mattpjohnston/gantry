@@ -22,7 +22,7 @@ use gantry_vm::{
 use serde::de::IgnoredAny;
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use crate::cede_pause::{CedePauseStatus, PauseProbe};
@@ -271,6 +271,14 @@ impl std::fmt::Debug for LeaseManager {
         let mut debug = f.debug_struct("LeaseManager");
         debug.field("config", &self.config).finish_non_exhaustive()
     }
+}
+
+/// How long [`LeaseManager::wait_desktop_ready`] waits for a Windows desktop to become ready.
+pub(crate) enum DesktopWait {
+    /// Explicit guest operations: time paused by Cede does not count toward `Duration`.
+    Unpaused(Duration),
+    /// `Auto` fallback: strict wall-clock deadline so host QMP fallback always runs in time.
+    WallClock(Instant),
 }
 
 impl LeaseManager {
@@ -811,40 +819,28 @@ impl LeaseManager {
         &self,
         held: &Held,
         client: &GuestClient,
-        limit: Duration,
+        wait: DesktopWait,
     ) -> Result<Option<DesktopState>, DaemonError> {
         if held.lease.os != GuestOs::Windows || !lease_has_display(&held.lease) {
             return Ok(None);
         }
         let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
         let probe = self.probe(&held.lease);
-        let limit = probe.limit(limit).await;
         let mut last = None;
-        let ready = async {
-            loop {
-                let state = guest::desktop_state(client, &probe).await?;
-                if matches!(
-                    state,
-                    DesktopState::DesktopReady
-                        | DesktopState::DesktopLocked
-                        | DesktopState::SecureDesktopActive
-                ) {
-                    return Ok(Some(state));
-                }
-                if matches!(backend.inspect(&handle).await, Ok(VmRuntimeState::Stopped)) {
-                    return Err(DaemonError::infra(format!(
-                        "the VM stopped while waiting for desktop readiness (last state: {state:?})"
-                    )));
-                }
-                last = Some(state);
-                sleep(Duration::from_millis(250)).await;
+        let expired = async {
+            match wait {
+                DesktopWait::Unpaused(limit) => probe.limit(limit).await.reached().await,
+                DesktopWait::WallClock(deadline) => sleep_until(deadline).await,
             }
         };
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
-            result = ready => result,
-            () = limit.reached() => Ok(last),
-        }
+            result = poll_desktop_ready(&*backend, &handle, client, &probe, &mut last) => {
+                Some(result)
+            }
+            () = expired => None,
+        };
+        outcome.unwrap_or(Ok(last))
     }
 
     /// Tears down a VM that could not be started. Returns `err` with a receipt.
@@ -1160,6 +1156,33 @@ pub(crate) fn lease_has_display(lease: &LeaseRecord) -> bool {
         return false;
     };
     display != DisplaySpec::None
+}
+
+async fn poll_desktop_ready(
+    backend: &dyn VmBackend,
+    handle: &VmHandle,
+    client: &GuestClient,
+    probe: &PauseProbe,
+    last: &mut Option<DesktopState>,
+) -> Result<Option<DesktopState>, DaemonError> {
+    loop {
+        let state = guest::desktop_state(client, probe).await?;
+        if matches!(
+            state,
+            DesktopState::DesktopReady
+                | DesktopState::DesktopLocked
+                | DesktopState::SecureDesktopActive
+        ) {
+            return Ok(Some(state));
+        }
+        if matches!(backend.inspect(handle).await, Ok(VmRuntimeState::Stopped)) {
+            return Err(DaemonError::infra(format!(
+                "the VM stopped while waiting for desktop readiness (last state: {state:?})"
+            )));
+        }
+        *last = Some(state);
+        sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// Rebuilds the handle of a VM that an earlier daemon booted, from the lease alone.
