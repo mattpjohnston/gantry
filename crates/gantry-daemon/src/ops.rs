@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gantry_guest_protocol::{AgentRequest, GuestClient};
 use gantry_vm::{
-    GantryExitCode, GuestOs, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode,
-    ScreenshotEvidence, ScreenshotSource, check_owner_permission, now_epoch_secs,
+    GantryExitCode, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence,
+    ScreenshotSource, check_owner_permission, now_epoch_secs,
 };
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -23,7 +23,7 @@ use crate::templates::is_safe_name;
 
 /// How long an `Auto` screenshot waits for the guest to connect, and again for its picture. Shorter
 /// than a call to the guest may take, so that a slow guest keeps its connection.
-const AUTO_GUEST_LIMIT: Duration = Duration::from_secs(4);
+pub(crate) const AUTO_GUEST_LIMIT: Duration = Duration::from_secs(4);
 
 impl LeaseManager {
     /// Serves one request. Do not drop the future early, because it may have to destroy a VM.
@@ -198,14 +198,16 @@ impl LeaseManager {
                     wait_ms,
                 };
                 let work = async {
-                    if held.lease.os == GuestOs::Windows {
-                        let _ = self
-                            .wait_desktop_ready(&held, &client, self.config.ready_timeout)
-                            .await?;
-                    }
-                    guest::gui_launch(&client, request, wait_ms).await
+                    let waited = self
+                        .wait_desktop_ready(&held, &client, self.config.ready_timeout)
+                        .await?;
+                    Ok((guest::gui_launch(&client, request, wait_ms).await, waited))
                 };
-                let (pid, desktop_state) = self.operate(&held, work).await?;
+                let (launch, waited) = self.operate(&held, work).await?;
+                if let Some(state) = waited {
+                    held.vm.desktop = Some(state);
+                }
+                let (pid, desktop_state) = launch?;
                 held.vm.desktop = Some(desktop_state);
                 DaemonResponse::GuiLaunched { pid, desktop_state }
             }
@@ -232,27 +234,29 @@ impl LeaseManager {
                     }
                 };
                 let work = async {
-                    if held.lease.os == GuestOs::Windows
-                        && let Some(ref client) = client
-                    {
-                        match source {
-                            ScreenshotCaptureMode::Guest => {
-                                let _ = self
-                                    .wait_desktop_ready(&held, client, self.config.ready_timeout)
-                                    .await?;
-                            }
-                            ScreenshotCaptureMode::Auto => {
-                                let _ = self
-                                    .wait_desktop_ready(&held, client, AUTO_GUEST_LIMIT)
-                                    .await;
-                            }
-                            ScreenshotCaptureMode::Host => {}
+                    let desktop = match (source, client.as_ref()) {
+                        (ScreenshotCaptureMode::Guest, Some(client)) => {
+                            self.wait_desktop_ready(&held, client, self.config.ready_timeout)
+                                .await?
                         }
-                    }
-                    self.screenshot(&held, client.as_ref(), &name, source, output_path)
-                        .await
+                        (ScreenshotCaptureMode::Auto, Some(client)) => self
+                            .wait_desktop_ready(&held, client, AUTO_GUEST_LIMIT)
+                            .await
+                            .ok()
+                            .flatten(),
+                        _ => None,
+                    };
+                    Ok((
+                        self.screenshot(&held, client.as_ref(), &name, source, output_path)
+                            .await,
+                        desktop,
+                    ))
                 };
-                let screenshot = self.operate(&held, work).await?;
+                let (screenshot, desktop) = self.operate(&held, work).await?;
+                if let Some(state) = desktop {
+                    held.vm.desktop = Some(state);
+                }
+                let screenshot = screenshot?;
                 DaemonResponse::ScreenshotSaved { screenshot }
             }
             DaemonRequest::DestroyLease {

@@ -588,9 +588,11 @@ async fn launch(
 }
 
 /// Queries the guest agent's current desktop state without resetting the active Windows session.
-pub(crate) async fn desktop_state(client: &GuestClient) -> Result<DesktopState, DaemonError> {
-    match client
-        .call(AgentRequest::DesktopStateQuery, CALL_TIMEOUT)
+pub(crate) async fn desktop_state(
+    client: &GuestClient,
+    probe: &PauseProbe,
+) -> Result<DesktopState, DaemonError> {
+    match call_unpaused(client, AgentRequest::DesktopStateQuery, CALL_TIMEOUT, probe)
         .await
         .map_err(|err| lost(&err))?
         .body

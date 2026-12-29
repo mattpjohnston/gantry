@@ -6,14 +6,13 @@ use std::sync::atomic::Ordering;
 
 use gantry_guest_protocol::{AgentRequest, DesktopState, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
-    DisplaySpec, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState,
-    RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs,
-    sanitize_guest_output,
+    GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
+    ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
 };
 
 use crate::guest::{self, ExecResult};
 use crate::manager::{Ending, Held, LeaseManager, new_receipt, save_receipt};
-use crate::ops::{absolute, empty_dir};
+use crate::ops::{AUTO_GUEST_LIMIT, absolute, empty_dir};
 use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_output_bytes};
 
 /// How much of each output goes into the receipt. The artifact directory has the rest.
@@ -247,10 +246,10 @@ impl LeaseManager {
                     env,
                     wait_ms,
                 } => {
-                    if spec.os == GuestOs::Windows && spec.display != DisplaySpec::None {
-                        let state = self
-                            .wait_desktop_ready(held, &client, self.config.ready_timeout)
-                            .await?;
+                    if let Some(state) = self
+                        .wait_desktop_ready(held, &client, self.config.ready_timeout)
+                        .await?
+                    {
                         evidence.desktop = Some(state);
                     }
                     let request = AgentRequest::GuiLaunch {
@@ -265,7 +264,7 @@ impl LeaseManager {
                         .map(|(_, desktop_state)| evidence.desktop = Some(desktop_state))
                 }
                 RunStep::Screenshot { name, source } => {
-                    self.ensure_desktop(held, &client, spec, *source, evidence)
+                    self.ensure_desktop(held, &client, *source, evidence)
                         .await?;
                     self.screenshot(held, Some(&client), name, *source, None)
                         .await
@@ -281,23 +280,24 @@ impl LeaseManager {
         &self,
         held: &Held,
         client: &GuestClient,
-        spec: &RunSpec,
         source: ScreenshotCaptureMode,
         evidence: &mut Evidence,
     ) -> Result<(), DaemonError> {
-        if spec.os != GuestOs::Windows
-            || spec.display == DisplaySpec::None
-            || source == ScreenshotCaptureMode::Host
-        {
-            return Ok(());
-        }
-        let waited = self
-            .wait_desktop_ready(held, client, self.config.ready_timeout)
-            .await;
+        let limit = match source {
+            ScreenshotCaptureMode::Guest => self.config.ready_timeout,
+            ScreenshotCaptureMode::Auto => AUTO_GUEST_LIMIT,
+            ScreenshotCaptureMode::Host => return Ok(()),
+        };
+        let waited = self.wait_desktop_ready(held, client, limit).await;
         match (source, waited) {
-            (ScreenshotCaptureMode::Guest, state) => evidence.desktop = Some(state?),
-            (ScreenshotCaptureMode::Auto, Ok(state)) => evidence.desktop = Some(state),
-            (ScreenshotCaptureMode::Auto, Err(_)) | (ScreenshotCaptureMode::Host, _) => {}
+            (ScreenshotCaptureMode::Guest, state) => {
+                if let Some(state) = state? {
+                    evidence.desktop = Some(state);
+                }
+            }
+            (ScreenshotCaptureMode::Auto, Ok(Some(state))) => evidence.desktop = Some(state),
+            (ScreenshotCaptureMode::Auto, Ok(None) | Err(_)) | (ScreenshotCaptureMode::Host, _) => {
+            }
         }
         Ok(())
     }

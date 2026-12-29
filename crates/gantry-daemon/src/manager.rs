@@ -13,12 +13,13 @@ use gantry_guest_protocol::{
 };
 use gantry_policy::{AdmissionMode, PolitenessConfig, evaluate_capacity, sample_linux_pressure};
 use gantry_vm::{
-    AdmissionWrapper, BootSpec, CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs,
-    GuestWorkload, LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec,
+    AdmissionWrapper, BootSpec, CreateLeaseRequest, DisplaySpec, GantryExitCode, GantryReceipt,
+    GuestOs, GuestWorkload, LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec,
     VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_owner_permission, now_epoch_secs,
     preserve_runtime_files_for_forensics, remove_dir_if_exists, remove_kept_subdir_if_vacant,
     resolve_recorded_launch,
 };
+use serde::de::IgnoredAny;
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -804,40 +805,38 @@ impl LeaseManager {
     }
 
     /// Polls `DesktopStateQuery` (never a second `Ping`, which terminates Windows GUI apps) until
-    /// a Windows guest reaches `DesktopReady` or a terminal locked/secure-desktop state.
+    /// a Windows guest with a virtual display reaches `DesktopReady` or a terminal
+    /// locked/secure-desktop state. Always queries freshly so subsequent locks are detected.
     pub(crate) async fn wait_desktop_ready(
         &self,
         held: &Held,
         client: &GuestClient,
         limit: Duration,
-    ) -> Result<DesktopState, DaemonError> {
-        if held.vm.desktop == Some(DesktopState::DesktopReady) {
-            return Ok(DesktopState::DesktopReady);
-        }
-        if held.lease.os != GuestOs::Windows {
-            return Ok(held.vm.desktop.unwrap_or(DesktopState::ServiceReady));
+    ) -> Result<Option<DesktopState>, DaemonError> {
+        if held.lease.os != GuestOs::Windows || !lease_has_display(&held.lease) {
+            return Ok(None);
         }
         let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
         let probe = self.probe(&held.lease);
         let limit = probe.limit(limit).await;
-        let mut last = held.vm.desktop.unwrap_or(DesktopState::ServiceReady);
+        let mut last = None;
         let ready = async {
             loop {
-                let state = guest::desktop_state(client).await?;
+                let state = guest::desktop_state(client, &probe).await?;
                 if matches!(
                     state,
                     DesktopState::DesktopReady
                         | DesktopState::DesktopLocked
                         | DesktopState::SecureDesktopActive
                 ) {
-                    return Ok(state);
+                    return Ok(Some(state));
                 }
                 if matches!(backend.inspect(&handle).await, Ok(VmRuntimeState::Stopped)) {
                     return Err(DaemonError::infra(format!(
                         "the VM stopped while waiting for desktop readiness (last state: {state:?})"
                     )));
                 }
-                last = state;
+                last = Some(state);
                 sleep(Duration::from_millis(250)).await;
             }
         };
@@ -1148,6 +1147,19 @@ fn needs_launch(lease: &LeaseRecord, handle: &VmHandle, recovered: bool) -> bool
         && handle.launch_mode == LaunchMode::Unknown;
     let process = is_new(handle.pid, lease.pid) || is_new(handle.aux_pid, lease.aux_pid);
     job || no_job || (recovered && process)
+}
+
+/// Returns `true` when the lease's recorded display spec is not `DisplaySpec::None`.
+pub(crate) fn lease_has_display(lease: &LeaseRecord) -> bool {
+    let Some(raw) = lease.config_fingerprint.as_deref() else {
+        return false;
+    };
+    let Ok((_, _, _, display, _)) =
+        serde_json::from_str::<(IgnoredAny, IgnoredAny, IgnoredAny, DisplaySpec, IgnoredAny)>(raw)
+    else {
+        return false;
+    };
+    display != DisplaySpec::None
 }
 
 /// Rebuilds the handle of a VM that an earlier daemon booted, from the lease alone.
