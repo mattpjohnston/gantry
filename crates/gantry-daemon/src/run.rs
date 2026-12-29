@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use crate::guest::{self, ExecResult};
 use crate::manager::{DesktopWait, Ending, Held, LeaseManager, new_receipt, save_receipt};
-use crate::ops::{AUTO_GUEST_LIMIT, absolute, empty_dir};
+use crate::ops::{AUTO_GUEST_LIMIT, ScreenshotCall, absolute, empty_dir};
 use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_output_bytes};
 
 /// How much of each output goes into the receipt. The artifact directory has the rest.
@@ -247,16 +247,13 @@ impl LeaseManager {
                     env,
                     wait_ms,
                 } => {
-                    if let Some(state) = self
-                        .wait_desktop_ready(
-                            held,
-                            &client,
-                            DesktopWait::Unpaused(self.config.ready_timeout),
-                        )
-                        .await?
-                    {
-                        evidence.desktop = Some(state);
-                    }
+                    self.wait_desktop_ready(
+                        held,
+                        &client,
+                        DesktopWait::Unpaused(self.config.ready_timeout),
+                        &mut evidence.desktop,
+                    )
+                    .await?;
                     let request = AgentRequest::GuiLaunch {
                         argv: argv.clone(),
                         cwd: cwd(dir),
@@ -303,13 +300,21 @@ impl LeaseManager {
             .await?;
         let guest_limit = (source == ScreenshotCaptureMode::Auto)
             .then(|| deadline.saturating_duration_since(Instant::now()));
-        let (shot, shot_desktop) = self
-            .screenshot(held, Some(client), name, source, None, guest_limit)
-            .await;
-        if let Some(state) = shot_desktop {
-            evidence.desktop = Some(state);
-        }
-        shot.map(|shot| evidence.screenshots.push(shot))
+        let shot = self
+            .screenshot(
+                held,
+                Some(client),
+                ScreenshotCall {
+                    name,
+                    mode: source,
+                    output_path: None,
+                    guest_limit,
+                },
+                &mut evidence.desktop,
+            )
+            .await?;
+        evidence.screenshots.push(shot);
+        Ok(())
     }
 
     async fn ensure_desktop(
@@ -330,16 +335,11 @@ impl LeaseManager {
             }
             ScreenshotCaptureMode::Host => return Ok(()),
         };
-        let waited = self.wait_desktop_ready(held, client, wait).await;
-        match (source, waited) {
-            (ScreenshotCaptureMode::Guest, state) => {
-                if let Some(state) = state? {
-                    evidence.desktop = Some(state);
-                }
-            }
-            (ScreenshotCaptureMode::Auto, Ok(Some(state))) => evidence.desktop = Some(state),
-            (ScreenshotCaptureMode::Auto, Ok(None) | Err(_)) | (ScreenshotCaptureMode::Host, _) => {
-            }
+        let waited = self
+            .wait_desktop_ready(held, client, wait, &mut evidence.desktop)
+            .await;
+        if source == ScreenshotCaptureMode::Guest {
+            waited?;
         }
         Ok(())
     }

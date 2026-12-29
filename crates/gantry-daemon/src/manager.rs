@@ -814,33 +814,31 @@ impl LeaseManager {
 
     /// Polls `DesktopStateQuery` (never a second `Ping`, which terminates Windows GUI apps) until
     /// a Windows guest with a virtual display reaches `DesktopReady` or a terminal
-    /// locked/secure-desktop state. Always queries freshly so subsequent locks are detected.
+    /// locked/secure-desktop state. Always queries freshly so subsequent locks are detected, and
+    /// writes every observed state into `observed` before any further await.
     pub(crate) async fn wait_desktop_ready(
         &self,
         held: &Held,
         client: &GuestClient,
         wait: DesktopWait,
-    ) -> Result<Option<DesktopState>, DaemonError> {
+        observed: &mut Option<DesktopState>,
+    ) -> Result<(), DaemonError> {
         if held.lease.os != GuestOs::Windows || !lease_has_display(&held.lease) {
-            return Ok(None);
+            return Ok(());
         }
         let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
         let probe = self.probe(&held.lease);
-        let mut last = None;
         let expired = async {
             match wait {
                 DesktopWait::Unpaused(limit) => probe.limit(limit).await.reached().await,
                 DesktopWait::WallClock(deadline) => sleep_until(deadline).await,
             }
         };
-        let outcome = tokio::select! {
+        tokio::select! {
             biased;
-            result = poll_desktop_ready(&*backend, &handle, client, &probe, &mut last) => {
-                Some(result)
-            }
-            () = expired => None,
-        };
-        outcome.unwrap_or(Ok(last))
+            result = poll_desktop_ready(&*backend, &handle, client, &probe, observed) => result,
+            () = expired => Ok(()),
+        }
     }
 
     /// Tears down a VM that could not be started. Returns `err` with a receipt.
@@ -1163,24 +1161,24 @@ async fn poll_desktop_ready(
     handle: &VmHandle,
     client: &GuestClient,
     probe: &PauseProbe,
-    last: &mut Option<DesktopState>,
-) -> Result<Option<DesktopState>, DaemonError> {
+    observed: &mut Option<DesktopState>,
+) -> Result<(), DaemonError> {
     loop {
         let state = guest::desktop_state(client, probe).await?;
+        *observed = Some(state);
         if matches!(
             state,
             DesktopState::DesktopReady
                 | DesktopState::DesktopLocked
                 | DesktopState::SecureDesktopActive
         ) {
-            return Ok(Some(state));
+            return Ok(());
         }
         if matches!(backend.inspect(handle).await, Ok(VmRuntimeState::Stopped)) {
             return Err(DaemonError::infra(format!(
                 "the VM stopped while waiting for desktop readiness (last state: {state:?})"
             )));
         }
-        *last = Some(state);
         sleep(Duration::from_millis(250)).await;
     }
 }

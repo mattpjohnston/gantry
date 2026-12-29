@@ -56,6 +56,7 @@ pub(crate) struct FakeBackend {
     /// Once `boot` ends, the leases in this state directory cannot be read or saved any more.
     pub(crate) lose_ledger: Mutex<Option<PathBuf>>,
     pub(crate) no_display: AtomicBool,
+    pub(crate) screenshot_delay: Mutex<Option<Duration>>,
 }
 
 #[async_trait]
@@ -158,6 +159,10 @@ impl VmBackend for FakeBackend {
     }
 
     async fn screenshot(&self, _: &VmHandle, output_path: &Path) -> Result<(), VmError> {
+        let delay = *lock(&self.screenshot_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.no_display.load(Ordering::Relaxed) {
             return Err(VmError::MissingCapability("no display".to_owned()));
         }

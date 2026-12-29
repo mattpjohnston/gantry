@@ -713,6 +713,34 @@ async fn error_reply_desktop_codes_update_launch_and_screenshot_evidence() -> Te
 }
 
 #[tokio::test]
+async fn hard_ttl_during_qmp_fallback_preserves_observed_desktop_state() -> TestResult {
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    host.guest
+        .fail_screenshot_with(Some(ProtocolErrorCode::SecureDesktopActive));
+    *host
+        .backend
+        .screenshot_delay
+        .lock()
+        .map_err(|err| err.to_string())? = Some(Duration::from_secs(30));
+    let mut changes =
+        windows_changes(&json!({"kind": "virtual-console", "width": 1280, "height": 720}));
+    changes["ttl_secs"] = json!(2);
+    changes["idle_timeout_secs"] = json!(2);
+    let (receipt, _) = host
+        .run(spec(json!([shot("stalled-qmp", "auto")]), changes))
+        .await?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (124, true)
+    );
+    assert_eq!(
+        receipt.host_observed.desktop_state.as_deref(),
+        Some("secure_desktop_active")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_hard_ttl_ends_a_run() -> TestResult {
     let host = Host::start().await?;
     let started = Instant::now();
