@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_dir=/var/lib/libvirt/images/linux-vm
+
+usage() {
+  cat <<'HELP'
+Usage: prepare-linux-template.sh --output DIR --agent FILE [--dry-run]
+       prepare-linux-template.sh --help
+
+Prepare a Cloud Hypervisor template from linux-vm/base.qcow2. The
+source image is read-only. DIR must be new and its parent must
+belong to you. Set TMPDIR to a directory with room for the staged
+image and root filesystem.
+
+Build FILE with this command.
+  cargo build --release --locked -p gantry-guest-agent --target x86_64-unknown-linux-musl
+The template starts the agent on vsock port 52000 at boot.
+
+Use rootfs.raw, vmlinuz, and initrd.img from DIR for LinuxDirect.
+manifest.json records their SHA-256 digests. A dry run prints the
+planned work without opening the source.
+HELP
+}
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+output='' agent='' dry_run=false
+while (($#)); do
+  case "$1" in
+    --output) [[ -n ${2:-} ]] || fail 'Pass a directory to --output.'; output=$2; shift 2 ;;
+    --agent) [[ -n ${2:-} ]] || fail 'Pass an executable to --agent.'; agent=$2; shift 2 ;;
+    --dry-run) dry_run=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "Unknown argument $1. See --help." ;;
+  esac
+done
+[[ -n $output && -n $agent ]] || fail 'Pass --output and --agent. See --help.'
+output=$(realpath -m -- "$output")
+[[ $output != /tmp && $output != /tmp/* && $output != /var/lib/libvirt/images && $output != /var/lib/libvirt/images/* ]] ||
+  fail 'Choose an output directory outside /tmp and /var/lib/libvirt/images.'
+if $dry_run; then
+  printf 'Read %s/base.qcow2.\nInstall %s in the staged copy.\nWrite a raw ext4 root filesystem, kernel, initrd, and manifest to %s.\n' \
+    "$source_dir" "$agent" "$output"
+  exit 0
+fi
+
+parent=$(dirname -- "$output")
+[[ -d $parent && -O $parent && -w $parent && ! -e $output ]] ||
+  fail 'Choose a new output directory under a writable directory you own.'
+tmp=$(realpath -e -- "${TMPDIR:?Set TMPDIR to a staging directory outside /tmp.}")
+[[ $tmp != /tmp && $tmp != /tmp/* && $tmp != /var/lib/libvirt/images && $tmp != /var/lib/libvirt/images/* ]] ||
+  fail 'Choose TMPDIR outside /tmp and /var/lib/libvirt/images.'
+
+elf=$(LC_ALL=C readelf --file-header --program-headers --dynamic -- "$agent")
+[[ $elf == *'Advanced Micro Devices X86-64'* && $elf != *INTERP* && $elf != *'(NEEDED)'* ]] ||
+  fail 'Supply a statically linked x86-64 guest agent.'
+umask 077
+work=$(mktemp -d -- "$tmp/gantry-linux.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+export TMPDIR="$work" LIBGUESTFS_TMPDIR="$work" LIBGUESTFS_CACHEDIR="$work" LIBGUESTFS_BACKEND=direct
+staged=$work/output
+mkdir -- "$staged"
+
+# Work on a standalone copy. Only open the original to read its bytes.
+image=$work/base.qcow2
+if [[ -r $source_dir/base.qcow2 ]]; then
+  cp --reflink=auto --sparse=always -- "$source_dir/base.qcow2" "$image"
+else
+  sudo -n cat -- "$source_dir/base.qcow2" | dd bs=4M iflag=fullblock conv=sparse status=none of="$image"
+fi
+qemu-img info -f qcow2 --output=json "$image" |
+  jq -e '(has("backing-filename") or (.["format-specific"].data["data-file"] != null)) | not' >/dev/null ||
+  fail 'Use a standalone Linux base.qcow2.'
+
+root=$(guestfish --ro --format=qcow2 -a "$image" run : inspect-os)
+[[ $root =~ ^/dev/[[:alnum:]_/-]+$ ]] || fail 'Expected one Linux root device.'
+install -m 0755 -- "$agent" "$work/gantry-guest-agent"
+cat >"$work/gantry-guest-agent.service" <<'UNIT'
+[Unit]
+Description=Gantry guest agent
+After=systemd-modules-load.service
+
+[Service]
+ExecStartPre=modprobe vsock
+ExecStartPre=modprobe vmw_vsock_virtio_transport
+ExecStart=/usr/local/bin/gantry-guest-agent --transport vsock --port 52000
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat >"$work/prepare-guest" <<'GUEST'
+#!/bin/sh
+set -eu
+kernel=$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -printf '%f\n' | sort -V | tail -n 1)
+[ -n "$kernel" ] || { echo 'No installed kernel in /boot.' >&2; exit 1; }
+version=${kernel#vmlinuz-}
+for module in virtio_pci virtio_blk ext4 vsock vmw_vsock_virtio_transport; do
+  modprobe --set-version "$version" --show-depends "$module" >/dev/null
+  printf '%s\n' "$module" >> /etc/initramfs-tools/modules
+done
+printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/zz-gantry-resume
+if [ -s "/boot/initrd.img-$version" ]; then
+  update-initramfs -u -k "$version"
+else
+  update-initramfs -c -k "$version"
+fi
+systemctl --root=/ enable gantry-guest-agent.service
+ln -s -- "$kernel" /boot/gantry-vmlinuz
+ln -s -- "initrd.img-$version" /boot/gantry-initrd
+
+# The root image omits the boot partitions. Keep the original fstab until
+# guestfish has copied out the kernel and initrd from /boot.
+awk '/^[[:space:]]*#/ { print; next }
+     $2 == "/" { $1 = "/dev/vda" } $2 != "/boot" && $2 != "/boot/efi" { print }' \
+  /etc/fstab > /etc/gantry-fstab
+GUEST
+virt-customize --no-network --format qcow2 -a "$image" \
+  --upload "$work/gantry-guest-agent:/usr/local/bin/gantry-guest-agent" \
+  --chmod '0755:/usr/local/bin/gantry-guest-agent' \
+  --upload "$work/gantry-guest-agent.service:/etc/systemd/system/gantry-guest-agent.service" \
+  --chmod '0644:/etc/systemd/system/gantry-guest-agent.service' \
+  --run "$work/prepare-guest"
+
+guestfish --ro --format=qcow2 -a "$image" -i \
+  download /boot/gantry-vmlinuz "$staged/vmlinuz" : \
+  download /boot/gantry-initrd "$staged/initrd.img" : \
+  umount-all : download "$root" - |
+  dd bs=4M iflag=fullblock conv=sparse status=none of="$staged/rootfs.raw"
+[[ $(dd if="$staged/vmlinuz" bs=1 skip=514 count=4 status=none) == HdrS && -s $staged/initrd.img ]] ||
+  fail 'Expected an x86 bzImage kernel and its initrd.'
+[[ $(blkid -p -s TYPE -o value -- "$staged/rootfs.raw") == ext4 ]] ||
+  fail 'Expected an ext4 root filesystem.'
+guestfish --rw --format=raw -a "$staged/rootfs.raw" -m /dev/sda \
+  mv /etc/gantry-fstab /etc/fstab
+
+(
+  cd -- "$staged"
+  root_digest=$(sha256sum <rootfs.raw)
+  kernel_digest=$(sha256sum <vmlinuz)
+  initrd_digest=$(sha256sum <initrd.img)
+  jq -n --arg root "${root_digest%% *}" --arg kernel "${kernel_digest%% *}" \
+    --arg initrd "${initrd_digest%% *}" '{
+      schema: "gantry.template/v1",
+      os: "linux",
+      boot: {
+        kind: "linux-direct",
+        kernel_path: "vmlinuz",
+        initramfs_path: "initrd.img",
+        base_rootfs_path: "rootfs.raw"
+      },
+      sha256: {"rootfs.raw": $root, "vmlinuz": $kernel, "initrd.img": $initrd}
+    }' >manifest.json
+)
+
+mv --no-clobber -T -- "$staged" "$output"
+[[ ! -e $staged ]] || fail "Output already exists at $output."
+printf 'Prepared %s\n' "$output"
