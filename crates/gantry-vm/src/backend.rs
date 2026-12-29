@@ -40,6 +40,9 @@ pub enum VmError {
 
     #[error("hypervisor control protocol error: {0}")]
     ControlProtocol(String),
+
+    #[error("VM boot timed out: {0}")]
+    BootTimedOut(String),
 }
 
 /// Guest operating system targeted by a VM lease.

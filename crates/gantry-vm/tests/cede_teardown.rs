@@ -118,6 +118,8 @@ elif command == "run":
     sys.exit(code if code >= 0 else 128 - code)
 elif command == "cancel":
     event("cancel " + " ".join(sys.argv[2:]))
+    if "cancel_delay" in config:
+        time.sleep(config["cancel_delay"])
     fd = None if config.get("cancel_fails") else open_verified_vmm_pidfd()
     if fd is None:
         sys.exit(f"cede: Workload {job} already finished. Nothing cancelled.")
@@ -717,6 +719,34 @@ async fn failed_boot_cancels_the_job_before_forgetting_it() -> TestResult {
     assert!(!events.contains("run got SIGTERM"), "{events}");
     assert_eq!((handle.pid, &handle.cede_job_id), (None, &None));
     assert_eq!(host.marker()?["cede_job_id"], json!(null));
+    host.backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_boot_whose_cleanup_crosses_boot_timeout_keeps_control_error() -> TestResult {
+    let mut host = FakeHost::new(Driver::CloudHypervisor, json!({"cancel_delay": 1.2}))?;
+    fs::write(host.path("fail-create"), b"")?;
+    host.spec.boot_timeout = Some(Duration::from_secs(1));
+    let mut handle = host.backend.prepare(&host.spec).await?;
+    let started = Instant::now();
+    let err = host
+        .backend
+        .boot(&mut handle, &host.spec)
+        .await
+        .err()
+        .ok_or("booted")?;
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "expected cleanup to cross boot_timeout, elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(err, VmError::ControlProtocol(ref msg) if msg.contains("500")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!((handle.pid, &handle.cede_job_id), (None, &None));
     host.backend.destroy(&handle).await?;
     assert!(!handle.primary_disk_path.exists());
     Ok(())

@@ -622,7 +622,7 @@ while True:
         begun.elapsed()
     );
     assert!(
-        matches!(booted, Err(VmError::ControlProtocol(_))),
+        matches!(booted, Err(VmError::BootTimedOut(_))),
         "{booted:?}"
     );
     let requests = tokio::fs::read_to_string(&log_path).await?;
@@ -714,7 +714,10 @@ while True:
     let mut handle = cede_backend.prepare(&spec_cede).await?;
     let begun = std::time::Instant::now();
     let booted = cede_backend.boot(&mut handle, &spec_cede).await;
-    assert!(booted.is_err(), "expected slow cede boot to fail");
+    assert!(
+        matches!(booted, Err(VmError::BootTimedOut(_))),
+        "expected slow cede boot to time out, got {booted:?}"
+    );
     // Uncapped wait would be >= 10s for CEDE_RECEIPT_TIMEOUT before abort_boot even begins.
     assert!(
         begun.elapsed() < std::time::Duration::from_secs(8),
@@ -751,7 +754,7 @@ async fn boot_timeout_zero_refuses_to_launch_vmm() -> TestResult {
     let mut handle = backend.prepare(&spec).await?;
     let booted = backend.boot(&mut handle, &spec).await;
     assert!(
-        matches!(booted, Err(VmError::ControlProtocol(_))),
+        matches!(booted, Err(VmError::BootTimedOut(_))),
         "{booted:?}"
     );
     assert!(!marker.exists(), "VMM should not have launched");

@@ -941,6 +941,25 @@ async fn boot_error_is_not_reclassified_as_timed_out_by_slow_ledger_lock() -> Te
 }
 
 #[tokio::test]
+async fn boot_timed_out_error_exits_124_and_releases_lease() -> TestResult {
+    let host = Host::start().await?;
+    host.backend
+        .fail_boot_timed_out
+        .store(true, Ordering::Relaxed);
+    let err = host
+        .refused(json!({"type": "run", "spec": spec(json!([sh("true")]), json!({}))}))
+        .await?;
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (124, true)
+    );
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Released);
+    Ok(())
+}
+
+#[tokio::test]
 async fn hard_ttl_during_prepare_cleans_up_prepared_disk() -> TestResult {
     let host = Host::start().await?;
     *host

@@ -60,6 +60,7 @@ pub(crate) struct FakeBackend {
     pub(crate) screenshot_delay: Mutex<Option<Duration>>,
     pub(crate) prepare_delay: Mutex<Option<Duration>>,
     pub(crate) lock_ledger_on_boot: Mutex<Option<(PathBuf, Duration)>>,
+    pub(crate) fail_boot_timed_out: AtomicBool,
 }
 
 #[async_trait]
@@ -127,6 +128,9 @@ impl VmBackend for FakeBackend {
                 op: "lock ledger",
                 source,
             })?;
+        }
+        if self.fail_boot_timed_out.load(Ordering::Relaxed) {
+            return Err(VmError::BootTimedOut("boot deadline exceeded".to_owned()));
         }
         if let Some(code) = *lock(&self.refuse) {
             lose()?;

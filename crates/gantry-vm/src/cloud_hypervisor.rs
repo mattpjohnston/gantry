@@ -660,7 +660,9 @@ impl VmBackend for CloudHypervisorBackend {
         .await;
         match booted {
             Ok(()) => Ok(()),
-            Err(err) => Err(abort_boot(handle, held, &started, err).await),
+            Err(err) => {
+                Err(abort_boot(handle, held, &started, lease_deadline, spec.admission, err).await)
+            }
         }
     }
 
@@ -750,7 +752,7 @@ pub(crate) fn ensure_boot_deadline(
     step: &str,
 ) -> Result<(), VmError> {
     if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
-        return Err(VmError::ControlProtocol(format!(
+        return Err(VmError::BootTimedOut(format!(
             "boot deadline exceeded before {step}"
         )));
     }
@@ -969,6 +971,8 @@ const CEDE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `cede run` has to print a receipt ID during boot. It prints one before it queues or
 /// starts the job.
 const CEDE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Exit code of `cede run` when it refuses a job for lack of capacity.
+const CEDE_DEFERRED: i32 = 75;
 /// How long teardown waits for a receipt ID that boot did not get.
 const CEDE_RECEIPT_GRACE: Duration = Duration::from_secs(2);
 /// How long a cancelled job has to stop. Cede itself sends `SIGKILL` after 2 seconds.
@@ -1305,7 +1309,8 @@ pub(crate) async fn record_cede_job(
     let receipt_timeout = capped_timeout(CEDE_RECEIPT_TIMEOUT, lease_deadline);
     handle.cede_job_id = client.job_id_within(receipt_timeout).await;
     if handle.cede_job_id.is_none() {
-        let exited = vmm.exited_within(Duration::from_millis(250)).await?;
+        let exit_wait = capped_timeout(Duration::from_millis(250), lease_deadline);
+        let exited = vmm.exited_within(exit_wait).await?;
         let detail = client.stderr_detail().await;
         return Err(match exited {
             Some(status) => VmError::CommandFailed {
@@ -2508,6 +2513,38 @@ fn check_vacant(children: &HashMap<String, Arc<OwnedChild>>, vm_id: &str) -> Res
 /// stopped. If it fails or a child may still be running, the handle and the marker keep the PIDs and
 /// the Cede job so that `destroy` can clean up.
 pub(crate) async fn abort_boot(
+    handle: &mut VmHandle,
+    held: Option<RuntimeDirLock>,
+    started: &[(&OwnedChildren, Arc<OwnedChild>)],
+    lease_deadline: Option<tokio::time::Instant>,
+    admission: AdmissionWrapper,
+    err: VmError,
+) -> VmError {
+    // Classify deadline expiry at the moment boot failed, before cleanup runs, so slow Cede/VMM
+    // teardown cannot turn an earlier boot error into a timeout.
+    let is_cede_deferred = matches!(admission, AdmissionWrapper::Cede { .. })
+        && matches!(
+            err,
+            VmError::CommandFailed {
+                code: CEDE_DEFERRED,
+                ..
+            }
+        );
+    let timed_out = !is_cede_deferred
+        && (matches!(err, VmError::BootTimedOut(_))
+            || lease_deadline.is_some_and(|end| tokio::time::Instant::now() >= end));
+    let err = abort_boot_cleanup(handle, held, started, err).await;
+    if timed_out {
+        match err {
+            VmError::BootTimedOut(_) => err,
+            other => VmError::BootTimedOut(other.to_string()),
+        }
+    } else {
+        err
+    }
+}
+
+async fn abort_boot_cleanup(
     handle: &mut VmHandle,
     held: Option<RuntimeDirLock>,
     started: &[(&OwnedChildren, Arc<OwnedChild>)],

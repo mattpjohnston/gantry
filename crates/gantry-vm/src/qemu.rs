@@ -577,7 +577,9 @@ impl VmBackend for QemuDesktopBackend {
         .await;
         match booted {
             Ok(()) => Ok(()),
-            Err(err) => Err(abort_boot(handle, held, &started, err).await),
+            Err(err) => {
+                Err(abort_boot(handle, held, &started, lease_deadline, spec.admission, err).await)
+            }
         }
     }
 
