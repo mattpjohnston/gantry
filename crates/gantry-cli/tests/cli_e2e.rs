@@ -416,18 +416,25 @@ fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
         }
     }
 
-    let server = TcpListener::bind("127.0.0.1:0")?;
-    let addr = server.local_addr()?.to_string();
-    let target = format!("http://{addr}/owner/repo");
-    let opaque_url = "urn:PATH_CANARY/https://user:PASS_CANARY@d.example/actions".to_owned();
-    serve_nested_service(server, opaque_url, None);
-    let stderr = failed_probe(&target, 70)?;
-    assert!(
-        stderr.contains("HTTP request to <redacted-endpoint> failed"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("d.example"), "{stderr}");
-    assert!(!stderr.contains("urn:"), "{stderr}");
+    for invalid_url in [
+        "urn:PATH_CANARY/https://user:PASS_CANARY@d.example/actions",
+        "http://bad..invalid/actions",
+        "https://-bad.invalid:8443/actions",
+        "http://127.0.0.1:0/actions",
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let addr = server.local_addr()?.to_string();
+        let target = format!("http://{addr}/owner/repo");
+        serve_nested_service(server, invalid_url.to_owned(), None);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(
+            stderr.contains("HTTP request to <redacted-endpoint> failed"),
+            "{invalid_url}: {stderr}"
+        );
+        for forbidden in ["d.example", "urn:", "bad..invalid", "-bad.invalid", ":0"] {
+            assert!(!stderr.contains(forbidden), "{invalid_url}: {stderr}");
+        }
+    }
     Ok(())
 }
 

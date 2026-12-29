@@ -556,11 +556,7 @@ fn is_valid_host_port(host_port: &str) -> bool {
         let Some((addr, tail)) = after_open.split_once(']') else {
             return false;
         };
-        if addr.is_empty()
-            || !addr
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-        {
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_port);
@@ -570,20 +566,38 @@ fn is_valid_host_port(host_port: &str) -> bool {
         Some((host, port)) => (host, Some(port)),
         None => (host_port, None),
     };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-    {
+    is_valid_host(host) && port.is_none_or(is_valid_port)
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.is_empty() || host.len() > 253 {
         return false;
     }
-    port.is_none_or(is_valid_port)
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    !last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_valid_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 const fn yes_no(value: bool) -> &'static str {
