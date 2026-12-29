@@ -82,14 +82,22 @@ fn open_pipe(path: &Path) -> io::Result<NamedPipeServer> {
     let entries = ACL::from_file_handle(file.as_raw_handle().cast(), false)
         .and_then(|acl| acl.all())
         .map_err(win_error)?;
-    let mut acl = ACL::from_file_handle(pipe.as_raw_handle().cast(), false).map_err(win_error)?;
+    let mut acl = ACL::from_object_handle(pipe.as_raw_handle().cast(), false).map_err(win_error)?;
+    let mut granted = false;
     for entry in entries {
         if entry.entry_type == AceType::AccessAllow && entry.string_sid.starts_with("S-1-5-21-") {
             let mut sid = entry.sid.ok_or(io::ErrorKind::InvalidData)?;
             // FILE_GENERIC_READ | FILE_GENERIC_WRITE, as requested by Tokio.
-            acl.allow(sid.as_mut_ptr().cast(), false, 0x0012_019f)
+            granted |= acl
+                .allow(sid.as_mut_ptr().cast(), false, 0x0012_019f)
                 .map_err(win_error)?;
         }
+    }
+    if !granted {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "boot-token file has no S-1-5-21- allow entry for the desktop helper",
+        ));
     }
     Ok(pipe)
 }

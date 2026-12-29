@@ -11,13 +11,19 @@
 //! - **Copy out** contains regular files and directories with their permission
 //!   bits and modification times in whole seconds. Symlinks, sockets, FIFOs and
 //!   devices are left out without an error. Owners are not recorded.
-//! - **Exec** reports the exit of the program it started. A child that redirects
-//!   its output can outlive it, and a child that calls `setsid` also survives a
-//!   timeout, cancel or disconnect. Only disposing of the VM ends those. A
-//!   timeout or cancel that comes before both output pipes close reports
-//!   `truncated`.
-//! - **Interactive exec** needs a graphical session and is otherwise unsupported.
+//! - **Exec** reports the exit of the program it started after both output pipes
+//!   close. A timeout or cancel before then reports `truncated`. On Windows each
+//!   exec has its own job. Closing it on completion, timeout, cancellation or
+//!   host disconnect terminates all remaining descendants. On Linux a child
+//!   that redirects its output can outlive the exec. A child that leaves the
+//!   process group with `setsid` can also survive timeout, cancel or disconnect.
+//! - **Interactive exec** needs a graphical session on Linux. With a desktop
+//!   broker, the Windows service rejects `ExecSession::Interactive` even at
+//!   `DesktopReady`. Use `GuiLaunch` to start a visible program.
 //! - **GUI launch** replies after `wait_ms`, or sooner if the program fails.
+//!   Linux GUI programs can outlive the host session. Windows GUI programs run
+//!   in the desktop helper's job and terminate on host disconnect or the next
+//!   session's initial `Ping` (request ID 1).
 //! - **TCP forward** closes both directions together. If the guest service closes
 //!   first, the stream stays open until the host closes or sends nothing for
 //!   half a second. If that service also accepts no bytes for half a second

@@ -3,10 +3,13 @@ use gantry_guest_protocol::{AgentRequest, AgentResponse, DesktopState, FrameKind
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 use tokio::{
     io::AsyncReadExt,
-    process::{Child, Command},
+    process::Command,
     sync::oneshot,
     time::{Instant, sleep, sleep_until, timeout_at},
 };
+
+#[cfg(windows)]
+pub(crate) mod windows;
 
 pub(crate) fn valid(argv: &[String]) -> bool {
     argv.first().is_some_and(|s| !s.is_empty())
@@ -73,9 +76,15 @@ pub(crate) async fn launch(
     }
 }
 
-struct Group(Child);
+#[cfg(not(windows))]
+struct Group(tokio::process::Child);
 
+#[cfg(not(windows))]
 impl Group {
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait().await
+    }
+
     fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(id) = self
@@ -92,6 +101,7 @@ impl Group {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Group {
     fn drop(&mut self) {
         if self.0.id().is_some() {
@@ -102,11 +112,7 @@ impl Drop for Group {
 
 /// Runs until the program exits and both output pipes close, so a background
 /// child that keeps either pipe delays the reply. Timeout, cancel and disconnect
-/// kill the program's process group.
-///
-/// Two kinds of children escape that, and only disposing of the VM ends them:
-/// - one that redirects its output is still running when the exec finishes;
-/// - one that calls `setsid` has left the group, so killing the exec misses it.
+/// kill the Unix process group or close the Windows job.
 ///
 /// `truncated` means the host may not have all the output, because it passed
 /// `max_output_bytes` or because a timeout or cancel came before both pipes
@@ -129,22 +135,27 @@ pub(crate) async fn run(
     else {
         return Err(ProtocolError::Invalid);
     };
-    let mut group = Group(
-        command(&argv, cwd, env)
+    #[cfg(windows)]
+    let (mut group, stdin, mut stdout, mut stderr) =
+        windows::Group::spawn(&argv, cwd, env, secret_env)?;
+    #[cfg(not(windows))]
+    let (mut group, stdin, mut stdout, mut stderr) = {
+        let mut child = command(&argv, cwd, env)
             .envs(secret_env.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?,
-    );
-    let stdin = group.0.stdin.take().ok_or(ProtocolError::Invalid)?;
-    let mut stdout = group.0.stdout.take().ok_or(ProtocolError::Invalid)?;
-    let mut stderr = group.0.stderr.take().ok_or(ProtocolError::Invalid)?;
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or(ProtocolError::Invalid)?;
+        let stdout = child.stdout.take().ok_or(ProtocolError::Invalid)?;
+        let stderr = child.stderr.take().ok_or(ProtocolError::Invalid)?;
+        (Group(child), stdin, stdout, stderr)
+    };
     let mut remaining = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
     let mut truncated = false;
     let (mut read_out, mut read_err) = (true, true);
-    // Keep the leader unreaped until both pipes close, even if only a
+    // On Unix keep the leader unreaped until both pipes close, even if only a
     // grandchild still owns them. Its process group remains safe to signal.
     let output = async {
         let (mut out, mut err) = (vec![0; 8192], vec![0; 8192]);
@@ -166,7 +177,7 @@ pub(crate) async fn run(
             truncated |= count < data.len();
             stream.data(kind, &data[..count]).await?;
         }
-        Ok::<_, ProtocolError>(group.0.wait().await?)
+        Ok::<_, ProtocolError>(group.wait().await?)
     };
     let mut timed_out = false;
     let status = tokio::select! {
@@ -182,7 +193,7 @@ pub(crate) async fn run(
         // is the only proof that nothing was left behind.
         truncated |= read_out || read_err;
         group.kill();
-        group.0.wait().await?
+        group.wait().await?
     };
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);

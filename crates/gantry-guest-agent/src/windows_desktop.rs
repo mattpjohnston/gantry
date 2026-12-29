@@ -11,7 +11,7 @@ use gantry_guest_protocol::{
     ProtocolErrorCode as Code,
 };
 use std::{
-    env, io,
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -119,7 +119,7 @@ impl Desktop for Interactive {
                 secret_env,
                 wait_ms,
             } if crate::exec::valid(&argv) => {
-                let mut command = Launch::new(executable(&argv[0]));
+                let mut command = Launch::new(crate::exec::windows::executable(&argv[0], None));
                 command.args(&argv[1..]);
                 if let Some(dir) = cwd {
                     command.current_dir(dir);
@@ -148,23 +148,6 @@ impl Desktop for Interactive {
             _ => error(Code::InvalidRequest, "invalid desktop command").into(),
         }
     }
-}
-
-// Launch uses CreateProcess with an explicit application path.
-fn executable(name: &str) -> PathBuf {
-    let mut path = PathBuf::from(name);
-    if path.extension().is_none() {
-        path.set_extension("exe");
-    }
-    if path.components().count() == 1
-        && let Some(dirs) = env::var_os("PATH")
-        && let Some(found) = env::split_paths(&dirs)
-            .map(|dir| dir.join(&path))
-            .find(|candidate| candidate.is_file())
-    {
-        return found;
-    }
-    path
 }
 
 async fn launch(mut command: Launch<'_>, job: &Job, wait_ms: u64) -> Result<u32, &'static str> {
