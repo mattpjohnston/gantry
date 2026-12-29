@@ -91,6 +91,8 @@ elif command == "run":
     sys.stderr.write(noise * config.get("noise", 0))
     if "fail_before_receipt" in config:
         sys.exit(config["fail_before_receipt"])
+    while os.path.exists(at("hold-receipt")):
+        time.sleep(0.01)
     if config.get("receipt", True):
         sys.stderr.write(f"cede: receipt {job}\n")
         sys.stderr.write("cede: receipt a-later-line\n")
@@ -138,8 +140,11 @@ elif command == "inspect":
 
 /// Stands in for Cloud Hypervisor, QEMU and swtpm. Exits when asked to on its control socket,
 /// unless a file `hang` is beside it. On `SIGTERM` it takes 300 ms to exit, as if flushing its disk.
+///
+/// With a file `powerdown-secs`, `system_powerdown` takes that long, and the `cede run` client loses
+/// the service as it starts.
 const FAKE_DAEMON: &str = r#"#!/usr/bin/env python3
-import os, re, signal, socket, sys, time
+import os, re, signal, socket, sys, threading, time
 signal.alarm(60)  # do not outlive a failed test
 name = os.path.basename(sys.argv[0])
 here = os.path.dirname(sys.argv[0])
@@ -155,7 +160,17 @@ def asked_to_exit():
     if not os.path.exists(os.path.join(here, "hang")):
         event("shut down")
         os._exit(0)
+def power_down():
+    if not os.path.exists(os.path.join(here, "powerdown-secs")):
+        return asked_to_exit()
+    with open(os.path.join(here, "powerdown-secs")) as f:
+        threading.Timer(float(f.read()), asked_to_exit).start()
+    open(os.path.join(here, "lose-service"), "w").close()
 path = re.search(r"/[^,= ]*/(ch-api|qmp|swtpm)\.sock", " ".join(sys.argv[1:])).group()
+while name == "fake-vmm" and os.path.exists(os.path.join(here, "hold-vmm")):
+    time.sleep(0.01)
+if "qmp" in path and os.path.exists(os.path.join(here, "fail-create")):
+    sys.exit(1)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(path)
 s.listen(4)
@@ -168,10 +183,12 @@ while True:
             conn.sendall(b'{"QMP": {}}\r\n')
             for command in stream:
                 conn.sendall(b'{"return": {}}\r\n')
-                for request, text in ((b"system_powerdown", "powerdown"), (b"quit", "quit")):
-                    if request in command:
-                        event(text)
-                        asked_to_exit()
+                if b"system_powerdown" in command:
+                    event("powerdown")
+                    power_down()
+                if b"quit" in command:
+                    event("quit")
+                    asked_to_exit()
         except OSError:
             pass  # a readiness probe disconnects at once
     request = stream.readline().decode() if "ch-api" in path else ""
@@ -380,6 +397,35 @@ fn install(dir: &Path, name: &str, script: &str) -> TestResult {
     Ok(())
 }
 
+/// Waits until `done` returns `true`.
+async fn wait_until(what: &str, mut done: impl FnMut() -> TestResult<bool>) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done()? {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+/// Checks that nothing of `handle` was stopped or asked to stop since `events` was read.
+async fn assert_untouched(host: &FakeHost, handle: &VmHandle, events: &str) -> TestResult {
+    // The fake daemons take 300 ms to exit after a `SIGTERM`.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let since = host.events()?.split_off(events.len());
+    for sign in ["cancel", "SIGTERM", "powerdown", "quit", "shut down"] {
+        assert!(!since.contains(sign), "{since}");
+    }
+    assert!(host.vmm_is_running()?);
+    let client = handle.pid.ok_or("no pid")?;
+    assert!(pid_matches_live_process(client, handle.pid_start_ticks));
+    assert_eq!(handle.aux_pid.is_some(), host.driver == Driver::Qemu);
+    if let Some(swtpm) = handle.aux_pid {
+        assert!(pid_matches_live_process(swtpm, handle.aux_pid_start_ticks));
+    }
+    assert!(handle.primary_disk_path.exists());
+    Ok(())
+}
+
 fn assert_swtpm_stopped(host: &FakeHost, handle: &VmHandle) -> TestResult {
     let Some(aux_pid) = handle.aux_pid else {
         assert_eq!(host.driver, Driver::CloudHypervisor);
@@ -404,6 +450,7 @@ async fn noisy_job_is_recorded_and_shuts_down_without_a_cancel() -> TestResult {
         assert_eq!(marker["cede_job_id"], JOB);
         assert_eq!(marker["pid"].as_u64(), handle.pid.map(u64::from));
         assert!(marker.get("cede_job_pending").is_none(), "{marker}");
+        assert!(marker["boot_id"].is_string(), "{marker}");
 
         host.backend.destroy(&handle).await?;
         let events = host.events()?;
@@ -901,28 +948,229 @@ async fn handle_and_marker_that_disagree_stop_nothing() -> TestResult {
     for driver in DRIVERS {
         let host = FakeHost::new(driver, json!({}))?;
         let handle = host.boot().await?;
-        let recorded = host.marker()?;
+        let (recorded, events) = (host.marker()?, host.events()?);
         let restarted = host.restarted();
-        let other_job = json!({"cede_job_id": "11111111-0e5f-45f9-9bd9-650ea37ee003"});
-        let direct = json!({"cede_job_id": null, "launch_mode": "direct"});
-        for change in [other_job, direct] {
+        let both = vec![&host.backend, &restarted];
+        let reservation = |boot_id: Value| {
+            json!({
+                "boot_id": boot_id, "cede_job_pending": true, "cede_job_id": null,
+                "pid": null, "pid_start_ticks": null,
+            })
+        };
+        for (change, backends) in [
+            (
+                json!({"cede_job_id": "11111111-0e5f-45f9-9bd9-650ea37ee003"}),
+                both.clone(),
+            ),
+            (
+                json!({"cede_job_id": null, "launch_mode": "direct"}),
+                both.clone(),
+            ),
+            (
+                json!({"cede_job_id": null, "launch_mode": "unknown"}),
+                both.clone(),
+            ),
+            (reservation(json!("later-boot")), both.clone()),
+            (reservation(json!(null)), both),
+            // Only the process that booted the VM knows its boot ID.
+            (json!({"boot_id": "later-boot"}), vec![&host.backend]),
+        ] {
             host.edit_marker(|marker| {
                 for (key, value) in change.as_object().into_iter().flatten() {
                     marker[key] = value.clone();
                 }
             })?;
-            assert!(restarted.inspect(&handle).await.is_err(), "{change}");
-            let destroyed = restarted.destroy(&handle).await;
-            assert!(destroyed.is_err(), "{change}");
-            assert!(host.vmm_is_running()?, "{change}");
-            let client = handle.pid.ok_or("no pid")?;
-            assert!(pid_matches_live_process(client, handle.pid_start_ticks));
-            assert!(handle.primary_disk_path.exists(), "{change}");
-            assert!(!host.events()?.contains("cancel"), "{change}");
+            let changed = host.marker()?;
+            for backend in backends {
+                assert!(backend.inspect(&handle).await.is_err(), "{change}");
+                assert!(backend.destroy(&handle).await.is_err(), "{change}");
+            }
+            assert_eq!(host.marker()?, changed);
             host.edit_marker(|marker| marker.clone_from(&recorded))?;
         }
+        assert_untouched(&host, &handle, &events).await?;
         host.backend.destroy(&handle).await?;
         assert!(!handle.primary_disk_path.exists());
+        assert_swtpm_stopped(&host, &handle)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn handle_that_contradicts_its_launch_stops_nothing() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let handle = host.boot().await?;
+        let (recorded, events) = (host.marker()?, host.events()?);
+        let restarted = host.restarted();
+        let without_job = |launch_mode| VmHandle {
+            launch_mode,
+            cede_job_id: None,
+            ..handle.clone()
+        };
+        let legacy = without_job(LaunchMode::Unknown);
+        let direct = without_job(LaunchMode::Direct);
+        let other_job = VmHandle {
+            cede_job_id: Some("11111111-0e5f-45f9-9bd9-650ea37ee003".to_owned()),
+            ..handle.clone()
+        };
+        let other_vm = VmHandle {
+            instance_id: Some("older-vm".to_owned()),
+            ..handle.clone()
+        };
+        for wrong in [&legacy, &direct, &other_job] {
+            assert!(restarted.inspect(wrong).await.is_err(), "{wrong:?}");
+            assert!(restarted.destroy(wrong).await.is_err(), "{wrong:?}");
+        }
+        // The process that started the client knows better than the handle, whatever the marker says.
+        let replaced = json!({
+            "instance_id": "newer-vm", "pid": null, "pid_start_ticks": null,
+            "aux_pid": null, "aux_pid_start_ticks": null,
+        });
+        let marker_path = host.spec.runtime_dir.join(".instance.json");
+        for marker in [Some(&recorded), Some(&replaced), None] {
+            match marker {
+                Some(marker) => fs::write(&marker_path, marker.to_string())?,
+                None => fs::remove_file(&marker_path)?,
+            }
+            for wrong in [&legacy, &direct, &other_job, &other_vm] {
+                let case = format!("{marker:?} {wrong:?}");
+                assert!(host.backend.inspect(wrong).await.is_err(), "{case}");
+                assert!(host.backend.destroy(wrong).await.is_err(), "{case}");
+            }
+        }
+        assert_untouched(&host, &handle, &events).await?;
+
+        fs::write(&marker_path, recorded.to_string())?;
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists());
+        assert_swtpm_stopped(&host, &handle)?;
+    }
+    Ok(())
+}
+
+/// Two backends boot copies of one handle, so both boots have the same instance ID.
+#[tokio::test]
+async fn ended_boot_cannot_delete_the_disk_reserved_by_a_later_boot() -> TestResult {
+    for driver in DRIVERS {
+        // The first job ends and its client exits, but the first backend has not noticed.
+        let host = FakeHost::new(driver, json!({}))?;
+        let first = host.boot().await?;
+        let (vmm, vmm_ticks) = host.recorded_vmm().ok_or("no VMM was recorded")?;
+        let _ = terminate_verified_pid(vmm, Some(vmm_ticks)).await;
+        if let Some(swtpm) = first.aux_pid {
+            let _ = terminate_verified_pid(swtpm, first.aux_pid_start_ticks).await;
+        }
+        let client = first.pid.ok_or("no pid")?;
+        wait_until("the first client never exited", || {
+            Ok(!pid_matches_live_process(client, first.pid_start_ticks))
+        })
+        .await?;
+        let first_boot = host.marker()?["boot_id"].clone();
+
+        let second_backend = host.restarted();
+        let mut second = first.clone();
+        second_backend.boot(&mut second, &host.spec).await?;
+        assert_eq!(second.instance_id, first.instance_id);
+        let recorded = host.marker()?;
+        assert!(recorded["boot_id"].is_string());
+        assert_ne!(recorded["boot_id"], first_boot);
+
+        // The marker as the second boot had it before it recorded its client.
+        host.edit_marker(|marker| {
+            for field in ["pid", "pid_start_ticks", "cede_job_id"] {
+                marker[field].take();
+            }
+            marker["cede_job_pending"] = json!(true);
+        })?;
+        let (reserved, events) = (host.marker()?, host.events()?);
+        assert!(host.backend.inspect(&first).await.is_err());
+        let error = host.backend.destroy(&first).await;
+        assert!(
+            format!("{error:?}").contains("was booted again"),
+            "{error:?}"
+        );
+        assert_eq!(host.marker()?, reserved);
+        assert_untouched(&host, &second, &events).await?;
+
+        host.edit_marker(|marker| marker.clone_from(&recorded))?;
+        second_backend.destroy(&second).await?;
+        assert!(!second.primary_disk_path.exists());
+        // Nothing is left for the first handle to conflict with.
+        host.backend.destroy(&first).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_boot_keeps_the_reservation_of_a_later_boot() -> TestResult {
+    for driver in DRIVERS {
+        // The marker changes before the job ID is recorded, or after it.
+        for hold in ["hold-receipt", "hold-vmm"] {
+            let host = FakeHost::new(driver, json!({}))?;
+            fs::write(host.path("fail-create"), b"")?;
+            fs::write(host.path(hold), b"")?;
+            let mut handle = host.backend.prepare(&host.spec).await?;
+            let expected_job = if hold == "hold-vmm" {
+                json!(JOB)
+            } else {
+                json!(null)
+            };
+            let mut reserved = Value::Null;
+            let interfere = async {
+                wait_until("the client was never recorded", || {
+                    let marker = host.marker()?;
+                    Ok(marker["pid"].is_u64() && marker["cede_job_id"] == expected_job)
+                })
+                .await?;
+                host.edit_marker(|marker| {
+                    for field in ["pid", "pid_start_ticks", "cede_job_id"] {
+                        marker[field].take();
+                    }
+                    marker["cede_job_pending"] = json!(true);
+                    marker["boot_id"] = json!("later-boot");
+                })?;
+                reserved = host.marker()?;
+                TestResult::Ok(fs::remove_file(host.path(hold))?)
+            };
+            let (booted, interfered) =
+                tokio::join!(host.backend.boot(&mut handle, &host.spec), interfere);
+            interfered?;
+            let error = booted.err().ok_or("booted")?.to_string();
+            assert!(!error.contains("cleanup failed"), "{error}");
+            let was_changed = error.contains("was changed while");
+            assert_eq!(was_changed, hold == "hold-receipt", "{error}");
+            assert_eq!((handle.pid, &handle.cede_job_id), (None, &None));
+            assert_eq!(host.marker()?, reserved, "{driver:?} {hold}");
+            assert!(host.backend.destroy(&handle).await.is_err());
+            assert!(handle.primary_disk_path.exists());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_keeps_its_shutdown_grace_when_the_cede_client_is_lost() -> TestResult {
+    // The backend lets the guest power down for 2 seconds.
+    for (powerdown_secs, in_time) in [("1", true), ("30", false)] {
+        let host = FakeHost::new(Driver::Qemu, json!({"lose_service": true}))?;
+        fs::write(host.path("powerdown-secs"), powerdown_secs)?;
+        let handle = host.boot().await?;
+        let started = Instant::now();
+        host.backend.destroy(&handle).await?;
+        let elapsed = started.elapsed();
+
+        let events = host.events()?;
+        let position = |text: &str| events.find(text).ok_or(format!("no {text:?} in {events}"));
+        let lost = position("run lost the service")?;
+        let shut_down = position("fake-vmm shut down")?;
+        assert!(position("fake-vmm powerdown")? < lost && lost < shut_down);
+        assert_eq!(!events.contains("fake-vmm quit"), in_time, "{events}");
+        if !in_time {
+            assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}: {events}");
+        }
+        assert!(!handle.primary_disk_path.exists());
+        assert_swtpm_stopped(&host, &handle)?;
     }
     Ok(())
 }

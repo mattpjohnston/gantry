@@ -13,9 +13,9 @@ use crate::backend::{
     VmHandle, VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, abort_boot, build_vmm_launch_argv,
-    launch_vmm, record_cede_job, run_to_completion, socket_wait_timeout, stop_recorded_pid,
-    stop_unowned_vmm, wait_for_unix_socket_or_exit,
+    CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
+    build_vmm_launch_argv, launch_vmm, record_cede_job, run_to_completion, socket_wait_timeout,
+    stop_recorded_pid, stop_unowned_vmm, wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -476,7 +476,7 @@ impl VmBackend for QemuDesktopBackend {
                 // Never through Cede, whose job covers only the VMM.
                 let swtpm = self
                     .aux_children
-                    .spawn(handle, &socket, &self.swtpm, &swtpm_args, None)
+                    .spawn(handle, &socket, &self.swtpm, &swtpm_args, None, None)
                     .await?;
                 started.push((&self.aux_children, Arc::clone(&swtpm)));
                 handle.clear_pids();
@@ -521,24 +521,25 @@ impl VmBackend for QemuDesktopBackend {
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
         let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
-        let owned = self
-            .children
-            .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
-            .await;
-        let vmm_stopped = if let Some(vmm) = owned {
-            if vmm.serves_control_socket(lock.as_ref(), handle).await {
-                let socket = &handle.control_socket_path;
-                // Let the guest flush its disks first. `quit` is like pulling the plug.
-                let _ = qmp_execute(socket, "{\"execute\":\"system_powerdown\"}").await;
-                if !vmm.vmm_ends_within(self.shutdown_grace).await {
-                    let _ = qmp_execute(socket, "{\"execute\":\"quit\"}").await;
+        // Before stopping anything, swtpm included: a refused VM must keep running with its TPM.
+        let target = self.children.identify(lock.as_ref(), handle).await?;
+        let vmm_stopped = match target {
+            VmmToStop::Owned(vmm) => {
+                if vmm.serves_control_socket(lock.as_ref(), handle).await {
+                    let socket = &handle.control_socket_path;
+                    // Let the guest flush its disks first. `quit` is like pulling the plug.
+                    let _ = qmp_execute(socket, "{\"execute\":\"system_powerdown\"}").await;
+                    if !vmm.vmm_ends_within(self.shutdown_grace).await {
+                        let _ = qmp_execute(socket, "{\"execute\":\"quit\"}").await;
+                    }
                 }
+                let stopped = self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await;
+                stopped.map(|()| vmm.stopped_launch(handle))
             }
-            let stopped = self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await;
-            stopped.map(|()| vmm.stopped_launch(handle))
-        } else {
             // Send nothing to the socket: another VMM may be listening on it.
-            stop_unowned_vmm(&self.cede, lock.as_ref(), handle).await
+            VmmToStop::Recorded { cede_job_id } => {
+                stop_unowned_vmm(&self.cede, handle, cede_job_id).await
+            }
         };
         let owned_aux = self
             .aux_children
