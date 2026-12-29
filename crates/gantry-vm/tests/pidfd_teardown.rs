@@ -263,7 +263,7 @@ async fn backends_fail_and_keep_the_disk_without_a_start_time() -> TestResult {
         assert!(backend.inspect(&handle).await.is_err());
         let error = backend.destroy(&handle).await.err().ok_or("destroyed")?;
         let reported = error.to_string().matches("may still be running").count();
-        assert_eq!(reported, if is_qemu { 2 } else { 1 }, "{error}");
+        assert_eq!(reported, 1, "{error}");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(sleeper.is_alive()?, "{}", backend.name());
         assert_never_contacted(&listener);

@@ -1049,6 +1049,75 @@ async fn handle_that_contradicts_its_launch_stops_nothing() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn stale_prepared_handle_does_not_cancel_a_later_cede_boot() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let prepared = host.backend.prepare(&host.spec).await?;
+        let mut booted = prepared.clone();
+        host.backend.boot(&mut booted, &host.spec).await?;
+        let events = host.events()?;
+        for backend in [&host.backend, &host.restarted()] {
+            let error = backend.destroy(&prepared).await.err().ok_or("destroyed")?;
+            assert!(
+                error.to_string().contains("may still be running"),
+                "{error}"
+            );
+            assert!(backend.inspect(&prepared).await.is_err());
+        }
+        assert_untouched(&host, &booted, &events).await?;
+        host.backend.destroy(&booted).await?;
+        assert!(!booted.primary_disk_path.exists());
+        assert_swtpm_stopped(&host, &booted)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_handle_with_a_cede_job_id_stops_nothing() -> TestResult {
+    for driver in DRIVERS {
+        let host = FakeHost::new(driver, json!({}))?;
+        let handle = host.boot().await?;
+        let events = host.events()?;
+        let bad = VmHandle {
+            launch_mode: LaunchMode::Direct,
+            ..handle.clone()
+        };
+        for backend in [&host.backend, &host.restarted()] {
+            let error = backend.destroy(&bad).await.err().ok_or("destroyed")?;
+            assert!(error.to_string().contains("direct launch"), "{error}");
+            assert!(backend.inspect(&bad).await.is_err());
+        }
+        assert_untouched(&host, &handle, &events).await?;
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists());
+        assert_swtpm_stopped(&host, &handle)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_qemu_keeps_swtpm_when_cede_cannot_stop_the_vmm() -> TestResult {
+    let host = FakeHost::new(Driver::Qemu, json!({}))?;
+    let handle = host.boot().await?;
+    let events = host.events()?;
+    let without_cede = backend(Driver::Qemu, host.dir.path(), &host.path("missing-cede"));
+    let error = without_cede
+        .destroy(&handle)
+        .await
+        .err()
+        .ok_or("destroyed")?;
+    assert!(
+        error.to_string().contains("may still be running"),
+        "{error}"
+    );
+    assert_untouched(&host, &handle, &events).await?;
+    host.backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
+    assert_swtpm_stopped(&host, &handle)?;
+    Ok(())
+}
+
 /// Two backends boot copies of one handle, so both boots have the same instance ID.
 #[tokio::test]
 async fn ended_boot_cannot_delete_the_disk_reserved_by_a_later_boot() -> TestResult {

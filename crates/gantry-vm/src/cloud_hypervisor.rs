@@ -815,14 +815,14 @@ impl OwnedChild {
             },
             ..InstanceMarker::default()
         };
-        launched.check_consistent(&own, handle)?;
         own.check_known_launch(handle)?;
+        launched.check_consistent(&own, handle)?;
         let Some(marker) = marker else {
             return Ok(());
         };
+        marker.check_known_launch(handle)?;
         launched.check_consistent(marker, handle)?;
         own.check_consistent(marker, handle)?;
-        marker.check_known_launch(handle)?;
         // The marker of this very boot can lack the job ID: this process still owns its client.
         if marker.boot_id.is_none() && marker.lacks_job_id() && !marker.has_same_vmm(&own) {
             return Err(unproven_stop(handle, JOB_ID_NEVER_RECEIVED));
@@ -1279,9 +1279,9 @@ fn recorded_job(
             return Err(unproven_stop(handle, JOB_ID_NEVER_RECEIVED));
         }
     }
-    let same_vm = marker.filter(|marker| marker.is_same_vm(&own) || marker.has_same_vmm(&own));
+    let same_vmm = marker.filter(|marker| marker.has_same_vmm(&own));
     let job_id = own.cede_job_id.as_ref();
-    if let Some(job_id) = job_id.or_else(|| same_vm?.cede_job_id.as_ref()) {
+    if let Some(job_id) = job_id.or_else(|| same_vmm?.cede_job_id.as_ref()) {
         return Ok(Some(job_id.clone()));
     }
     if marker.is_some_and(|marker| marker.cede_job_id.is_some()) {
@@ -1671,6 +1671,12 @@ impl InstanceMarker {
     }
 
     fn check_known_launch(&self, handle: &VmHandle) -> Result<(), VmError> {
+        if self.launch_mode == LaunchMode::Direct
+            && (self.cede_job_id.is_some() || self.cede_job_pending)
+        {
+            let reason = "its record claims direct launch yet names a Cede job";
+            return Err(unproven_stop(handle, reason));
+        }
         if self.has_unknown_launch() {
             let reason = "an older version recorded its pid, which may be a `cede run` client";
             return Err(unproven_stop(handle, reason));

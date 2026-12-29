@@ -523,7 +523,7 @@ impl VmBackend for QemuDesktopBackend {
         let lock = RuntimeDirLock::acquire_existing(&handle.runtime_dir).await?;
         // Before stopping anything, swtpm included: a refused VM must keep running with its TPM.
         let target = self.children.identify(lock.as_ref(), handle).await?;
-        let vmm_stopped = match target {
+        let stopped = match target {
             VmmToStop::Owned(vmm) => {
                 if vmm.serves_control_socket(lock.as_ref(), handle).await {
                     let socket = &handle.control_socket_path;
@@ -533,33 +533,26 @@ impl VmBackend for QemuDesktopBackend {
                         let _ = qmp_execute(socket, "{\"execute\":\"quit\"}").await;
                     }
                 }
-                let stopped = self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await;
-                stopped.map(|()| vmm.stopped_launch(handle))
+                self.children.stop(&handle.vm_id, &vmm, STOP_GRACE).await?;
+                vmm.stopped_launch(handle)
             }
             // Send nothing to the socket: another VMM may be listening on it.
             VmmToStop::Recorded { cede_job_id } => {
-                stop_unowned_vmm(&self.cede, handle, cede_job_id).await
+                stop_unowned_vmm(&self.cede, handle, cede_job_id).await?
             }
         };
+        // Keep swtpm running while the VMM may still be using it.
         let owned_aux = self
             .aux_children
             .find(&handle.vm_id, handle.aux_pid, handle.aux_pid_start_ticks)
             .await;
-        let aux_stopped = if let Some(aux) = owned_aux {
+        if let Some(aux) = owned_aux {
             self.aux_children
                 .stop(&handle.vm_id, &aux, STOP_GRACE)
-                .await
+                .await?;
         } else {
-            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await
-        };
-        // Keep the disk and TPM state if either process may still be using them.
-        let stopped = match (vmm_stopped, aux_stopped) {
-            (Ok(stopped), Ok(())) => stopped,
-            (Err(err), Ok(())) | (Ok(_), Err(err)) => return Err(err),
-            (Err(vmm), Err(aux)) => {
-                return Err(VmError::ControlProtocol(format!("{vmm}; swtpm: {aux}")));
-            }
-        };
+            stop_recorded_pid(handle.aux_pid, handle.aux_pid_start_ticks).await?;
+        }
         let Some(lock) = lock else {
             return Ok(());
         };
