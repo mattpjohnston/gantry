@@ -457,7 +457,7 @@ impl LeaseManager {
     }
 
     /// Restarts the idle timer for a new operation. Fails unless the lease is ready, not expired and
-    /// not replaced by a newer one.
+    /// not replaced by a newer one. A hard TTL that was reached once stays so, whatever the clock says.
     pub(crate) async fn admit(&self, held: &mut Held) -> Result<(), DaemonError> {
         held.admitted = None;
         let lease_id = held.lease.lease_id.clone();
@@ -465,6 +465,11 @@ impl LeaseManager {
         if state != LeaseState::Ready {
             return Err(DaemonError::usage(format!(
                 "lease `{lease_id}` is {state:?} and cannot be used"
+            )));
+        }
+        if held.slot.hard_ttl_expired.load(Ordering::Acquire) {
+            return Err(DaemonError::usage(format!(
+                "lease `{lease_id}` has expired (hard TTL reached)"
             )));
         }
         self.credit_pauses(&held.lease).await?;
@@ -496,14 +501,16 @@ impl LeaseManager {
     }
 
     /// Runs an admitted operation within [`Self::bounded`], then restarts the idle timer: a long
-    /// operation is not idle time.
+    /// operation is not idle time. A lease past its hard TTL is not renewed.
     pub(crate) async fn operate<T>(
         &self,
         held: &Held,
         work: impl Future<Output = Result<T, DaemonError>>,
     ) -> Result<T, DaemonError> {
         let result = self.bounded(held, work).await;
-        if let Err(err) = self.renew(&held.lease, |_| {}).await {
+        if !held.slot.hard_ttl_expired.load(Ordering::Acquire)
+            && let Err(err) = self.renew(&held.lease, |_| {}).await
+        {
             let id = &held.lease.lease_id;
             eprintln!("gantryd: cannot restart the idle timer of lease {id}: {err}");
         }
@@ -927,8 +934,11 @@ impl LeaseManager {
                 jobs.spawn(async move {
                     let pause = manager.probe(&lease).status().await;
                     let renewed = manager.update(&lease.lease_id, |lease| {
-                        // Checked last: the operation may have ended while Cede was asked.
-                        if slot.admitted.load(Ordering::Acquire) {
+                        // Checked last: the operation may have ended while Cede was asked, or the
+                        // hard TTL may have cut it off.
+                        if slot.admitted.load(Ordering::Acquire)
+                            && !slot.hard_ttl_expired.load(Ordering::Acquire)
+                        {
                             restart_idle_timer(lease, pause);
                         }
                     });

@@ -895,25 +895,32 @@ async fn the_hard_ttl_of_a_borrowed_lease_ends_its_vm_during_collection() -> Tes
     one.and(two)
 }
 
-/// Lets the hard TTL cut off an export, while the lease on disk gets a deadline that is far ahead. So
-/// it looks to every later operation as if the wall clock had moved back.
+/// Gives the lease on disk a deadline that is far ahead once `started` exists. So it looks to every
+/// later check of the deadline as if the wall clock had moved back.
+async fn turn_back_clock(host: &Host, lease: &LeaseRecord, started: &Path) -> TestResult {
+    eventually("the operation started", || Ok(started.exists())).await?;
+    let edited = host.edit(&lease.lease_id, |lease| {
+        lease.hard_deadline_epoch_s += 600;
+        lease.idle_timeout_secs = 600;
+    })?;
+    let now = gantry_vm::now_epoch_secs();
+    assert!(now < lease.hard_deadline_epoch_s, "turned back too late");
+    assert!(!edited.is_expired_at(now));
+    Ok(())
+}
+
+/// Lets the hard TTL cut off an export while the clock moves back.
 async fn outlive_hard_ttl(host: &Host, lease: &LeaseRecord) -> TestResult {
     host.guest.stall("copy_out_start", Duration::from_secs(4));
-    let fields = json!({"guest_dir": "/", "host_dir": host.path("export")});
+    // The export creates this directory once it holds the lease.
+    let export_dir = host.path("export");
+    let fields = json!({"guest_dir": "/", "host_dir": export_dir});
     let export = host.refused(on(lease, "sync_out", fields));
-    let turn_back = async {
-        // The export creates this directory once it holds the lease.
-        eventually("the export started", || Ok(host.path("export").exists())).await?;
-        host.edit(&lease.lease_id, |lease| {
-            lease.hard_deadline_epoch_s += 600;
-            lease.idle_timeout_secs = 600;
-        })
-    };
-    let (err, edited) = tokio::join!(export, turn_back);
-    let (err, edited) = (err?, edited?);
+    let (err, turned) = tokio::join!(export, turn_back_clock(host, lease, &export_dir));
+    let err = err?;
+    turned?;
     assert_eq!(err.exit_code, GantryExitCode::TimedOut, "{err}");
     assert!(err.message.contains("hard TTL"), "{err}");
-    assert!(!edited.is_expired_at(gantry_vm::now_epoch_secs()));
     Ok(())
 }
 
@@ -929,38 +936,119 @@ async fn a_lease_past_its_hard_ttl_is_reaped_even_if_the_clock_moves_back() -> T
     Ok(())
 }
 
-/// The run waits for the lease before the hard TTL is over, so it gets it before any sweep can.
+/// Both requests wait for the lease before the hard TTL is over, so they get it before any sweep can.
+#[tokio::test]
+async fn queued_operations_are_refused_past_the_hard_ttl_even_if_the_clock_moves_back() -> TestResult
+{
+    let host = Host::start().await?;
+    let limits = json!({"idempotency_key": "k", "ttl_secs": 3, "idle_timeout_secs": 3});
+    let (lease, _) = host.create(limits).await?;
+    let ran = host.path("ran");
+    let script = format!("echo ran >> {}", ran.display());
+    let run = spec(json!([sh(&script)]), json!({"idempotency_key": "k"}));
+    let queued = async |request: Value| {
+        eventually("the export started", || Ok(host.path("export").exists())).await?;
+        host.refused(request).await
+    };
+    let (outlived, exec_err, run_err) = tokio::join!(
+        outlive_hard_ttl(&host, &lease),
+        queued(exec(&lease, &script, json!({}))),
+        queued(json!({"type": "run", "spec": run})),
+    );
+    outlived?;
+    for err in [exec_err?, run_err?] {
+        assert_eq!(err.exit_code, GantryExitCode::Usage, "{err}");
+        assert!(err.message.contains("expired"), "{err}");
+    }
+    assert!(!ran.exists(), "a refused operation ran its command");
+    // Neither the export that was cut off nor the refused operations restarted the idle timer.
+    let stored = host.stored(&lease.lease_id)?;
+    assert!(stored.last_active_epoch_s < lease.hard_deadline_epoch_s);
+
+    host.reconcile().await?;
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
+    assert!(!vmm_is_running(&lease));
+    Ok(())
+}
+
+/// A command that creates the file, then runs for longer than any hard TTL here.
+fn outlast_hard_ttl(started: &Path) -> String {
+    format!("touch {}; sleep 30", started.display())
+}
+
+/// The run was admitted before the hard TTL, which then cuts it off.
 #[tokio::test]
 async fn a_run_ends_a_borrowed_vm_past_its_hard_ttl_even_if_the_clock_moves_back() -> TestResult {
     let check = async |destroyable: bool| {
         let host = Host::start().await?;
         let limits = json!({"idempotency_key": "k", "ttl_secs": 3, "idle_timeout_secs": 3});
         let (lease, _) = host.create(limits).await?;
+        let proxy = active_forward(&host, &lease).await?;
         host.backend
             .fail_destroy
             .store(!destroyable, Ordering::Relaxed);
-        let run = spec(json!([sh("echo ran")]), json!({"idempotency_key": "k"}));
+        let started = host.path("started");
+        let steps = json!([sh(&outlast_hard_ttl(&started))]);
+        let run = spec(steps, json!({"idempotency_key": "k"}));
         let run = async {
-            eventually("the export started", || Ok(host.path("export").exists())).await?;
             if destroyable {
                 let (receipt, message) = host.run(run).await?;
                 assert_eq!(receipt.lease_id, lease.lease_id);
-                assert_eq!(receipt.exit_code, 0, "{message}");
+                assert_eq!(receipt.exit_code, 124, "{message}");
+                assert!(message.contains("hard TTL"), "{message}");
                 assert!(receipt.host_observed.destroyed);
             } else {
                 let err = host.refused(json!({"type": "run", "spec": run})).await?;
                 assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{err}");
+                assert!(err.message.contains("hard TTL"), "{err}");
                 let receipt = err.receipt.ok_or("no receipt")?;
                 assert_eq!(receipt.lease_id, lease.lease_id);
-                assert_eq!(receipt.guest_reported.stdout_tail.as_deref(), Some("ran\n"));
             }
+            // At once, not by a later sweep.
+            let state = host.stored(&lease.lease_id)?.state;
+            assert_eq!(state == LeaseState::Released, destroyable, "{state:?}");
+            assert_eq!(vmm_is_running(&lease), !destroyable);
             TestResult::Ok(())
         };
-        let (outlived, ran) = tokio::join!(outlive_hard_ttl(&host, &lease), run);
-        outlived.and(ran)?;
-        let state = host.stored(&lease.lease_id)?.state;
-        assert_eq!(state == LeaseState::Released, destroyable, "{state:?}");
-        assert_eq!(vmm_is_running(&lease), !destroyable);
+        let (ran, turned) = tokio::join!(run, turn_back_clock(&host, &lease, &started));
+        turned.and(ran)?;
+        assert_disconnected(proxy).await;
+        TestResult::Ok(())
+    };
+    let (one, two) = tokio::join!(check(true), check(false));
+    one.and(two)
+}
+
+/// The command was admitted before the hard TTL, which then cuts it off.
+#[tokio::test]
+async fn a_command_past_the_hard_ttl_ends_its_vm_even_if_the_clock_moves_back() -> TestResult {
+    let check = async |destroyable: bool| {
+        let host = Host::start().await?;
+        let limits = json!({"ttl_secs": 3, "idle_timeout_secs": 3});
+        let (lease, _) = host.create(limits).await?;
+        let proxy = active_forward(&host, &lease).await?;
+        host.backend
+            .fail_destroy
+            .store(!destroyable, Ordering::Relaxed);
+        let started = host.path("started");
+        let request = exec(&lease, &outlast_hard_ttl(&started), json!({}));
+        let command = async {
+            let err = host.refused(request).await?;
+            // At once, not by a later sweep.
+            let state = host.stored(&lease.lease_id)?.state;
+            let expected = if destroyable {
+                (GantryExitCode::TimedOut, LeaseState::Released)
+            } else {
+                (GantryExitCode::Undetermined, LeaseState::Destroying)
+            };
+            assert_eq!((err.exit_code, state), expected, "{err}");
+            assert!(err.message.contains("hard TTL"), "{err}");
+            assert_eq!(vmm_is_running(&lease), !destroyable);
+            TestResult::Ok(())
+        };
+        let (ended, turned) = tokio::join!(command, turn_back_clock(&host, &lease, &started));
+        turned.and(ended)?;
+        assert_disconnected(proxy).await;
         TestResult::Ok(())
     };
     let (one, two) = tokio::join!(check(true), check(false));
