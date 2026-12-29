@@ -103,6 +103,12 @@ for module in virtio_pci virtio_blk ext4 vsock vmw_vsock_virtio_transport; do
   printf '%s\n' "$module" >> /etc/initramfs-tools/modules
 done
 printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/zz-gantry-resume
+: > /etc/machine-id
+rm -f /etc/ssh/ssh_host_*_key*
+# Keep dracut from waiting for the boot partitions omitted from rootfs.raw.
+if [ -d /etc/dracut.conf.d ]; then
+  printf 'hostonly="no"\nhostonly_cmdline="no"\n' > /etc/dracut.conf.d/zz-gantry.conf
+fi
 if [ -s "/boot/initrd.img-$version" ]; then
   update-initramfs -u -k "$version"
 else
