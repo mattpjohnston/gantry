@@ -826,14 +826,79 @@ fn build_sleeper(dir: &Path) -> TestResult {
 }
 
 #[tokio::test]
+async fn failed_boot_leaves_a_missing_marker_missing() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (backend, handle, _, error) = fail_boot_after(tmp.path(), |run_dir| {
+        fs::remove_file(run_dir.join(".instance.json"))
+    })
+    .await?;
+    let marker = handle.runtime_dir.join(".instance.json");
+    assert!(!error.contains(".instance.json"), "{error}");
+    assert_eq!(handle, unbooted(&handle));
+    assert!(!marker.exists());
+    backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists() && !marker.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_second_marker_write_removes_the_recorded_swtpm() -> TestResult {
+    fail_second_marker_write(false).await
+}
+
+/// Without instance IDs, the partial marker is matched to the VM by swtpm alone.
+#[tokio::test]
+async fn failed_second_marker_write_restores_a_legacy_marker_without_an_instance_id() -> TestResult
+{
+    fail_second_marker_write(true).await
+}
+
+#[tokio::test]
+async fn legacy_partial_marker_protects_a_running_process_until_it_exits() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let host = FakeHost::cloud_hypervisor(tmp.path(), "204 No Content")?;
+    let mut sleeper = Sleeper::spawn()?;
+    // Prepared by a version that recorded neither instance IDs nor every field.
+    let mut handle = host.backend.prepare(&host.spec).await?;
+    handle.instance_id = None;
+    let marker = handle.runtime_dir.join(".instance.json");
+    let partial = serde_json::json!({"pid": sleeper.pid(), "pid_start_ticks": sleeper.ticks});
+    fs::write(&marker, partial.to_string())?;
+
+    assert!(host.backend.prepare(&host.spec).await.is_err());
+    assert!(host.backend.boot(&mut handle, &host.spec).await.is_err());
+    assert!(host.backend.destroy(&handle).await.is_err());
+    assert!(sleeper.is_alive()?);
+    assert!(handle.primary_disk_path.exists());
+    assert_eq!(fs::read_to_string(&marker)?, partial.to_string());
+
+    // The handle that recorded this process may stop it and delete the files.
+    handle.pid = Some(sleeper.pid());
+    handle.pid_start_ticks = Some(sleeper.ticks);
+    host.backend.destroy(&handle).await?;
+    assert_eq!(sleeper.child.wait()?.signal(), Some(SIGTERM));
+    assert!(!handle.primary_disk_path.exists() && !marker.exists());
+    Ok(())
+}
+
+/// Boots a VM whose marker records only swtpm when the next write to it fails. With `legacy`, the
+/// VM was prepared by a version without instance IDs.
+async fn fail_second_marker_write(legacy: bool) -> TestResult {
     let tmp = tempfile::tempdir()?;
     let host = FakeHost::qemu(tmp.path())?;
     build_sleeper(tmp.path())?;
     let swtpm = install(tmp.path(), "fake-swtpm", MARKER_BLOCKING_SWTPM)?;
     let mut handle = host.backend.prepare(&host.spec).await?;
     let marker = handle.runtime_dir.join(".instance.json");
-    let prepared = fs::read(&marker)?;
+    let read_marker = |path: &Path| -> TestResult<serde_json::Value> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    };
+    let mut prepared = read_marker(&marker)?;
+    if legacy {
+        handle.instance_id = None;
+        prepared["instance_id"].take();
+        fs::write(&marker, "{}")?;
+    }
 
     let error = host.backend.boot(&mut handle, &host.spec).await;
     assert!(
@@ -842,13 +907,12 @@ async fn failed_second_marker_write_removes_the_recorded_swtpm() -> TestResult {
         fs::read_to_string(swtpm.with_extension("err")).unwrap_or_default()
     );
     // The first write had recorded swtpm alone.
-    let first: serde_json::Value =
-        serde_json::from_slice(&fs::read(swtpm.with_extension("marker"))?)?;
+    let first = read_marker(&swtpm.with_extension("marker"))?;
     assert!(first["aux_pid"].is_u64() && first["pid"].is_null());
     assert_eq!(first["instance_id"].as_str(), handle.instance_id.as_deref());
 
     assert_eq!(handle, unbooted(&handle));
-    assert_eq!(fs::read(&marker)?, prepared);
+    assert_eq!(read_marker(&marker)?, prepared);
 
     // The same VM can be booted again.
     install(tmp.path(), "fake-swtpm", FAKE_DAEMON)?;

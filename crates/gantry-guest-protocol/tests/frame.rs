@@ -111,6 +111,34 @@ fn secret_values_travel_only_on_the_wire() -> Result {
     Ok(())
 }
 
+#[test]
+fn gui_launch_redacts_secrets_and_accepts_requests_without_them() -> Result {
+    let request = AgentRequest::GuiLaunch {
+        argv: vec!["app".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        secret_env: SecretEnv(BTreeMap::from([("TOKEN".into(), "canary".into())])),
+        wait_ms: 0,
+    };
+    let debug = format!("{request:?} {request:#?}");
+    assert!(debug.contains("TOKEN"));
+    assert!(!debug.contains("canary"));
+    let mut body = serde_json::to_value(&request)?;
+    assert_eq!(body["secret_env"]["TOKEN"], "canary");
+    assert_eq!(
+        serde_json::from_value::<AgentRequest>(body.clone())?,
+        request
+    );
+
+    let fields = body.as_object_mut().ok_or("not an object")?;
+    fields.remove("secret_env");
+    let AgentRequest::GuiLaunch { secret_env, .. } = serde_json::from_value(body)? else {
+        return Err("not a GUI launch".into());
+    };
+    assert_eq!(secret_env, SecretEnv::default());
+    Ok(())
+}
+
 #[tokio::test]
 async fn v1_rejects_reserved_flags_on_read_and_write() {
     let header = b"GNTR\x01\x01\xab\xcd\0\0\0\0\0\0\0\0";

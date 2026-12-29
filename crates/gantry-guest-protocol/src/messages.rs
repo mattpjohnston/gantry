@@ -83,6 +83,8 @@ pub enum AgentRequest {
         argv: Vec<String>,
         cwd: Option<String>,
         env: BTreeMap<String, String>,
+        #[serde(default)]
+        secret_env: SecretEnv,
         wait_ms: u64,
     },
     ScreenshotRequest {

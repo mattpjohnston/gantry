@@ -55,6 +55,10 @@ impl<H: ShutdownHook + 'static> AgentServer<H> {
     /// longer than that before its `Ping`, or repeat the `Ping` after that time
     /// if no `Ready` arrives. The repeat must also be RPC request ID 1, which
     /// takes a new `GuestClient`.
+    ///
+    /// That time also passes while the guest is blocked on replies the host is not
+    /// reading. When dispatch resumes, a partial frame past its deadline is
+    /// discarded before anything more is read, and unsent replies go with it.
     pub async fn serve_persistent(&self, io: impl AsyncIo) -> Result<()> {
         self.run(io, true).await
     }
@@ -272,9 +276,12 @@ impl Session {
             Request::GuiLaunch {
                 argv,
                 cwd,
-                env,
+                mut env,
+                secret_env,
                 wait_ms,
             } => {
+                // As in exec, a secret replaces a plain variable of the same name.
+                env.extend(secret_env.0);
                 self.defer(id, out, exec::launch(argv, cwd, env, wait_ms, state));
                 return Ok(());
             }

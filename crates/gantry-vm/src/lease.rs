@@ -90,8 +90,8 @@ pub struct LeaseRecord {
     pub runtime_dir: PathBuf,
     pub pid: Option<u32>,
     pub aux_pid: Option<u32>,
-    /// Start time of `pid` in clock ticks since boot. Record it with `pid`: teardown forgets a
-    /// PID that has no start time, and its process keeps running.
+    /// Start time of `pid` in clock ticks since boot. Record it with `pid`: without it, teardown
+    /// refuses to stop the process or delete its disk for as long as anything has that PID.
     #[serde(default)]
     pub pid_start_ticks: Option<u64>,
     /// Start time of `aux_pid` in clock ticks since boot. Same rule as `pid_start_ticks`.
@@ -100,6 +100,10 @@ pub struct LeaseRecord {
     /// Host directory holding artifacts exported from this lease.
     #[serde(default)]
     pub artifact_dir: Option<PathBuf>,
+    /// Counts the times this lease was persisted. [`LeaseStore::save`] rejects a record whose
+    /// revision is not the stored one.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl LeaseRecord {
@@ -135,16 +139,16 @@ impl LeaseRecord {
         }
     }
 
-    /// Returns this lease in state `Destroying`, holding only PIDs proven to belong to it, so
-    /// teardown does not signal an unrelated process.
+    /// Returns this lease in state `Destroying`, without the PIDs proven not to belong to it.
     ///
-    /// Fails if a PID cannot be checked, because its VM may still be running.
+    /// Keeps an unverifiable PID, with no start time. Teardown refuses to signal it and keeps the
+    /// disk. Fails if a PID cannot be checked, because its VM may still be running.
     fn for_teardown(&self, proc_root: &Path) -> Result<Self, VmError> {
         let verify = |pid: Option<u32>, start_ticks| match pid {
             None => Ok(None),
             Some(pid) => match check_pid(proc_root, pid, start_ticks) {
-                PidCheck::Match => Ok(Some(pid)),
-                PidCheck::Dead | PidCheck::Mismatch | PidCheck::Unverifiable => Ok(None),
+                PidCheck::Match | PidCheck::Unverifiable => Ok(Some(pid)),
+                PidCheck::Dead | PidCheck::Mismatch => Ok(None),
                 PidCheck::ProbeError(reason) => Err(VmError::MissingCapability(format!(
                     "cannot check pid {pid} of lease `{}`: {reason}",
                     self.lease_id
@@ -328,6 +332,13 @@ impl GantryReceipt {
         finished_at_epoch_s: u64,
     ) -> Self {
         let retryable = matches!(exit, GantryExitCode::Deferred | GantryExitCode::InfraFailed);
+        // These outcomes mean that no VM ran, so the requested size never took effect.
+        let (effective_memory_mib, effective_vcpus) = match exit {
+            GantryExitCode::Usage | GantryExitCode::Deferred | GantryExitCode::PolicyDenied => {
+                (0, 0)
+            }
+            _ => (lease.memory_mib, lease.vcpus),
+        };
         Self {
             schema: Self::SCHEMA_V1.to_owned(),
             lease_id: lease.lease_id.clone(),
@@ -338,8 +349,8 @@ impl GantryReceipt {
             exit_code: exit.code(),
             retryable,
             host_observed: HostObservedEvidence {
-                effective_memory_mib: lease.memory_mib,
-                effective_vcpus: lease.vcpus,
+                effective_memory_mib,
+                effective_vcpus,
                 egress_mode: egress_mode.into(),
                 image_digest: None,
                 started_at_epoch_s: lease.created_at_epoch_s,
@@ -465,7 +476,10 @@ impl LeaseStore {
         self
     }
 
-    /// Creates a new lease or returns the existing non-terminal lease matching `(owner, idempotency_key)`.
+    /// Creates a new lease or returns the existing one matching `(owner, idempotency_key)`.
+    ///
+    /// Never returns a lease that is terminal, being destroyed, or expired at `now_epoch_s`. The
+    /// caller gets a new lease instead, and an expired one is left for reconciliation.
     pub fn create_or_get(&self, req: &CreateLeaseRequest) -> Result<(LeaseRecord, bool), VmError> {
         if req.owner.trim().is_empty() {
             return Err(VmError::InvalidSpec(
@@ -484,6 +498,7 @@ impl LeaseStore {
             for existing in self.list_unlocked(Some(&req.owner))? {
                 if !existing.state.is_terminal()
                     && existing.state != LeaseState::Destroying
+                    && !existing.is_expired_at(req.now_epoch_s)
                     && existing.idempotency_key.as_deref() == Some(key)
                 {
                     return Ok((existing, false));
@@ -513,9 +528,9 @@ impl LeaseStore {
             pid_start_ticks: None,
             aux_pid_start_ticks: None,
             artifact_dir: None,
+            revision: 0,
         };
-        self.save_unlocked(&record)?;
-        Ok((record, true))
+        Ok((self.save_unlocked(record)?, true))
     }
 
     /// Loads a lease by ID.
@@ -541,20 +556,32 @@ impl LeaseStore {
     }
 
     /// Persists a lease record atomically via temporary file + rename under the store lock.
-    pub fn save(&self, record: &LeaseRecord) -> Result<(), VmError> {
+    ///
+    /// Returns the stored record, which has the next revision. Use it for later saves. Fails and
+    /// changes nothing if the lease was persisted since `record` was read, so that an old copy
+    /// cannot bring back a released or kept lease.
+    pub fn save(&self, record: &LeaseRecord) -> Result<LeaseRecord, VmError> {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
-        self.save_unlocked(record)
+        self.save_unlocked(record.clone())
     }
 
-    fn save_unlocked(&self, record: &LeaseRecord) -> Result<(), VmError> {
-        validate_lease_id(&record.lease_id)?;
+    fn save_unlocked(&self, mut record: LeaseRecord) -> Result<LeaseRecord, VmError> {
+        if let Some(stored) = self.get(&record.lease_id)?
+            && stored.revision != record.revision
+        {
+            return Err(VmError::InvalidSpec(format!(
+                "lease `{}` is at revision {} in state {:?}, so revision {} cannot be saved",
+                record.lease_id, stored.revision, stored.state, record.revision
+            )));
+        }
+        record.revision = record.revision.saturating_add(1);
         let path = self.lease_path(&record.lease_id);
         let tmp = self.root_dir.join("leases").join(format!(
             ".{}.{}.tmp",
             record.lease_id,
             Uuid::new_v4().simple()
         ));
-        let bytes = serde_json::to_vec_pretty(record)
+        let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|err| VmError::ControlProtocol(format!("serialize lease: {err}")))?;
         fs::write(&tmp, bytes).map_err(|source| VmError::Io {
             op: "write lease temp file",
@@ -564,7 +591,7 @@ impl LeaseStore {
             op: "rename lease file",
             source,
         })?;
-        Ok(())
+        Ok(record)
     }
 
     /// Lists all leases, optionally filtered by `owner`.
@@ -615,14 +642,19 @@ impl LeaseStore {
 
     /// Renews a lease's idle timer without extending past its hard TTL.
     ///
-    /// Rejects leases that are terminal or already transitioning through `Destroying`.
+    /// Rejects leases that are terminal, already transitioning through `Destroying`, or expired at
+    /// `now_epoch_s`.
     pub fn touch(&self, lease_id: &str, now_epoch_s: u64) -> Result<LeaseRecord, VmError> {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let mut lease = self.require(lease_id)?;
         lease.ensure_active("renewed")?;
-        lease.last_active_epoch_s = now_epoch_s.min(lease.hard_deadline_epoch_s);
-        self.save_unlocked(&lease)?;
-        Ok(lease)
+        if lease.is_expired_at(now_epoch_s) {
+            return Err(VmError::InvalidSpec(format!(
+                "lease `{lease_id}` has expired and cannot be renewed"
+            )));
+        }
+        lease.last_active_epoch_s = now_epoch_s;
+        self.save_unlocked(lease)
     }
 
     /// Records that a failed VM is stopped and its disk is kept for `keep_on_fail_secs`.
@@ -670,8 +702,7 @@ impl LeaseStore {
         lease.aux_pid = None;
         lease.pid_start_ticks = None;
         lease.aux_pid_start_ticks = None;
-        self.save_unlocked(&lease)?;
-        Ok(lease)
+        self.save_unlocked(lease)
     }
 
     /// Finds leases left over from an earlier daemon and moves them to
@@ -689,7 +720,9 @@ impl LeaseStore {
     /// | any other | it has expired, it has no `pid`, or its `pid` or `aux_pid` is not a verified live process |
     ///
     /// The no-`pid` rule covers `Reserved` and `Preparing` leases whose daemon crashed before
-    /// boot. Returned leases hold only PIDs that [`check_pid`] reports as [`PidCheck::Match`].
+    /// boot. Returned leases hold only PIDs that [`check_pid`] reports as [`PidCheck::Match`] or
+    /// [`PidCheck::Unverifiable`]. An unverifiable process may be the VM, so destroying that lease
+    /// fails and keeps its disk until the PID is gone. Do not release it before then.
     ///
     /// Returns an error and changes no lease if any PID it needs to check gives
     /// [`PidCheck::ProbeError`]. Do not start the daemon in that case, because a VM may be
@@ -703,22 +736,25 @@ impl LeaseStore {
                 continue;
             }
             let teardown = lease.for_teardown(&self.proc_root)?;
-            let alive = teardown.pid.is_some() && teardown.aux_pid == lease.aux_pid;
+            // A PID kept without a start time is not known to be this lease's process.
+            let alive = teardown.pid_start_ticks.is_some()
+                && teardown.aux_pid == lease.aux_pid
+                && teardown.aux_pid.is_some() == teardown.aux_pid_start_ticks.is_some();
             if expired || !alive || lease.state == LeaseState::Destroying {
                 orphaned.push(teardown);
             }
         }
         // Save only after every check succeeded.
-        for lease in &orphaned {
-            self.save_unlocked(lease)?;
-        }
-        Ok(orphaned)
+        orphaned
+            .into_iter()
+            .map(|lease| self.save_unlocked(lease))
+            .collect()
     }
 
     /// Moves expired leases to [`LeaseState::Destroying`] for host teardown and returns them.
     ///
     /// Covers the hard TTL, the idle timer, and the end of `KeptForForensics` retention.
-    /// Returned leases hold only verified PIDs, as in [`Self::reconcile_on_startup`].
+    /// Returned leases hold the same PIDs as in [`Self::reconcile_on_startup`].
     ///
     /// Skips a lease if checking its PIDs gives [`PidCheck::ProbeError`], so that one unreadable
     /// process does not block the others. That lease is unchanged, and the next call tries again.
@@ -733,8 +769,7 @@ impl LeaseStore {
                 continue;
             }
             if let Ok(teardown) = lease.for_teardown(&self.proc_root) {
-                self.save_unlocked(&teardown)?;
-                expired.push(teardown);
+                expired.push(self.save_unlocked(teardown)?);
             }
         }
         Ok(expired)

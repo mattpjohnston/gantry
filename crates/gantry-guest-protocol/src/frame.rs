@@ -25,6 +25,9 @@ pub enum ProtocolError {
     Credit,
     #[error("connection capacity exhausted")]
     Busy,
+    /// This stream has ended. The connection still works.
+    #[error("stream is closed")]
+    StreamClosed,
     #[error("guest disconnected")]
     Disconnected,
     #[error("guest operation timed out")]
