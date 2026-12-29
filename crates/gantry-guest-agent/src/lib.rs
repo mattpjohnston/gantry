@@ -32,3 +32,9 @@ mod server;
 
 pub use resync::PARTIAL_FRAME_TIMEOUT;
 pub use server::{AgentServer, ShutdownHook};
+
+pub mod session_broker;
+#[cfg(windows)]
+pub mod windows_desktop;
+#[cfg(windows)]
+pub mod windows_service;

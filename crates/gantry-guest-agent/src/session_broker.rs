@@ -1,0 +1,397 @@
+//! One authenticated, disposable desktop per service. The helper pushes probes
+//! even during a launch. Only one command can be outstanding, so cancellation
+//! can close the pipe without ever misattributing a late reply.
+use async_trait::async_trait;
+use gantry_guest_protocol::{
+    AgentRequest as Request, AgentResponse as Response, AsyncIo, DesktopState, Frame, FrameKind,
+    ProtocolErrorCode as Code, read_frame, write_frame,
+};
+use std::{
+    fmt,
+    fs::OpenOptions,
+    io::{self, Write},
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
+    sync::{mpsc, oneshot},
+    time::{interval, timeout},
+};
+
+const IO_LIMIT: Duration = Duration::from_secs(5);
+pub const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
+const BAD: io::ErrorKind = io::ErrorKind::InvalidData;
+
+pub struct BootToken([u8; 32]);
+
+impl fmt::Debug for BootToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BootToken([redacted])")
+    }
+}
+
+impl BootToken {
+    pub fn generate() -> io::Result<Self> {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+        Ok(Self(bytes))
+    }
+
+    pub fn encode(&self) -> String {
+        base16ct::lower::encode_string(&self.0)
+    }
+
+    pub fn parse(input: &[u8]) -> io::Result<Self> {
+        let mut bytes = [0; 32];
+        if input.len() != 64 {
+            return Err(BAD.into());
+        }
+        base16ct::lower::decode(input, &mut bytes).map_err(|_| BAD)?;
+        Ok(Self(bytes))
+    }
+
+    pub fn verify(&self, input: &[u8]) -> bool {
+        Self::parse(input).is_ok_and(|other| bool::from(self.0.ct_eq(&other.0)))
+    }
+
+    /// Only the installer may create this file and assign its ACL.
+    pub fn write_in_place(&self, path: &Path) -> io::Result<()> {
+        let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+        file.write_all(self.encode().as_bytes())?;
+        file.sync_all()
+    }
+}
+
+#[derive(Debug)]
+pub struct DesktopReply {
+    pub body: Response,
+    pub png: Vec<u8>,
+}
+
+impl From<Response> for DesktopReply {
+    fn from(body: Response) -> Self {
+        Self {
+            body,
+            png: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+pub trait Desktop: Send + Sync {
+    fn probe(&self) -> DesktopState;
+    async fn handle(&self, request: Request) -> DesktopReply;
+}
+
+type Call = (Request, oneshot::Sender<DesktopReply>);
+
+#[derive(Debug)]
+struct Status {
+    state: DesktopState,
+    calls: Option<mpsc::Sender<Call>>,
+    stop: Option<oneshot::Sender<()>>,
+    locked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionBroker(Arc<Mutex<Status>>);
+
+impl Default for SessionBroker {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Status {
+            state: DesktopState::Booting,
+            calls: None,
+            stop: None,
+            locked: false,
+        })))
+    }
+}
+
+struct Connection<'a>(&'a SessionBroker);
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        let mut status = self.0.status();
+        status.calls = None;
+        status.stop = None;
+        status.state = DesktopState::ServiceReady;
+    }
+}
+
+impl SessionBroker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn status(&self) -> MutexGuard<'_, Status> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn state(&self) -> DesktopState {
+        self.status().state
+    }
+
+    pub fn service_ready(&self) {
+        let mut status = self.status();
+        if status.state == DesktopState::Booting {
+            status.state = DesktopState::ServiceReady;
+        }
+    }
+
+    /// A lock notification overrides probes until Windows reports unlock.
+    pub fn set_locked(&self, locked: bool) {
+        let mut status = self.status();
+        status.locked = locked;
+        if status.stop.is_some() {
+            status.state = if locked {
+                DesktopState::DesktopLocked
+            } else {
+                DesktopState::UserLoggedOn
+            };
+        }
+    }
+
+    pub fn disconnect(&self) {
+        let mut status = self.status();
+        status.stop.take();
+        status.state = DesktopState::ServiceReady;
+    }
+
+    fn update(&self, state: DesktopState) -> io::Result<()> {
+        if matches!(state, DesktopState::Booting | DesktopState::ServiceReady) {
+            return Err(BAD.into());
+        }
+        let mut status = self.status();
+        if status.stop.is_some() && !status.locked {
+            status.state = state;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn call(&self, request: Request) -> DesktopReply {
+        let (tx, rx) = oneshot::channel();
+        {
+            let status = self.status();
+            if status.state != DesktopState::DesktopReady {
+                return unavailable(status.state).into();
+            }
+            let Some(calls) = &status.calls else {
+                return unavailable(status.state).into();
+            };
+            if calls.try_send((request, tx)).is_err() {
+                return crate::server::error(Code::QuotaExceeded, "desktop busy").into();
+            }
+        }
+        rx.await
+            .unwrap_or_else(|_| unavailable(DesktopState::ServiceReady).into())
+    }
+
+    pub async fn serve(&self, mut io: impl AsyncIo, token: &BootToken) -> io::Result<()> {
+        timeout(IO_LIMIT, async {
+            let mut input = [0; 64];
+            if io.read_u32().await? != 64 {
+                return Err(BAD.into());
+            }
+            io.read_exact(&mut input).await?;
+            if !token.verify(&input) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+        let (tx, mut calls) = mpsc::channel(1);
+        let (stop, stopped) = oneshot::channel();
+        {
+            let mut status = self.status();
+            if status.state != DesktopState::ServiceReady || status.calls.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            status.calls = Some(tx);
+            status.stop = Some(stop);
+            status.state = if status.locked {
+                DesktopState::DesktopLocked
+            } else {
+                DesktopState::UserLoggedOn
+            };
+        }
+        let _connection = Connection(self);
+        timeout(IO_LIMIT, async {
+            io.write_u8(1).await?;
+            io.flush().await
+        })
+        .await??;
+        tokio::select! {
+            _ = stopped => Ok(()),
+            result = self.relay(io, &mut calls) => result,
+        }
+    }
+
+    async fn receive_reply(
+        &self,
+        reader: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<DesktopReply> {
+        loop {
+            let frame = timeout(IO_LIMIT, receive(reader)).await??;
+            let body = serde_json::from_slice(&frame.payload).map_err(|_| BAD)?;
+            match body {
+                Response::DesktopStateReply { state, .. } => self.update(state)?,
+                Response::GuiLaunchReply { desktop_state, .. } => {
+                    self.update(desktop_state)?;
+                    return Ok(body.into());
+                }
+                Response::ScreenshotReply { desktop_state, .. } => {
+                    self.update(desktop_state)?;
+                    let len = timeout(IO_LIMIT, reader.read_u32()).await?? as usize;
+                    if len > MAX_PNG_BYTES {
+                        return Err(BAD.into());
+                    }
+                    let mut png = vec![0; len];
+                    timeout(IO_LIMIT, reader.read_exact(&mut png)).await??;
+                    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        return Err(BAD.into());
+                    }
+                    return Ok(DesktopReply { body, png });
+                }
+                Response::ErrorReply { .. } => return Ok(body.into()),
+                _ => return Err(BAD.into()),
+            }
+        }
+    }
+
+    async fn relay(&self, io: impl AsyncIo, calls: &mut mpsc::Receiver<Call>) -> io::Result<()> {
+        let (mut reader, mut writer) = split(io);
+        loop {
+            // Keep consuming probes while idle and while the launch is pending.
+            let incoming = self.receive_reply(&mut reader);
+            tokio::pin!(incoming);
+            let (request, mut reply) = tokio::select! {
+                _ = &mut incoming => return Err(BAD.into()),
+                Some(call) = calls.recv() => call,
+            };
+            if reply.is_closed() {
+                return Ok(());
+            }
+            let wait = match request {
+                Request::GuiLaunch { wait_ms, .. } => crate::exec::millis(wait_ms),
+                _ => Duration::ZERO,
+            };
+            let exchange = async {
+                send(&mut writer, Frame::control(&request).map_err(|_| BAD)?).await?;
+                let response = incoming.await?;
+                match (request, &response.body) {
+                    (Request::GuiLaunch { .. }, Response::GuiLaunchReply { .. })
+                    | (Request::ScreenshotRequest { .. }, Response::ScreenshotReply { .. })
+                    | (_, Response::ErrorReply { .. }) => Ok(response),
+                    _ => Err(io::Error::from(BAD)),
+                }
+            };
+            tokio::select! {
+                () = reply.closed() => return Ok(()),
+                result = timeout(wait + IO_LIMIT * 2, exchange) => {
+                    let _ = reply.send(result??);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn unavailable(state: DesktopState) -> Response {
+    let code = match state {
+        DesktopState::DesktopLocked => Code::DesktopLocked,
+        DesktopState::SecureDesktopActive => Code::SecureDesktopActive,
+        _ => Code::Unsupported,
+    };
+    crate::server::error(code, "interactive desktop unavailable")
+}
+
+async fn receive(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Frame> {
+    let frame = read_frame(reader).await.map_err(|_| BAD)?;
+    if frame.kind != FrameKind::Control || frame.stream_id != 0 {
+        return Err(BAD.into());
+    }
+    Ok(frame)
+}
+
+async fn send(writer: &mut (impl AsyncWrite + Unpin), frame: Frame) -> io::Result<()> {
+    timeout(IO_LIMIT, write_frame(writer, &frame))
+        .await?
+        .map_err(|_| BAD.into())
+}
+
+pub async fn serve_helper(
+    mut io: impl AsyncIo,
+    token: &BootToken,
+    desktop: impl Desktop,
+) -> io::Result<()> {
+    timeout(IO_LIMIT, async {
+        io.write_u32(64).await?;
+        io.write_all(token.encode().as_bytes()).await?;
+        io.flush().await?;
+        if io.read_u8().await? != 1 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    })
+    .await??;
+    let (mut reader, mut writer) = split(io);
+    let mut tick = interval(Duration::from_secs(1));
+    loop {
+        let request = {
+            let read = async {
+                // Idle is unbounded, a partial command is not.
+                let first = [reader.read_u8().await?];
+                let frame =
+                    timeout(IO_LIMIT, receive(&mut first.as_slice().chain(&mut reader))).await??;
+                serde_json::from_slice::<Request>(&frame.payload).map_err(|_| io::Error::from(BAD))
+            };
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => probe(&desktop, &mut writer).await?,
+                    result = &mut read => break result?,
+                }
+            }
+        };
+        if !matches!(
+            request,
+            Request::GuiLaunch { .. } | Request::ScreenshotRequest { .. }
+        ) {
+            return Err(BAD.into());
+        }
+        let action = desktop.handle(request);
+        tokio::pin!(action);
+        let reply = loop {
+            tokio::select! {
+                _ = reader.read_u8() => return Err(BAD.into()),
+                _ = tick.tick() => probe(&desktop, &mut writer).await?,
+                reply = &mut action => break reply,
+            }
+        };
+        if reply.png.len() > MAX_PNG_BYTES {
+            return Err(BAD.into());
+        }
+        send(&mut writer, Frame::control(&reply.body).map_err(|_| BAD)?).await?;
+        if matches!(reply.body, Response::ScreenshotReply { .. }) {
+            timeout(IO_LIMIT, async {
+                writer
+                    .write_u32(u32::try_from(reply.png.len()).map_err(|_| BAD)?)
+                    .await?;
+                writer.write_all(&reply.png).await?;
+                writer.flush().await
+            })
+            .await??;
+        }
+    }
+}
+
+async fn probe(desktop: &impl Desktop, writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+    let body = Response::DesktopStateReply {
+        state: desktop.probe(),
+        detail: None,
+        active_user: None,
+    };
+    send(writer, Frame::control(&body).map_err(|_| BAD)?).await
+}

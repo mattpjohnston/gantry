@@ -24,7 +24,7 @@ fn command(argv: &[String], cwd: Option<String>, env: BTreeMap<String, String>) 
 }
 
 /// At most a day, so that a huge request cannot overflow a deadline.
-fn millis(ms: u64) -> Duration {
+pub(crate) fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms.min(86_400_000))
 }
 
