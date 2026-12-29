@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio::{io::split, time::timeout};
+use tokio::{io::split, runtime::Handle, time::timeout};
 
 pub const RECEIVE_WINDOW: u32 = 32 * 1024;
 const MAX_ACTIVE: usize = 16;
 const MAX_PENDING: usize = MAX_ACTIVE * 4;
-const MAX_PENDING_CANCELS: usize = MAX_ACTIVE * 2;
+// Every abandoned start can be answered late while every open stream is dropped.
+const MAX_PENDING_CANCELS: usize = MAX_PENDING + MAX_ACTIVE;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 type Result<T> = std::result::Result<T, ProtocolError>;
 type Call = (bool, oneshot::Sender<Reply>);
@@ -39,6 +40,8 @@ pub struct GuestClient(Arc<Connection>);
 
 #[derive(Debug)]
 struct Connection {
+    // Lets a half be dropped on a thread outside the runtime.
+    runtime: Handle,
     out: mpsc::Sender<Frame>,
     next: AtomicU64,
     pending: Mutex<Option<Pending>>,
@@ -52,16 +55,23 @@ pub struct Reply {
 }
 
 /// Shared by exec, copy, screenshot and TCP. The two halves can run independently.
+/// Dropping both cancels the stream if it is still running.
 #[derive(Debug)]
 pub struct ExecHandle {
-    pub input: StreamInput,
+    // Fields drop in this order. With the output gone first, dropping the whole
+    // handle cancels the stream without also reporting a normal end of input.
     pub output: StreamOutput,
+    pub input: StreamInput,
 }
 
+/// Dropping this half while the output is still held sends EOF, as `close` does.
+/// The guest treats that as the complete input, so call `cancel` to abandon a copy.
 #[derive(Debug)]
 pub struct StreamInput {
     stream: Arc<Stream>,
+    /// `None` if the host cannot send data on this stream.
     kind: Option<FrameKind>,
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -83,10 +93,22 @@ struct Stream {
 }
 
 impl Stream {
+    /// Why the send window closed: this stream ended, or the connection did.
+    fn failure(&self) -> ProtocolError {
+        match self.client.pending() {
+            Ok(pending) if pending.is_some() => ProtocolError::StreamClosed,
+            _ => self.client.failure(),
+        }
+    }
+
+    fn eof(&self) -> Frame {
+        Frame::new(FrameKind::StreamClose, self.id, Vec::new())
+    }
+
     async fn reserve(&self) -> Result<mpsc::Permit<'_, Frame>> {
         tokio::select! {
             biased;
-            () = self.send.closed() => Err(self.client.failure()),
+            () = self.send.closed() => Err(self.failure()),
             slot = self.client.reserve() => slot,
         }
     }
@@ -118,9 +140,16 @@ pub enum StreamEvent {
 }
 
 impl StreamInput {
-    /// Queues up to the available credit. Cancel-safe even while blocked.
+    /// Queues up to the available credit. Cancel-safe even while blocked. Fails with
+    /// `StreamClosed` once this half is closed or the guest has ended the stream.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<usize> {
+        if self.closed {
+            return Err(ProtocolError::StreamClosed);
+        }
         let kind = self.kind.ok_or(Invalid)?;
+        if self.stream.send.is_closed() {
+            return Err(self.stream.failure());
+        }
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -129,7 +158,7 @@ impl StreamInput {
             .send
             .available()
             .await
-            .map_err(|_| self.stream.client.failure())?;
+            .map_err(|_| self.stream.failure())?;
         let count = bytes
             .len()
             .min(available as usize)
@@ -139,19 +168,17 @@ impl StreamInput {
         self.stream
             .send
             .try_consume(u32::try_from(count).map_err(|_| ProtocolError::Oversized)?)
-            .map_err(|_| self.stream.client.failure())?;
+            .map_err(|_| self.stream.failure())?;
         slot.send(Frame::new(kind, self.stream.id, bytes[..count].to_vec()));
         Ok(count)
     }
 
+    /// Sends EOF. Closing again does nothing.
     pub async fn close(&mut self) -> Result<()> {
-        let slot = self.stream.reserve().await?;
-        slot.send(Frame::new(
-            FrameKind::StreamClose,
-            self.stream.id,
-            Vec::new(),
-        ));
-        self.kind = None;
+        if !self.closed {
+            self.stream.reserve().await?.send(self.stream.eof());
+            self.closed = true;
+        }
         Ok(())
     }
 
@@ -160,6 +187,30 @@ impl StreamInput {
             stream_id: self.stream.id,
         };
         self.stream.client.call(request, limit).await
+    }
+}
+
+impl Drop for StreamInput {
+    fn drop(&mut self) {
+        // The last half to go cancels the stream instead.
+        if self.closed || self.kind.is_none() || Arc::strong_count(&self.stream) == 1 {
+            return;
+        }
+        let connection = &self.stream.client.0;
+        // Queue behind the data already sent. Hold neither the client nor the
+        // stream meanwhile, so that dropping those still ends them.
+        let (out, send, eof) = (
+            connection.out.clone(),
+            self.stream.send.clone(),
+            self.stream.eof(),
+        );
+        connection.runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                () = send.closed() => {}
+                _ = out.send(eof) => {}
+            }
+        });
     }
 }
 
@@ -196,6 +247,15 @@ struct Route {
     accepts_close: bool,
 }
 
+impl Route {
+    /// Ends the stream. Closes the send window first, so that whoever sees `event` can no longer
+    /// write with leftover credit.
+    fn finish(self, event: StreamEvent) {
+        self.send.close();
+        let _ = self.events.try_send(event);
+    }
+}
+
 impl Drop for Route {
     fn drop(&mut self) {
         self.send.close();
@@ -208,6 +268,7 @@ impl GuestClient {
         let (cancels, mut cancel_queue) = mpsc::channel(MAX_PENDING_CANCELS);
         let (shutdown, mut stopped) = oneshot::channel();
         let client = Self(Arc::new(Connection {
+            runtime: Handle::current(),
             out,
             next: AtomicU64::new(1),
             pending: Mutex::new(Some(Pending {
@@ -355,8 +416,9 @@ impl GuestClient {
                     return route.send.update(u32::from_be_bytes(increment));
                 }
                 FrameKind::StreamClose if route.accepts_close && frame.payload.is_empty() => {
-                    let _ = route.events.try_send(StreamEvent::Closed);
-                    routes.remove(&id);
+                    if let Some(route) = routes.remove(&id) {
+                        route.finish(StreamEvent::Closed);
+                    }
                 }
                 kind if kind == route.kind
                     || (kind == FrameKind::ExecStderr && route.kind == FrameKind::ExecStdout) =>
@@ -393,7 +455,7 @@ impl GuestClient {
             && routes.get(&stream_id).is_some_and(|r| r.request == id)
             && let Some(route) = routes.remove(&stream_id)
         {
-            let _ = route.events.try_send(StreamEvent::Finished(body));
+            route.finish(StreamEvent::Finished(body));
         }
         Ok(())
     }
@@ -453,15 +515,16 @@ impl GuestClient {
             send: route.send.clone(),
         });
         Ok(Some(ExecHandle {
-            input: StreamInput {
-                stream: stream.clone(),
-                kind: input,
-            },
             output: StreamOutput {
-                stream,
+                stream: stream.clone(),
                 events: rx,
                 credit: route.receive.clone(),
                 ack: None,
+            },
+            input: StreamInput {
+                stream,
+                kind: input,
+                closed: false,
             },
         }))
     }

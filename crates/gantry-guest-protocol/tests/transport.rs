@@ -132,6 +132,45 @@ async fn virtio_serial_retries_and_reconnects() -> Result<(), ProtocolError> {
     Ok(())
 }
 
+// Linux only: macOS refuses the connection when the backlog is full, which looks the same as having
+// no listener.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn connect_retries_while_the_listener_backlog_is_full() -> Result<(), ProtocolError> {
+    let dir = tempfile::tempdir()?;
+    let socket_path = dir.path().join("agent.sock");
+    let socket = tokio::net::UnixSocket::new_stream()?;
+    socket.bind(&socket_path)?;
+    let listener = socket.listen(1)?;
+    let mut waiting = Vec::new();
+    let full = loop {
+        match UnixStream::connect(&socket_path).await {
+            Ok(stream) => waiting.push(stream),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+
+    let transport = UnixSocketTransport {
+        socket_path,
+        timeout: Duration::from_secs(1),
+    };
+    let mut connect = Box::pin(transport.connect());
+    poll_fn(|cx| {
+        assert!(connect.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    for _ in &waiting {
+        listener.accept().await?;
+    }
+    let mut connection = connect.await?;
+    let (mut peer, _) = listener.accept().await?;
+    connection.write_u8(42).await?;
+    assert_eq!(peer.read_u8().await?, 42);
+    Ok(())
+}
+
 #[tokio::test]
 async fn virtio_serial_times_out_on_missing_socket() -> Result<(), ProtocolError> {
     let dir = tempfile::tempdir()?;

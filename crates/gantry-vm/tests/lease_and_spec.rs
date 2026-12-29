@@ -19,11 +19,11 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
-/// Saves a lease created at t=1000 with a 600 s idle timer and 1800 s TTL, with `patch` applied.
-fn seed(store: &LeaseStore, patch: &Value) -> TestResult<LeaseRecord> {
-    let (lease, _) = store.create_or_get(&CreateLeaseRequest {
+/// A lease created at `now` with a 600 s idle timer and 1800 s TTL.
+fn request(idempotency_key: Option<&str>, now: u64) -> CreateLeaseRequest {
+    CreateLeaseRequest {
         owner: "run_1".to_owned(),
-        idempotency_key: None,
+        idempotency_key: idempotency_key.map(str::to_owned),
         os: GuestOs::Linux,
         backend: "cloud-hypervisor".to_owned(),
         memory_mib: 2048,
@@ -31,13 +31,16 @@ fn seed(store: &LeaseStore, patch: &Value) -> TestResult<LeaseRecord> {
         ttl_secs: 1800,
         idle_timeout_secs: 600,
         keep_on_fail_secs: Some(3600),
-        now_epoch_s: 1_000,
-    })?;
+        now_epoch_s: now,
+    }
+}
+
+/// Saves a lease created at t=1000 by [`request`], with `patch` applied.
+fn seed(store: &LeaseStore, patch: &Value) -> TestResult<LeaseRecord> {
+    let (lease, _) = store.create_or_get(&request(None, 1_000))?;
     let mut value = serde_json::to_value(lease)?;
     merge(&mut value, patch);
-    let lease = serde_json::from_value(value)?;
-    store.save(&lease)?;
-    Ok(lease)
+    Ok(store.save(&serde_json::from_value(value)?)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -181,6 +184,187 @@ fn receipt_next_actions_follow_lease_state_and_outcome() -> TestResult {
 }
 
 #[test]
+fn receipt_reports_no_resources_when_no_vm_ran() -> TestResult {
+    use GantryExitCode as Exit;
+    let tmp = tempfile::tempdir()?;
+    let lease = seed(&LeaseStore::open(tmp.path())?, &json!({}))?;
+    for (exit, expected) in [
+        (Exit::Usage, (0, 0)),
+        (Exit::Deferred, (0, 0)),
+        (Exit::PolicyDenied, (0, 0)),
+        (Exit::Ok, (2048, 2)),
+        (Exit::GuestNonZero, (2048, 2)),
+        (Exit::Undetermined, (2048, 2)),
+        (Exit::InfraFailed, (2048, 2)),
+        (Exit::TimedOut, (2048, 2)),
+    ] {
+        let host = GantryReceipt::from_lease(&lease, exit, "none", NOW).host_observed;
+        let effective = (host.effective_memory_mib, host.effective_vcpus);
+        assert_eq!(effective, expected, "{exit:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_lease_is_neither_reacquired_nor_renewed() -> TestResult {
+    let renewed_until_ttl = [1_500, 2_000, 2_500];
+    // Idle since t=1000, or kept busy until the hard TTL.
+    for (touches, expiry) in [(&[][..], 1_600), (&renewed_until_ttl, 2_800)] {
+        let tmp = tempfile::tempdir()?;
+        let store = LeaseStore::open(tmp.path())?;
+        let (first, _) = store.create_or_get(&request(Some("key"), 1_000))?;
+        for now in touches {
+            store.touch(&first.lease_id, *now)?;
+        }
+        let (mut same, created) = store.create_or_get(&request(Some("key"), expiry - 1))?;
+        assert!(!created);
+        assert_eq!(same.lease_id, first.lease_id);
+
+        assert!(store.touch(&first.lease_id, expiry).is_err());
+        let (fresh, created) = store.create_or_get(&request(Some("key"), expiry))?;
+        assert!(created);
+        assert_ne!(fresh.lease_id, first.lease_id);
+        // The expired lease is only marked, and is still there to be reclaimed.
+        same.superseded = true;
+        same.revision += 1;
+        assert_eq!(store.get(&first.lease_id)?, Some(same));
+        let reclaimed = store.mark_expired_for_reconciliation(expiry)?;
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].lease_id, first.lease_id);
+
+        let (again, created) = store.create_or_get(&request(Some("key"), expiry))?;
+        assert!(!created);
+        assert_eq!(again, fresh);
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_renewal_cannot_revive_a_superseded_lease() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    // The first lease goes idle at 1600, with its hard TTL at 2800.
+    let (first, _) = store.create_or_get(&request(Some("key"), 1_000))?;
+    let (second, created) = store.create_or_get(&request(Some("key"), 1_600))?;
+    assert!(created);
+
+    // Both callers read the clock before the replacement, and got the store lock after it.
+    let renewal = store.touch(&first.lease_id, 1_599);
+    assert!(renewal.is_err(), "{renewal:?}");
+    let (current, created) = store.create_or_get(&request(Some("key"), 1_599))?;
+    assert!(!created);
+    assert_eq!(current, second);
+
+    // Only the mark was saved. The first lease still holds memory until it is reclaimed.
+    let expected = LeaseRecord {
+        superseded: true,
+        revision: first.revision + 1,
+        ..first.clone()
+    };
+    assert_eq!(store.get(&first.lease_id)?, Some(expected));
+    assert_eq!(store.total_committed_memory_mib()?, 2 * 2048);
+    let reclaimed = store.mark_expired_for_reconciliation(1_600)?;
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].lease_id, first.lease_id);
+    store.mark_released(&first.lease_id, 1_600)?;
+    assert_eq!(store.total_committed_memory_mib()?, 2048);
+    Ok(())
+}
+
+#[test]
+fn superseded_lease_without_a_replacement_is_reclaimed_at_startup() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let (first, _) = store.create_or_get(&request(Some("key"), 1_000))?;
+    // What is left if the daemon dies between marking a lease and saving its replacement.
+    let marked = store.save(&LeaseRecord {
+        superseded: true,
+        ..first
+    })?;
+    assert!(store.touch(&marked.lease_id, NOW).is_err());
+    let (second, created) = store.create_or_get(&request(Some("key"), NOW))?;
+    assert!(created);
+    store.mark_released(&second.lease_id, NOW)?;
+
+    let reclaimed = store.reconcile_on_startup(NOW)?;
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].lease_id, marked.lease_id);
+    assert_eq!(reclaimed[0].state, LeaseState::Destroying);
+    Ok(())
+}
+
+#[test]
+fn stale_save_cannot_overwrite_a_newer_record() -> TestResult {
+    type Change = fn(&LeaseStore, &LeaseRecord) -> Result<LeaseRecord, VmError>;
+    let changes: [(&str, Change); 5] = [
+        ("save", LeaseStore::save),
+        ("touch", |store, lease| store.touch(&lease.lease_id, NOW)),
+        ("keep", |store, lease| {
+            store.mark_kept_for_forensics(&lease.lease_id, NOW)
+        }),
+        ("release", |store, lease| {
+            store.mark_released(&lease.lease_id, NOW)
+        }),
+        ("expire", |store, _| {
+            let mut expired = store.mark_expired_for_reconciliation(9_000)?;
+            assert_eq!(expired.len(), 1);
+            Ok(expired.remove(0))
+        }),
+    ];
+    for (name, change) in changes {
+        let tmp = tempfile::tempdir()?;
+        let store = LeaseStore::open(tmp.path())?;
+        let mut stale = seed(&store, &json!({}))?;
+        let newer = change(&store, &stale)?;
+        assert_eq!(newer.revision, stale.revision + 1, "{name}");
+        stale.state = LeaseState::Running;
+        assert!(store.save(&stale).is_err(), "{name}");
+        // Nor can a record claim a revision that was never stored.
+        stale.revision = newer.revision + 1;
+        assert!(store.save(&stale).is_err(), "{name}");
+        assert_eq!(store.get(&stale.lease_id)?, Some(newer), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn lease_with_no_revisions_left_is_not_saved() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let mut last = seed(&store, &json!({}))?;
+    last.revision = u64::MAX;
+    let path = tmp.path().join("leases");
+    let path = path.join(format!("{}.json", last.lease_id));
+    fs::write(path, serde_json::to_vec(&last)?)?;
+
+    // A revision that stopped counting could not tell a stale copy from the stored record.
+    assert!(store.save(&last).is_err());
+    assert!(store.touch(&last.lease_id, NOW).is_err());
+    assert_eq!(store.get(&last.lease_id)?, Some(last));
+    Ok(())
+}
+
+#[test]
+fn lease_written_before_revisions_existed_is_guarded_from_its_first_save() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let id = seed(&store, &json!({}))?.lease_id;
+    let path = tmp.path().join("leases").join(format!("{id}.json"));
+    let mut value: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let fields = value.as_object_mut().ok_or("not an object")?;
+    assert!(fields.remove("revision").is_some());
+    assert!(fields.remove("superseded").is_some());
+    fs::write(&path, value.to_string())?;
+
+    let legacy = store.get(&id)?.ok_or("lease missing")?;
+    assert_eq!(legacy.revision, 0);
+    assert!(!legacy.superseded);
+    assert_eq!(store.save(&legacy)?.revision, 1);
+    assert!(store.save(&legacy).is_err());
+    Ok(())
+}
+
+#[test]
 fn proc_stat_parser_handles_hostile_process_names() {
     let tail = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
     for name in ["qemu", "tmux: server", "a) R 1 (b", "))) ((("] {
@@ -297,7 +481,9 @@ fn unreadable_process_is_never_marked_for_teardown() -> TestResult {
         let expired = store.mark_expired_for_reconciliation(9_000)?;
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].lease_id, unverified.lease_id);
-        assert_eq!((expired[0].pid, expired[0].aux_pid), (None, None));
+        // Kept without a start time, so that teardown refuses them instead of forgetting them.
+        assert_eq!((expired[0].pid, expired[0].aux_pid), (Some(10), Some(10)));
+        assert_eq!(store.get(&unverified.lease_id)?, Some(expired[0].clone()));
         assert_eq!(store.get(&unreadable.lease_id)?, Some(unreadable.clone()));
 
         store.mark_released(&unreadable.lease_id, NOW)?;
@@ -341,10 +527,13 @@ fn startup_reconciliation_reclaims_only_orphaned_leases() -> TestResult {
         let after = store.get(&before.lease_id)?.ok_or("lease missing")?;
         if case[1] == true {
             assert_eq!(after.state, LeaseState::Destroying, "{name}");
-            // Teardown signals these PIDs, so only verified ones may remain.
-            let owns_pid = before.pid == Some(me) && before.pid_start_ticks == Some(ticks);
+            // Only PIDs proven dead or reused are dropped. One without a start time may still be
+            // the VM. It stays recorded, so that teardown refuses to delete the disk.
+            let may_own = |pid, start| pid == Some(me) && [None, Some(ticks)].contains(&start);
+            let owns_pid = may_own(before.pid, before.pid_start_ticks);
             assert_eq!(after.pid, owns_pid.then_some(me), "{name}");
-            assert_eq!(after.aux_pid, None, "{name}");
+            let owns_aux = may_own(before.aux_pid, before.aux_pid_start_ticks);
+            assert_eq!(after.aux_pid, owns_aux.then_some(me), "{name}");
             assert_eq!(returned, [after], "{name}");
         } else {
             assert_eq!(returned, [], "{name}");
@@ -365,6 +554,7 @@ fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
     let kept = store.mark_kept_for_forensics(&id, 1_500)?;
     expected.state = LeaseState::KeptForForensics;
     expected.last_active_epoch_s = 1_500;
+    expected.revision += 1;
     (expected.pid, expected.pid_start_ticks) = (None, None);
     (expected.aux_pid, expected.aux_pid_start_ticks) = (None, None);
     assert_eq!(kept, expected);
@@ -380,6 +570,8 @@ fn kept_lease_drops_pids_and_is_reclaimed_after_its_deadline() -> TestResult {
 
     expected.state = LeaseState::Released;
     expected.last_active_epoch_s = 5_200;
+    // Reclaimed, then released.
+    expected.revision += 2;
     assert_eq!(store.mark_released(&id, 5_200)?, expected);
     assert_eq!(store.mark_released(&id, 9_000)?, expected);
     assert!(store.mark_kept_for_forensics(&id, 9_000).is_err());

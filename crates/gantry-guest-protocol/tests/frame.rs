@@ -111,6 +111,40 @@ fn secret_values_travel_only_on_the_wire() -> Result {
     Ok(())
 }
 
+#[test]
+fn gui_launch_redacts_secrets_and_omits_them_when_empty() -> Result {
+    let request = AgentRequest::GuiLaunch {
+        argv: vec!["app".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        secret_env: SecretEnv(BTreeMap::from([("TOKEN".into(), "canary".into())])),
+        wait_ms: 0,
+    };
+    let debug = format!("{request:?} {request:#?}");
+    assert!(debug.contains("TOKEN"));
+    assert!(!debug.contains("canary"));
+    let mut body = serde_json::to_value(&request)?;
+    assert_eq!(body["secret_env"]["TOKEN"], "canary");
+    assert_eq!(
+        serde_json::from_value::<AgentRequest>(body.clone())?,
+        request
+    );
+
+    // Without secrets, this is the request that agents built before the field accept.
+    let fields = body.as_object_mut().ok_or("not an object")?;
+    fields.remove("secret_env");
+    let plain = AgentRequest::GuiLaunch {
+        argv: vec!["app".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        secret_env: SecretEnv::default(),
+        wait_ms: 0,
+    };
+    assert_eq!(serde_json::to_value(&plain)?, body);
+    assert_eq!(serde_json::from_value::<AgentRequest>(body)?, plain);
+    Ok(())
+}
+
 #[tokio::test]
 async fn v1_rejects_reserved_flags_on_read_and_write() {
     let header = b"GNTR\x01\x01\xab\xcd\0\0\0\0\0\0\0\0";

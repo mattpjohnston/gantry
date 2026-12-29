@@ -171,6 +171,7 @@ async fn ping_replies_on_two_connections_and_headless_features_report_their_stat
                 argv: vec!["/bin/true".into()],
                 cwd: None,
                 env: BTreeMap::new(),
+                secret_env: SecretEnv::default(),
                 wait_ms: 0,
             },
             LIMIT,
@@ -207,6 +208,7 @@ fn gui(script: &str, wait_ms: u64) -> Request {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         cwd: None,
         env: BTreeMap::new(),
+        secret_env: SecretEnv::default(),
         wait_ms,
     }
 }
@@ -247,6 +249,25 @@ async fn desktop_runs_interactive_exec_and_gui_launch_honours_wait_ms() -> Resul
     ));
     assert!(launched.1 >= Duration::from_millis(600));
     assert!(pinged < launched.1, "wait_ms held up an unrelated request");
+
+    // The program gets its secrets, and the reply does not repeat them.
+    let secret = agent.dir.path().join("gui-secret");
+    let script = format!(
+        "printf %s \"$GANTRY_CANARY\" > '{}'; exit 3",
+        secret.display()
+    );
+    let mut request = gui(&script, 60_000);
+    if let Request::GuiLaunch {
+        env, secret_env, ..
+    } = &mut request
+    {
+        env.insert("GANTRY_CANARY".into(), "plain".into());
+        secret_env.0.insert("GANTRY_CANARY".into(), CANARY.into());
+    }
+    let reply = client.call(request, LIMIT).await?;
+    assert_eq!(fs::read_to_string(secret)?, CANARY);
+    assert!(!format!("{:?}", reply.body).contains(CANARY));
+    assert!(!fs::read_to_string(agent.dir.path().join("agent.stderr"))?.contains(CANARY));
 
     // A failing program answers early instead of sitting out the whole wait.
     let failed = client.call(gui("exit 3", 60_000), LIMIT).await?;
@@ -347,6 +368,19 @@ async fn exec_streams_binary_stdin_and_both_outputs_until_eof() -> Result<()> {
 }
 
 #[tokio::test]
+async fn dropping_exec_input_early_ends_stdin_and_keeps_the_output() -> Result<()> {
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let (_, mut handle) = open(&client, shell("cat; printf eof; exit 7", 30_000)).await?;
+    send_all(&mut handle.input, b"data ").await?;
+    drop(handle.input);
+    let (stdout, _, status) = timeout(LIMIT, drain_exec(&mut handle.output)).await??;
+    assert_eq!(stdout, b"data eof");
+    assert!(matches!(status, Response::ExecExit { code: Some(7), .. }));
+    Ok(())
+}
+
+#[tokio::test]
 async fn exec_truncates_combined_output_and_drains_child_pipes() -> Result<()> {
     let agent = Agent::start()?;
     let client = agent.connect().await?;
@@ -395,7 +429,13 @@ async fn wait_until_dead(pid: u32) -> Result<()> {
     timeout(LIMIT, async {
         loop {
             match fs::read_to_string(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                // ESRCH: it was reaped between the open and the read.
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(3) =>
+                {
+                    return Ok(());
+                }
                 Err(error) => return Err(error),
                 Ok(stat) => {
                     // Linux may briefly retain an exited process before PID 1 reaps it.
@@ -1433,6 +1473,56 @@ async fn persistent_partial_frame_expires_from_its_first_byte() -> Result<()> {
     let reply = rpc(&mut host, 1, Request::Ping).await?;
     assert!(matches!(reply, Response::Ready { .. }));
     assert!(sent.elapsed() < Duration::from_millis(10));
+    drop(host);
+    timeout(LIMIT, task).await???;
+    Ok(())
+}
+
+/// The guest stops reading while replies it cannot send hold up dispatch. A partial frame it had
+/// already buffered expires meanwhile, and must not swallow a Ping that is waiting to be read.
+#[tokio::test(start_paused = true)]
+async fn persistent_stale_frame_expires_before_a_ping_that_is_already_readable() -> Result<()> {
+    let (mut host, guest) = duplex(4096);
+    let server = AgentServer::new(RecordingShutdown::default());
+    let task = tokio::spawn(async move { server.serve_persistent(guest).await });
+    let ping = |id| {
+        Frame::control(&RpcRequest {
+            id,
+            body: Request::Ping,
+        })
+    };
+    let mut first_ping = Vec::new();
+    write_frame(&mut first_ping, &ping(1)?).await?;
+
+    // More replies than the pipe and the guest's queue hold. The guest reads all of this at once.
+    let mut backlog = Vec::new();
+    for _ in 0..64 {
+        write_frame(&mut backlog, &ping(2)?).await?;
+    }
+    // This copy frame is missing exactly one Ping.
+    let mut stale = Vec::new();
+    write_frame(
+        &mut stale,
+        &Frame::new(FrameKind::CopyData, 2, vec![7; 200]),
+    )
+    .await?;
+    backlog.extend(&stale[..stale.len() - first_ping.len()]);
+    anyhow::ensure!(backlog.len() <= 4096, "the guest would need two reads");
+    host.write_all(&backlog).await?;
+    sleep(PARTIAL_FRAME_TIMEOUT + Duration::from_millis(10)).await;
+    host.write_all(&first_ping).await?;
+
+    // Unsent replies were dropped with the old session, perhaps mid-frame, so scan the bytes.
+    let wanted = br#"{"id":1,"body":{"type":"ready""#;
+    let mut received = Vec::new();
+    timeout(LIMIT, async {
+        while !received.windows(wanted.len()).any(|w| w == wanted) {
+            anyhow::ensure!(host.read_buf(&mut received).await? > 0, "guest closed");
+        }
+        Ok(())
+    })
+    .await
+    .context("the stale frame swallowed the Ping")??;
     drop(host);
     timeout(LIMIT, task).await???;
     Ok(())

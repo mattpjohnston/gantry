@@ -25,6 +25,9 @@ pub enum ProtocolError {
     Credit,
     #[error("connection capacity exhausted")]
     Busy,
+    /// This stream has ended. The connection still works.
+    #[error("stream is closed")]
+    StreamClosed,
     #[error("guest disconnected")]
     Disconnected,
     #[error("guest operation timed out")]
@@ -220,6 +223,10 @@ impl WindowTracker {
             .await
             .map_err(|_| ProtocolError::Disconnected)?;
         credit.ok_or(ProtocolError::Disconnected)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.borrow().is_none()
     }
 
     pub(crate) async fn closed(&self) {
