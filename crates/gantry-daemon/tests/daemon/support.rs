@@ -59,6 +59,7 @@ pub(crate) struct FakeBackend {
     pub(crate) no_display: AtomicBool,
     pub(crate) screenshot_delay: Mutex<Option<Duration>>,
     pub(crate) prepare_delay: Mutex<Option<Duration>>,
+    pub(crate) lock_ledger_on_boot: Mutex<Option<(PathBuf, Duration)>>,
 }
 
 #[async_trait]
@@ -121,6 +122,12 @@ impl VmBackend for FakeBackend {
                     source,
                 })
         };
+        if let Some((state_dir, time)) = lock(&self.lock_ledger_on_boot).take() {
+            lock_ledger(&state_dir, time).map_err(|source| VmError::Io {
+                op: "lock ledger",
+                source,
+            })?;
+        }
         if let Some(code) = *lock(&self.refuse) {
             lose()?;
             return Err(VmError::CommandFailed {

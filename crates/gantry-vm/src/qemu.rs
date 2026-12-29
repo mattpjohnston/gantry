@@ -13,7 +13,7 @@ use crate::backend::{
     VmHandle, VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
+    CedeCli, LaunchCommand, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
     build_vmm_launch_argv, capped_timeout, ensure_boot_deadline, launch_vmm, record_cede_job,
     remove_path, run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
     wait_for_unix_socket_or_exit,
@@ -534,11 +534,14 @@ impl VmBackend for QemuDesktopBackend {
                 ensure_boot_deadline(lease_deadline, "launching swtpm")?;
                 lock.reserve_launch(handle, &boot_id, LaunchMode::Unknown)?;
                 // Never through Cede, whose job covers only the VMM.
-                let (swtpm_bin, boot) = (&self.swtpm, Some(boot_id.clone()));
-                let spawned = self
-                    .aux_children
-                    .spawn(handle, &socket, swtpm_bin, &swtpm_args, None, boot)
-                    .await;
+                let boot = Some(boot_id.clone());
+                let cmd = LaunchCommand {
+                    program: &self.swtpm,
+                    args: &swtpm_args,
+                    cede: None,
+                    lease_deadline,
+                };
+                let spawned = self.aux_children.spawn(handle, &socket, boot, &cmd).await;
                 let swtpm = spawned.map_err(|err| lock.give_up_reservation(handle, err.into()))?;
                 started.push((&self.aux_children, Arc::clone(&swtpm)));
                 handle.boot_id = Some(boot_id.clone());
@@ -553,16 +556,13 @@ impl VmBackend for QemuDesktopBackend {
                 build_vmm_launch_argv(self.cede.binary(), spec.admission, &self.qemu, &argv);
             let cede = self.cede.for_admission(spec.admission);
             ensure_boot_deadline(lease_deadline, "launching qemu")?;
-            let vmm = launch_vmm(
-                &self.children,
-                lock,
-                handle,
-                boot_id,
-                &program,
-                &launch_args,
+            let cmd = LaunchCommand {
+                program: &program,
+                args: &launch_args,
                 cede,
-            )
-            .await?;
+                lease_deadline,
+            };
+            let vmm = launch_vmm(&self.children, lock, handle, boot_id, &cmd).await?;
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;

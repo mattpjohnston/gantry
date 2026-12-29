@@ -618,7 +618,13 @@ impl VmBackend for CloudHypervisorBackend {
             let cede = self.cede.for_admission(spec.admission);
             ensure_boot_deadline(lease_deadline, "launching cloud-hypervisor")?;
             let (children, boot_id) = (&self.children, handle.next_boot_id());
-            let vmm = launch_vmm(children, lock, handle, boot_id, &program, &args, cede).await?;
+            let cmd = LaunchCommand {
+                program: &program,
+                args: &args,
+                cede,
+                lease_deadline,
+            };
+            let vmm = launch_vmm(children, lock, handle, boot_id, &cmd).await?;
             started.push((children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;
@@ -1448,8 +1454,16 @@ impl From<SpawnError> for VmError {
     }
 }
 
-/// Starts the VMM of `handle` and sets its launch mode and boot ID. Pass `cede` if `program` is
-/// `cede run`.
+/// Process invocation parameters shared by `launch_vmm` and `OwnedChildren::spawn`.
+pub(crate) struct LaunchCommand<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) args: &'a [String],
+    pub(crate) cede: Option<&'a CedeCli>,
+    pub(crate) lease_deadline: Option<tokio::time::Instant>,
+}
+
+/// Starts the VMM of `handle` and sets its launch mode and boot ID. Set `cmd.cede` if `cmd.program`
+/// is `cede run`.
 ///
 /// The VMM can run before anything about it is recorded. So the marker first reserves the launch,
 /// which protects the disk if this daemon dies or cannot write the marker again. The reservation
@@ -1460,9 +1474,7 @@ pub(crate) async fn launch_vmm(
     lock: &RuntimeDirLock,
     handle: &mut VmHandle,
     boot_id: String,
-    program: &Path,
-    args: &[String],
-    cede: Option<&CedeCli>,
+    cmd: &LaunchCommand<'_>,
 ) -> Result<Arc<OwnedChild>, VmError> {
     children.ensure_vacant(&handle.vm_id).await?;
     // Forget an earlier boot, or a retry after a failure below would use its ID again. A copy of the
@@ -1475,16 +1487,14 @@ pub(crate) async fn launch_vmm(
     }
     (handle.pid, handle.pid_start_ticks, handle.cede_job_id) = (None, None, None);
     handle.launch_mode = LaunchMode::Unknown;
-    let launch_mode = match cede {
+    let launch_mode = match cmd.cede {
         Some(_) => LaunchMode::Cede,
         None => LaunchMode::Direct,
     };
     lock.reserve_launch(handle, &boot_id, launch_mode)?;
     let socket = &handle.control_socket_path;
     let boot = Some(boot_id.clone());
-    let spawned = children
-        .spawn(handle, socket, program, args, cede, boot)
-        .await;
+    let spawned = children.spawn(handle, socket, boot, cmd).await;
     match spawned {
         Ok(vmm) => {
             (handle.boot_id, handle.launch_mode) = (Some(boot_id), launch_mode);
@@ -1509,8 +1519,8 @@ impl OwnedChildren {
         check_vacant(&*self.0.lock().await, vm_id)
     }
 
-    /// Starts `program` for `handle`, after removing a stale file at `socket`. Pass `cede` if
-    /// `program` is `cede run`.
+    /// Starts `cmd.program` for `handle`, after removing a stale file at `socket`. Set `cmd.cede`
+    /// if `cmd.program` is `cede run`.
     ///
     /// Does not use Tokio's `Command::spawn`, which can also fail after it created the process and
     /// does not say so. Here only the stderr pipe of a `cede run` client can fail after that.
@@ -1518,10 +1528,8 @@ impl OwnedChildren {
         &self,
         handle: &VmHandle,
         socket: &Path,
-        program: &Path,
-        args: &[String],
-        cede: Option<&CedeCli>,
         boot_id: Option<String>,
+        cmd: &LaunchCommand<'_>,
     ) -> Result<Arc<OwnedChild>, SpawnError> {
         let mut children = self.0.lock().await;
         check_vacant(&children, &handle.vm_id).map_err(SpawnError::NotStarted)?;
@@ -1534,9 +1542,12 @@ impl OwnedChildren {
                 source,
             }));
         }
-        let stderr = cede.map_or_else(Stdio::null, |_| Stdio::piped());
-        let mut child = std::process::Command::new(program)
-            .args(args)
+        // Recheck after locking and socket cleanup so contention cannot launch past the deadline.
+        ensure_boot_deadline(cmd.lease_deadline, "spawning process")
+            .map_err(SpawnError::NotStarted)?;
+        let stderr = cmd.cede.map_or_else(Stdio::null, |_| Stdio::piped());
+        let mut child = std::process::Command::new(cmd.program)
+            .args(cmd.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr)
@@ -1544,7 +1555,7 @@ impl OwnedChildren {
             .map_err(|err| {
                 SpawnError::NotStarted(VmError::MissingCapability(format!(
                     "failed to spawn `{}`: {err}",
-                    program.display()
+                    cmd.program.display()
                 )))
             })?;
         // Only a `cede run` child has a stderr pipe.
@@ -1558,7 +1569,7 @@ impl OwnedChildren {
                 tokio::task::spawn_blocking(move || child.wait());
                 return Err(SpawnError::LostClient(VmError::ControlProtocol(format!(
                     "lost the output of `{}`, so the VMM may still be running: {err}",
-                    program.display()
+                    cmd.program.display()
                 ))));
             }
         };
@@ -1570,7 +1581,8 @@ impl OwnedChildren {
             boot_id,
             runtime_dir: handle.runtime_dir.clone(),
             child: Mutex::new(child),
-            cede: cede
+            cede: cmd
+                .cede
                 .zip(stderr)
                 .map(|(cli, stderr)| CedeClient::attach(cli.clone(), stderr)),
         });

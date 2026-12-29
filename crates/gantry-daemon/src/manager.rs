@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gantry_guest_protocol::{
     AgentRequest, AgentResponse, DesktopState, GuestClient, ProtocolError,
@@ -758,24 +758,26 @@ impl LeaseManager {
                 AdmissionMode::FallbackHost => LaunchMode::Direct,
             };
         })?;
-        let remaining_ttl = Duration::from_secs(
-            held.lease
-                .hard_deadline_epoch_s
-                .saturating_sub(now_epoch_secs()),
-        );
-        if remaining_ttl.is_zero() {
+        let deadline = hard_deadline_remaining(held.lease.hard_deadline_epoch_s);
+        if deadline.is_some_and(|(_, left)| left.is_zero()) {
             held.slot.hard_ttl_expired.store(true, Ordering::Release);
             return Err(DaemonError::new(
                 GantryExitCode::TimedOut,
                 "the lease reached its hard TTL",
             ));
         }
-        vm_spec.boot_timeout = Some(remaining_ttl);
-        if let AdmissionWrapper::Cede { wait_secs, .. } = &mut vm_spec.admission {
-            *wait_secs =
-                (*wait_secs).min(u32::try_from(remaining_ttl.as_secs()).unwrap_or(u32::MAX));
+        let remaining_ttl = deadline.map(|(_, left)| left);
+        vm_spec.boot_timeout = remaining_ttl;
+        if let (AdmissionWrapper::Cede { wait_secs, .. }, Some(left)) =
+            (&mut vm_spec.admission, remaining_ttl)
+        {
+            *wait_secs = (*wait_secs).min(u32::try_from(left.as_secs()).unwrap_or(u32::MAX));
         }
+        let boot_deadline = remaining_ttl.and_then(|left| Instant::now().checked_add(left));
         let booted = backend.boot(&mut handle, &vm_spec).await;
+        // Capture expiry before the ledger write below, which can block on the lock.
+        let expired_during_boot = deadline.is_some_and(|(end, _)| SystemTime::now() >= end)
+            || boot_deadline.is_some_and(|end| Instant::now() >= end);
         // A failed boot can leave processes that teardown must know about.
         held.vm.handle = Some(handle.clone());
         held.lease = self.update(&id, |lease| record_launch(lease, &handle))?;
@@ -785,7 +787,7 @@ impl LeaseManager {
             {
                 DaemonError::new(GantryExitCode::Deferred, err.to_string())
             }
-            err if now_epoch_secs() >= held.lease.hard_deadline_epoch_s => {
+            err if expired_during_boot => {
                 held.slot.hard_ttl_expired.store(true, Ordering::Release);
                 DaemonError::new(
                     GantryExitCode::TimedOut,
@@ -1140,6 +1142,17 @@ async fn preserve_disk(
             "{err}; destroy the lease with `force` to delete its disk instead"
         ))
     })
+}
+
+/// Computes the exact sub-second deadline and remaining time, or `None` if `hard_deadline_epoch_s`
+/// overflows `SystemTime`.
+fn hard_deadline_remaining(hard_deadline_epoch_s: u64) -> Option<(SystemTime, Duration)> {
+    let deadline =
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(hard_deadline_epoch_s))?;
+    let remaining = deadline
+        .duration_since(SystemTime::now())
+        .unwrap_or(Duration::ZERO);
+    Some((deadline, remaining))
 }
 
 /// Records how the VM was launched, which is what [`recover_handle`] needs to tell it by.

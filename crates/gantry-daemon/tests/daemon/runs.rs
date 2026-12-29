@@ -893,7 +893,12 @@ async fn the_hard_ttl_ends_a_run() -> TestResult {
 #[tokio::test]
 async fn boot_is_bounded_by_the_remaining_lease_ttl() -> TestResult {
     let host = Host::start().await?;
-    let changes = json!({"ttl_secs": 30, "idle_timeout_secs": 30});
+    *host
+        .backend
+        .prepare_delay
+        .lock()
+        .map_err(|err| err.to_string())? = Some(Duration::from_millis(600));
+    let changes = json!({"ttl_secs": 5, "idle_timeout_secs": 5});
     let (receipt, _) = host.run(spec(json!([sh("true")]), changes)).await?;
     assert_eq!(receipt.exit_code, 0);
     let timeouts = host
@@ -904,7 +909,34 @@ async fn boot_is_bounded_by_the_remaining_lease_ttl() -> TestResult {
     let [Some(timeout)] = timeouts.as_slice() else {
         return Err(format!("expected one boot timeout, got {timeouts:?}").into());
     };
-    assert!(*timeout > Duration::ZERO && *timeout <= Duration::from_secs(30));
+    assert!(
+        *timeout > Duration::ZERO && *timeout <= Duration::from_millis(4500),
+        "expected sub-second capped boot timeout <= 4.5s, got {timeout:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_error_is_not_reclassified_as_timed_out_by_slow_ledger_lock() -> TestResult {
+    let host = Host::start().await?;
+    *host.backend.refuse.lock().map_err(|err| err.to_string())? = Some(1);
+    *host
+        .backend
+        .lock_ledger_on_boot
+        .lock()
+        .map_err(|err| err.to_string())? =
+        Some((host.config.state_dir.clone(), Duration::from_millis(2500)));
+    let changes = json!({"ttl_secs": 2, "idle_timeout_secs": 2});
+    let err = host
+        .refused(json!({"type": "run", "spec": spec(json!([sh("true")]), changes)}))
+        .await?;
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (70, true)
+    );
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Released);
     Ok(())
 }
 
