@@ -18,6 +18,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+gantry-daemon = { version = "0.1.0", path = "../gantry-daemon" }
+gantry-guest-protocol = { version = "0.1.0", path = "../gantry-guest-protocol" }
 gantry-policy = { version = "0.1.0", path = "../gantry-policy" }
 gantry-scaleset = { version = "0.1.0", path = "../gantry-scaleset" }
 gantry-vm = { version = "0.1.0", path = "../gantry-vm" }
@@ -26,4 +28,5 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+gantry-guest-agent = { version = "0.1.0", path = "../gantry-guest-agent" }
 tempfile.workspace = true

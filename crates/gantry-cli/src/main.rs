@@ -1,475 +1,83 @@
+#![forbid(unsafe_code)]
+//! The `gantry` command. Exit codes are those of [`GantryExitCode`]. With `--json`, stdout carries
+//! one JSON document, also for errors, and everything meant for people goes to stderr.
+
+mod args;
+mod daemon;
+mod format;
+mod legacy;
+mod request;
+
 use std::env;
-use std::fs;
-use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
-use gantry_policy::{
-    GantryConfig, PolitenessConfig, TrustTier, evaluate_capacity, sample_linux_pressure,
-};
-use gantry_scaleset::{GitHubConfigUrl, ScaleSetAuth, ScaleSetClient};
-use gantry_vm::{
-    CreateLeaseRequest, EgressPolicy, FirewallSpec, GuestOs, LeaseStore, now_epoch_secs,
-    probe_host_readiness, render_nftables_ruleset,
-};
-use serde::Serialize;
+use clap::Parser;
+use gantry_daemon::{DaemonError, DaemonRequest};
+use gantry_vm::GantryExitCode;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "gantry",
-    version,
-    about = "Agent-native multi-OS ephemeral VM platform (Linux, Windows 11, macOS) with Cede admission and GitHub Actions Scale Set CI"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Debug, Subcommand)]
-enum Commands {
-    /// Probe host virtualization across Cloud Hypervisor, QEMU/swtpm, Cede, and Apple Silicon.
-    Doctor {
-        /// Data directory where ephemeral disk clones and lease state live.
-        #[arg(long, default_value = "/var/tmp/gantry")]
-        data_dir: PathBuf,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Generate a validated starter `gantry.toml` for one or more repositories.
-    Init {
-        /// Repositories in `owner/repo` format.
-        #[arg(required = true)]
-        repos: Vec<String>,
-        /// Host name shown in runner labels and telemetry.
-        #[arg(long, default_value = "local-host")]
-        host_name: String,
-        /// Security trust tier (`trusted` for your own machine, `peer` for a borrowed server).
-        #[arg(long, value_enum, default_value_t = CliTrustTier::Trusted)]
-        trust_tier: CliTrustTier,
-        /// Output config file path.
-        #[arg(short, long, default_value = "gantry.toml")]
-        output: PathBuf,
-        /// Overwrite an existing file.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Validate a `gantry.toml` configuration file.
-    Config {
-        #[command(subcommand)]
-        action: ConfigAction,
-    },
-    /// Preview strict per-VM `nftables` egress isolation rules for `filtered` networking.
-    Firewall {
-        #[command(subcommand)]
-        action: FirewallAction,
-    },
-    /// Inspect, create, renew, or reconcile owner-scoped VM leases.
-    Lease {
-        /// State directory holding durable lease metadata.
-        #[arg(long, default_value = "/var/tmp/gantry")]
-        state_dir: PathBuf,
-        #[command(subcommand)]
-        action: LeaseAction,
-    },
-    /// Run a read-only live probe against GitHub's Runner Scale Set API.
-    ProbeScaleset {
-        /// Target repository (`owner/repo`) or full GitHub URL.
-        target: String,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliTrustTier {
-    Trusted,
-    Peer,
-}
-
-impl From<CliTrustTier> for TrustTier {
-    fn from(value: CliTrustTier) -> Self {
-        match value {
-            CliTrustTier::Trusted => Self::Trusted,
-            CliTrustTier::Peer => Self::UnprivilegedPeer,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliGuestOs {
-    Linux,
-    Windows,
-    Macos,
-}
-
-impl From<CliGuestOs> for GuestOs {
-    fn from(value: CliGuestOs) -> Self {
-        match value {
-            CliGuestOs::Linux => Self::Linux,
-            CliGuestOs::Windows => Self::Windows,
-            CliGuestOs::Macos => Self::MacOs,
-        }
-    }
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigAction {
-    /// Parse and verify configuration invariants.
-    Check {
-        /// Path to `gantry.toml`.
-        #[arg(default_value = "gantry.toml")]
-        path: PathBuf,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum FirewallAction {
-    /// Render the `nftables` ruleset for a single filtered-TAP VM.
-    Preview {
-        #[arg(long, default_value = "job01")]
-        vm_id: String,
-        #[arg(long, default_value = "gantry0")]
-        tap: String,
-        #[arg(long, default_value = "169.254.100.2")]
-        guest_ip: Ipv4Addr,
-        #[arg(long, default_value = "169.254.100.1")]
-        host_ip: Ipv4Addr,
-        #[arg(long)]
-        cache_port: Option<u16>,
-        /// Block all internet egress and DNS, permitting only an optional host cache proxy.
-        #[arg(long)]
-        offline: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum LeaseAction {
-    /// List leases, optionally filtered by logical owner (`run_id`).
-    List {
-        #[arg(long)]
-        owner: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Create or idempotently re-acquire a lease record.
-    Create {
-        #[arg(long)]
-        owner: String,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long, value_enum, default_value_t = CliGuestOs::Linux)]
-        os: CliGuestOs,
-        #[arg(long, default_value_t = 4096)]
-        memory_mib: u32,
-        #[arg(long, default_value_t = 4)]
-        vcpus: u32,
-        #[arg(long, default_value_t = 2700)]
-        ttl_secs: u64,
-        #[arg(long, default_value_t = 600)]
-        idle_secs: u64,
-        #[arg(long)]
-        keep_on_fail_secs: Option<u64>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Mark expired active leases for teardown.
-    Reconcile {
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Serialize)]
-struct DoctorReport {
-    readiness: gantry_vm::HostReadiness,
-    committed_memory_mib: u64,
-    pressure: Option<gantry_policy::HostPressureSample>,
-    fallback_capacity: Option<gantry_policy::CapacityDecision>,
-}
+use crate::args::{Cli, Commands, DaemonAction};
+use crate::format::{diagnose, print, print_json, summarize};
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Commands::Doctor { data_dir, json } => run_doctor(&data_dir, json),
-        Commands::Init {
-            repos,
-            host_name,
-            trust_tier,
-            output,
-            force,
-        } => run_init(&repos, host_name, trust_tier.into(), &output, force),
-        Commands::Config {
-            action: ConfigAction::Check { path, json },
-        } => run_config_check(&path, json),
-        Commands::Firewall {
-            action:
-                FirewallAction::Preview {
-                    vm_id,
-                    tap,
-                    guest_ip,
-                    host_ip,
-                    cache_port,
-                    offline,
-                },
-        } => run_firewall_preview(vm_id, tap, guest_ip, host_ip, cache_port, offline),
-        Commands::Lease { state_dir, action } => run_lease(&state_dir, action),
-        Commands::ProbeScaleset { target, json } => run_probe_scaleset(&target, json).await,
-    }
-}
-
-fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
-    let readiness = probe_host_readiness(data_dir);
-    let committed_memory_mib = LeaseStore::open(data_dir)
-        .and_then(|store| store.total_committed_memory_mib())
-        .unwrap_or(0);
-    let pressure = sample_linux_pressure();
-    let fallback_capacity = pressure.as_ref().map(|sample| {
-        evaluate_capacity(
-            &PolitenessConfig::default(),
-            sample,
-            false,
-            2,
-            4096,
-            committed_memory_mib,
-        )
-    });
-
-    if json {
-        let report = DoctorReport {
-            readiness,
-            committed_memory_mib,
-            pressure,
-            fallback_capacity,
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-
-    println!(
-        "Gantry host readiness ({}/{}) — linux: {}, windows: {}, macos: {}",
-        readiness.os,
-        readiness.arch,
-        yes_no(readiness.ready_for_linux_microvms),
-        yes_no(readiness.ready_for_windows_desktop),
-        yes_no(readiness.ready_for_macos_guests),
-    );
-    for check in &readiness.checks {
-        let badge = if check.ok { "OK  " } else { "MISS" };
-        println!("  [{badge}] {:<18} {}", check.name, check.detail);
-    }
-
-    if let (Some(sample), Some(decision)) = (pressure, fallback_capacity) {
-        println!(
-            "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB committed={} MiB -> {} fallback slot(s) ({})",
-            sample.cpu.some_avg10,
-            sample.io.some_avg10,
-            sample.memory.some_avg10,
-            sample.available_memory_mib,
-            committed_memory_mib,
-            decision.target_slots,
-            decision
-                .hold_reason
-                .map_or("admitted", |reason| match reason {
-                    gantry_policy::HoldReason::Paused => "hold: paused",
-                    gantry_policy::HoldReason::CpuPressure => "hold: cpu_pressure",
-                    gantry_policy::HoldReason::IoPressure => "hold: io_pressure",
-                    gantry_policy::HoldReason::MemoryPressure => "hold: memory_pressure",
-                    gantry_policy::HoldReason::LowMemoryHeadroom => "hold: low_memory_headroom",
-                })
-        );
-    }
-
-    Ok(())
-}
-
-fn run_lease(state_dir: &Path, action: LeaseAction) -> Result<()> {
-    let store = LeaseStore::open(state_dir)?;
-    match action {
-        LeaseAction::List { owner, json } => {
-            let leases = store.list(owner.as_deref())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&leases)?);
-            } else if leases.is_empty() {
-                println!("No leases recorded in {}", state_dir.display());
-            } else {
-                for lease in leases {
-                    println!(
-                        "{}  owner={}  os={:?}  state={:?}  mem={}MiB",
-                        lease.lease_id, lease.owner, lease.os, lease.state, lease.memory_mib
-                    );
-                }
-            }
-        }
-        LeaseAction::Create {
-            owner,
-            key,
-            os,
-            memory_mib,
-            vcpus,
-            ttl_secs,
-            idle_secs,
-            keep_on_fail_secs,
-            json,
-        } => {
-            let guest_os: GuestOs = os.into();
-            let backend = match guest_os {
-                GuestOs::Linux => "cloud-hypervisor",
-                GuestOs::Windows => "qemu-desktop",
-                GuestOs::MacOs => "gantry-vz-helper",
-            };
-            let (lease, created) = store.create_or_get(&CreateLeaseRequest {
-                owner,
-                idempotency_key: key,
-                os: guest_os,
-                backend: backend.to_owned(),
-                memory_mib,
-                vcpus,
-                ttl_secs,
-                idle_timeout_secs: idle_secs,
-                keep_on_fail_secs,
-                now_epoch_s: now_epoch_secs(),
-            })?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "created": created,
-                        "lease": lease,
-                    }))?
-                );
-            } else {
-                println!(
-                    "{} lease {} (owner={}, os={:?}, backend={})",
-                    if created { "Created" } else { "Reused" },
-                    lease.lease_id,
-                    lease.owner,
-                    lease.os,
-                    lease.backend
-                );
-            }
-        }
-        LeaseAction::Reconcile { json } => {
-            let expired = store.mark_expired_for_reconciliation(now_epoch_secs())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&expired)?);
-            } else {
-                println!("Marked {} expired lease(s) for teardown", expired.len());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn run_init(
-    repos: &[String],
-    host_name: String,
-    trust_tier: TrustTier,
-    output: &Path,
-    force: bool,
-) -> Result<()> {
-    if output.exists() && !force {
-        bail!(
-            "{} already exists (pass --force to overwrite)",
-            output.display()
-        );
-    }
-    let config = GantryConfig::starter(host_name, trust_tier, repos)?;
-    let rendered = config.to_toml_string()?;
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
-    }
-    fs::write(output, rendered).with_context(|| format!("writing {}", output.display()))?;
-    println!("Wrote {}", output.display());
-    Ok(())
-}
-
-fn run_config_check(path: &Path, json: bool) -> Result<()> {
-    let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let cfg = GantryConfig::from_toml_str(&raw)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&cfg)?);
-    } else {
-        println!(
-            "Valid config: host={} admission={:?} trust_tier={:?} slots={} ({} vCPU, {} MiB/slot) repos={}",
-            cfg.host.name,
-            cfg.host.admission_mode,
-            cfg.host.trust_tier,
-            cfg.host.max_slots,
-            cfg.host.vcpus_per_slot,
-            cfg.host.memory_mib_per_slot,
-            cfg.repositories.len()
-        );
-    }
-    Ok(())
-}
-
-fn run_firewall_preview(
-    vm_id: String,
-    tap_device: String,
-    guest_ip: Ipv4Addr,
-    host_ip: Ipv4Addr,
-    cache_proxy_port: Option<u16>,
-    offline: bool,
-) -> Result<()> {
-    let policy = if offline {
-        EgressPolicy::CacheProxyOnly
-    } else {
-        EgressPolicy::PublicInternetOnly
+async fn main() -> ExitCode {
+    let json = wants_json(env::args_os());
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return explain(&err, json),
     };
-    let ruleset = render_nftables_ruleset(&FirewallSpec {
-        vm_id,
-        tap_device,
-        guest_ip,
-        host_ip,
-        cache_proxy_port,
-        allow_host_dns: !offline,
-        policy,
-    })?;
-    print!("{ruleset}");
-    Ok(())
-}
-
-async fn run_probe_scaleset(target: &str, json: bool) -> Result<()> {
-    let token = env::var("GH_TOKEN")
-        .or_else(|_| env::var("GITHUB_TOKEN"))
-        .context("set GH_TOKEN or GITHUB_TOKEN (with repo / Administration: write scope)")?;
-
-    let config_url = if target.contains("://") {
-        GitHubConfigUrl::parse(target)?
-    } else {
-        GitHubConfigUrl::from_repo_slug(target)?
-    };
-
-    let client = ScaleSetClient::new(config_url, ScaleSetAuth::PersonalAccessToken(token))?;
-    let probe = client.probe_connectivity().await?;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&probe)?);
-    } else {
-        println!("Target:                {}", probe.target);
-        println!("Actions service host:  {}", probe.actions_service_host);
-        println!(
-            "Default runner group:  {}",
-            probe
-                .default_runner_group_id
-                .map_or_else(|| "none".to_owned(), |id| id.to_string())
-        );
-        println!("Runner groups visible: {}", probe.runner_groups.len());
-        println!("Existing scale sets:   {}", probe.scale_sets.len());
+    match run(cli.command).await {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => report(&err, json),
     }
-    Ok(())
 }
 
-const fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
+/// Whether `--json` was given, also if the rest of the command line is invalid. What follows `--`
+/// belongs to the guest.
+fn wants_json(args: impl Iterator<Item = OsString>) -> bool {
+    args.take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json")
+}
+
+async fn run(command: Commands) -> Result<u8, DaemonError> {
+    let (connection, request) = match command {
+        Commands::Host(command) => return legacy::run(command).await.map(|()| 0),
+        Commands::Daemon { action } => match action {
+            DaemonAction::Serve(args) => return daemon::serve(args).await.map(|()| 0),
+            DaemonAction::Ping(connection) => (connection, DaemonRequest::Ping),
+            DaemonAction::Reconcile(connection) => (connection, DaemonRequest::Reconcile),
+            DaemonAction::Stop(connection) => (connection, DaemonRequest::Shutdown),
+        },
+        Commands::Lease(command) => command.into_request()?,
+    };
+    let response = daemon::call(&connection.target, &request).await?;
+    format::respond(&request, response, connection.json)
+}
+
+/// Prints help, the version, or what is wrong with the command line.
+fn explain(err: &clap::Error, json: bool) -> ExitCode {
+    let shown = err.print();
+    if !err.use_stderr() {
+        return shown.map_or_else(|err| report(&err.into(), json), |()| ExitCode::SUCCESS);
+    }
+    if json {
+        let text = err.render().to_string();
+        let err = DaemonError::new(GantryExitCode::Usage, text.trim());
+        let _ = print_json(&err);
+    }
+    ExitCode::from(GantryExitCode::Usage as u8)
+}
+
+fn report(err: &DaemonError, json: bool) -> ExitCode {
+    diagnose(err);
+    let printed = match &err.receipt {
+        Some(receipt) if json => print_json(receipt),
+        Some(receipt) => print(&summarize(receipt)),
+        None if json => print_json(err),
+        None => Ok(()),
+    };
+    if let Err(err) = printed {
+        diagnose(err);
+    }
+    ExitCode::from(err.exit_code as u8)
 }

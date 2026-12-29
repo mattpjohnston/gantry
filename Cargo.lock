@@ -514,6 +514,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gantry-daemon",
+ "gantry-guest-agent",
+ "gantry-guest-protocol",
  "gantry-policy",
  "gantry-scaleset",
  "gantry-vm",

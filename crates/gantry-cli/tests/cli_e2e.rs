@@ -1,5 +1,8 @@
 use std::error::Error;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
+use std::thread;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -128,5 +131,354 @@ fn lease_create_idempotent_and_list_json_roundtrip() -> TestResult {
     assert!(list_out.status.success());
     let listed: serde_json::Value = serde_json::from_slice(&list_out.stdout)?;
     assert_eq!(listed.as_array().map(Vec::len), Some(1));
+    Ok(())
+}
+
+/// Runs a command that must fail, and returns the error that it prints to stdout as JSON.
+fn failure(
+    args: &[&str],
+    dir: &std::path::Path,
+    code: i32,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let out = Command::new(gantry_bin())
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()?;
+    assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+    assert!(!out.stderr.is_empty(), "{args:?}");
+    if !args.contains(&"--json") {
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+#[test]
+fn host_commands_tell_usage_errors_from_host_failures() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    std::fs::write(dir.join("gantry.toml"), "host = 1")?;
+    std::fs::write(dir.join("file"), "")?;
+    for args in [
+        &["config", "check", "--json"][..],
+        &["config", "check", "missing.toml", "--json"],
+        &["probe-scaleset", "a/b", "--json"],
+        &[
+            "lease",
+            "--state-dir",
+            "s",
+            "create",
+            "--owner",
+            "",
+            "--json",
+        ],
+        &["doctor", "--json", "--no-such-flag"],
+        &["init", "a/b"],
+        &["init", "not-a-repo", "--output", "new.toml"],
+        &["firewall", "preview", "--vm-id", "a b"],
+        &["no-such-command"],
+        &[],
+    ] {
+        let err = failure(args, dir, 2)?;
+        assert!(err.is_null() || err["outcome_kind"] == "usage", "{err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("gantry.toml"))?,
+        "host = 1"
+    );
+
+    let err = failure(&["lease", "--state-dir", "file", "list", "--json"], dir, 70)?;
+    assert_eq!(err["outcome_kind"], "infra_failed");
+    failure(&["init", "a/b", "--output", "file/x.toml"], dir, 70)?;
+    Ok(())
+}
+
+/// Runs a probe that must fail, with and without `--json`, and returns what it printed to stderr.
+/// No output may contain a canary.
+fn failed_probe(target: &str, code: i32) -> Result<String, Box<dyn Error>> {
+    let mut shown = String::new();
+    for options in [&["--json"][..], &[]] {
+        let out = Command::new(gantry_bin())
+            .args(["probe-scaleset", target])
+            .args(options)
+            .env("GH_TOKEN", "dummy")
+            .output()?;
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout)?,
+            String::from_utf8(out.stderr)?,
+        );
+        assert_eq!(out.status.code(), Some(code), "{target}: {stderr}");
+        assert!(!stdout.contains("CANARY"), "{target}: {stdout}");
+        assert!(!stderr.contains("CANARY"), "{target}: {stderr}");
+        if options.is_empty() {
+            assert!(stdout.is_empty(), "{target}: {stdout}");
+        } else {
+            let err: serde_json::Value = serde_json::from_str(&stdout)?;
+            let kind = if code == 2 { "usage" } else { "infra_failed" };
+            assert_eq!(err["outcome_kind"], kind, "{err}");
+        }
+        shown.push_str(&stderr);
+    }
+    Ok(shown)
+}
+
+#[test]
+fn probe_scaleset_refuses_targets_that_can_hold_secrets() -> TestResult {
+    for target in [
+        "https://user:CANARY@github.com/a/b/c",
+        "https://user:CANARY@github.com/a/b",
+        "https://github.com/a/b/c?key=CANARY",
+        "https://github.com/a/b/c#CANARY",
+        "https://github.com/a/b/c?x=` ') CANARY",
+        "HTTP://127.0.0.1:1/bad/b?key=val)QUERY_CANARY",
+        "a/b?key=CANARY",
+    ] {
+        let stderr = failed_probe(target, 2)?;
+        assert!(stderr.contains("without credentials"), "{target}: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_scaleset_errors_name_a_target_without_secrets() -> TestResult {
+    let stderr = failed_probe("https://github.com/a/b/c", 2)?;
+    assert!(stderr.contains("`https://github.com/a/b/c`"), "{stderr}");
+    // Nothing listens at this port.
+    let stderr = failed_probe("http://127.0.0.1:1/a/b", 70)?;
+    assert!(stderr.contains("127.0.0.1"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn probe_scaleset_refuses_a_secret_target_before_it_connects() -> TestResult {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let address = server.local_addr()?;
+    failed_probe(
+        &format!("http://user:PASS_CANARY@{address}/owner/repo?k=Q_CANARY#F_CANARY"),
+        2,
+    )?;
+    // A connection would wait here, even if its client is gone.
+    let accepted = server.accept().map_err(|err| err.kind());
+    assert!(
+        matches!(accepted, Err(io::ErrorKind::WouldBlock)),
+        "{accepted:?}"
+    );
+    Ok(())
+}
+
+/// Answers every request with the given HTTP status line and body, until the test process ends.
+fn respond_with(server: TcpListener, status_line: &'static str, body: String) {
+    thread::spawn(move || -> io::Result<()> {
+        loop {
+            let (mut stream, _) = server.accept()?;
+            let mut lines = BufReader::new(stream.try_clone()?).lines();
+            while lines
+                .next()
+                .transpose()?
+                .is_some_and(|line| !line.is_empty())
+            {}
+            write!(
+                stream,
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+    });
+}
+
+#[test]
+fn probe_scaleset_omits_untrusted_http_error_bodies() -> TestResult {
+    for body in [
+        "HTTP://user:PASS_CANARY@127.0.0.1/bad?key=val)QUERY_CANARY#FRAG_CANARY".to_owned(),
+        r#"{"url":"http:\/\/user:PASS_CANARY@host\/p?k=QUERY_CANARY"}"#.to_owned(),
+        // "a" * 485 (485) + "http://user:" (12) = 497; "CANARY" sits at 497..503 (< 512), while
+        // "@host" sits at byte 520 (> 512) and gets truncated off by gantry-scaleset.
+        format!(
+            "{}http://user:CANARY_TRUNCATED_SECRET@host/p?k=Q",
+            "a".repeat(485)
+        ),
+        "http://c.example/https://user:CANARY@CANARY@d.example/@scope/z done".to_owned(),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let target = format!("http://{}/owner/repo", server.local_addr()?);
+        respond_with(server, "400 Bad Request", body);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(stderr.contains("HTTP 400"), "{stderr}");
+        assert!(stderr.contains("127.0.0.1"), "{stderr}");
+        assert!(stderr.contains("response body omitted"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_scaleset_omits_raw_decode_payloads() -> TestResult {
+    for body in [
+        r#""CANARY_INVALID_TYPE""#.to_owned(),
+        r#"{"token":"CANARY_EOF""#.to_owned(),
+        r#"{"token":"CANARY_SYNTAX" bogus}"#.to_owned(),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let target = format!("http://{}/owner/repo", server.local_addr()?);
+        respond_with(server, "200 OK", body);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(stderr.contains("failed to decode JSON"), "{stderr}");
+        assert!(stderr.contains("127.0.0.1"), "{stderr}");
+        assert!(stderr.contains("line 1"), "{stderr}");
+        assert!(stderr.contains("response body omitted"), "{stderr}");
+    }
+    Ok(())
+}
+
+/// Runs the `probe_connectivity` handshake on loopback, returning `service_url` as the Actions
+/// service URL, and applying `final_reply` to `_apis/runtime/runnergroups`.
+fn serve_nested_service(
+    server: TcpListener,
+    service_url: String,
+    final_reply: Option<(&'static str, &'static str)>,
+) {
+    thread::spawn(move || -> io::Result<()> {
+        loop {
+            let (mut stream, _) = server.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line)? == 0 {
+                continue;
+            }
+            let mut content_length = 0usize;
+            let mut header = String::new();
+            while reader.read_line(&mut header)? > 0 {
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+                header.clear();
+            }
+            if content_length > 0 {
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body)?;
+            }
+
+            let (status, body) = if request_line.contains("/actions/runners/registration-token") {
+                ("200 OK", r#"{"token":"reg-tok"}"#.to_owned())
+            } else if request_line.contains("/actions/runner-registration") {
+                (
+                    "200 OK",
+                    format!(r#"{{"url":"{service_url}","token":"admin-tok"}}"#),
+                )
+            } else if let Some((status, body)) = final_reply {
+                (status, body.to_owned())
+            } else {
+                drop(reader);
+                drop(stream);
+                continue;
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+    });
+}
+
+#[test]
+fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
+    for (reply, expected_phrase) in [
+        (Some(("400 Bad Request", "BODY_CANARY")), "HTTP 400"),
+        (
+            Some(("200 OK", r#""DECODE_CANARY""#)),
+            "failed to decode JSON",
+        ),
+        (None, "HTTP request to"),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let addr = server.local_addr()?.to_string();
+        let target = format!("http://{addr}/owner/repo");
+        let service_url = format!("http://{addr}/https://user:PASS_CANARY@d.example/actions");
+        serve_nested_service(server, service_url, reply);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(stderr.contains(expected_phrase), "{stderr}");
+        assert!(stderr.contains(&addr), "{stderr}");
+        assert!(!stderr.contains("d.example"), "{stderr}");
+        if matches!(reply, Some(("400 Bad Request" | "200 OK", _))) {
+            assert!(stderr.contains("response body omitted"), "{stderr}");
+        }
+        if matches!(reply, Some(("200 OK", _))) {
+            assert!(stderr.contains("line 1"), "{stderr}");
+        }
+    }
+
+    for invalid_url in [
+        "urn:PATH_CANARY/https://user:PASS_CANARY@d.example/actions",
+        "http://bad..invalid/actions",
+        "https://-bad.invalid:8443/actions",
+        "http://127.0.0.1:0/actions",
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let addr = server.local_addr()?.to_string();
+        let target = format!("http://{addr}/owner/repo");
+        serve_nested_service(server, invalid_url.to_owned(), None);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(
+            stderr.contains("HTTP request to <redacted-endpoint> failed"),
+            "{invalid_url}: {stderr}"
+        );
+        for forbidden in ["d.example", "urn:", "bad..invalid", "-bad.invalid", ":0"] {
+            assert!(!stderr.contains(forbidden), "{invalid_url}: {stderr}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_closed_stdout_is_an_error_and_not_a_panic() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let gantry = |line: &str| {
+        let mut command = Command::new(gantry_bin());
+        command.args(line.split(' ')).current_dir(tmp.path());
+        command
+    };
+    assert!(gantry("init a/b").output()?.status.success());
+    for line in [
+        "doctor --json",
+        "doctor",
+        "config check --json",
+        "config check",
+        "firewall preview",
+        "lease --state-dir s list --json",
+        "lease --state-dir s list",
+        "lease --state-dir s create --owner o --json",
+        "lease --state-dir s create --owner o",
+        "lease --state-dir s list",
+        "lease --state-dir s reconcile --json",
+        "lease --state-dir s reconcile",
+        "init a/b --force",
+    ] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let out = gantry(line).stdout(writer).output()?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(70), "{line}: {stderr}");
+        assert!(stderr.contains("Broken pipe"), "{line}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{line}: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn help_and_version_exit_0() -> TestResult {
+    for args in [&["--help"][..], &["--version"], &["exec", "--help"]] {
+        let out = Command::new(gantry_bin()).args(args).output()?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(out.stderr.is_empty() && !out.stdout.is_empty(), "{args:?}");
+    }
     Ok(())
 }
