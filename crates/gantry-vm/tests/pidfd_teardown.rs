@@ -18,7 +18,7 @@ use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
     GuestWorkload, LaunchMode, NetworkSpec, PidCheck, QemuDesktopBackend, TerminateOutcome,
     VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_pid, parse_proc_stat_start_ticks,
-    read_linux_pid_start_ticks, terminate_verified_pid,
+    read_linux_pid_start_ticks, remove_kept_subdir_if_vacant, terminate_verified_pid,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -104,6 +104,45 @@ fn backends() -> [Box<dyn VmBackend>; 2] {
         Box::new(CloudHypervisorBackend::default()),
         Box::new(QemuDesktopBackend::default()),
     ]
+}
+
+#[tokio::test]
+async fn kept_files_are_deleted_only_from_a_vacant_runtime_directory() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("runtime");
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    assert!(!dir.exists());
+
+    let kept = dir.join("kept/tpm");
+    fs::create_dir_all(&kept)?;
+    fs::write(kept.join("state"), "old")?;
+    fs::write(dir.join("rootfs.raw"), "disk of another VM")?;
+    fs::write(dir.join(".instance.json"), "{}")?;
+    fs::write(tmp.path().join("outside"), "")?;
+    for name in [
+        "",
+        ".",
+        "..",
+        ".instance.json",
+        "../outside",
+        "kept/tpm",
+        "a\\b",
+        "a..b",
+        "/etc",
+    ] {
+        let removed = remove_kept_subdir_if_vacant(&dir, name).await;
+        assert!(matches!(removed, Err(VmError::InvalidSpec(_))), "{name:?}");
+    }
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    assert!(kept.join("state").exists(), "another VM owns the directory");
+
+    fs::remove_file(dir.join(".instance.json"))?;
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    assert!(!dir.join("kept").exists());
+    assert!(dir.join("rootfs.raw").exists() && dir.join(".runtime.lock").exists());
+    // Repeating it changes nothing.
+    remove_kept_subdir_if_vacant(&dir, "kept").await?;
+    Ok(())
 }
 
 #[tokio::test]

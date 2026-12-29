@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use gantry_vm::{BootSpec, GuestOs, VmError};
@@ -57,8 +58,69 @@ fn invalid(name: &str, problem: impl std::fmt::Display) -> VmError {
     VmError::InvalidSpec(format!("template `{name}`: {problem}"))
 }
 
+/// The `sha256` key of a path in the template, or `None` if it could lead out of it.
+fn digest_key(relative: &Path) -> Option<String> {
+    let parts: Option<Vec<&str>> = relative
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    parts
+        .filter(|parts| !parts.is_empty())
+        .map(|parts| parts.join("/"))
+}
+
+/// Lists the files below `dir`, whose own key is `key`. Fails if there is anything else.
+fn files_below(dir: &Path, key: &str, files: &mut Vec<String>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let (entry, name) = entry.map(|entry| (entry.path(), entry.file_name()))?;
+        let key = format!("{key}/{}", name.to_string_lossy());
+        let kind = fs::symlink_metadata(&entry)?.file_type();
+        if kind.is_dir() {
+            files_below(&entry, &key, files)?;
+        } else if kind.is_file() {
+            files.push(key);
+        } else {
+            return Err(io::Error::other(format!("{key} is not a regular file")));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a path of the manifest: a file with a digest, or if `is_dir` a directory in which every
+/// file has one.
+fn resolve(
+    root: &Path,
+    digests: &BTreeMap<String, String>,
+    relative: &Path,
+    is_dir: bool,
+) -> Result<PathBuf, String> {
+    let shown = relative.display();
+    let key = digest_key(relative).ok_or_else(|| format!("{shown} is outside the template"))?;
+    let path = fs::canonicalize(root.join(&key)).map_err(|err| format!("{shown}: {err}"))?;
+    if path == root || !path.starts_with(root) {
+        return Err(format!("{shown} is outside the template"));
+    }
+    let mut files = Vec::new();
+    if is_dir {
+        files_below(&path, &key, &mut files).map_err(|err| format!("{shown}: {err}"))?;
+    } else if path.is_file() {
+        files.push(key);
+    }
+    if files.is_empty() {
+        return Err(format!("{shown} has no files"));
+    }
+    match files.iter().find(|file| !digests.contains_key(*file)) {
+        Some(file) => Err(format!("{file} has no SHA-256 digest")),
+        None => Ok(path),
+    }
+}
+
 /// Loads `<templates_dir>/<name>/manifest.json`. Fails if a boot file has no digest or lies outside
-/// the template directory, directly or through a symlink.
+/// the template directory, directly or through a symlink. The template directory and its manifest must
+/// not be symlinks themselves.
 pub fn load_template(
     templates_dir: &Path,
     name: &str,
@@ -69,11 +131,20 @@ pub fn load_template(
             "invalid template name {name:?}"
         )));
     }
-    let root = fs::canonicalize(templates_dir.join(name)).map_err(|err| invalid(name, err))?;
-    let raw = fs::read(root.join("manifest.json"))
-        .map_err(|err| invalid(name, format!("manifest.json: {err}")))?;
-    let manifest: Manifest = serde_json::from_slice(&raw)
-        .map_err(|err| invalid(name, format!("manifest.json: {err}")))?;
+    let dir = templates_dir.join(name);
+    let meta = fs::symlink_metadata(&dir).map_err(|err| invalid(name, err))?;
+    if !meta.is_dir() {
+        return Err(invalid(name, "it is not a directory"));
+    }
+    let root = fs::canonicalize(dir).map_err(|err| invalid(name, err))?;
+    let manifest_path = root.join("manifest.json");
+    let in_manifest = |err: &dyn std::fmt::Display| invalid(name, format!("manifest.json: {err}"));
+    let meta = fs::symlink_metadata(&manifest_path).map_err(|err| in_manifest(&err))?;
+    if !meta.is_file() {
+        return Err(in_manifest(&"it is not a regular file"));
+    }
+    let raw = fs::read(manifest_path).map_err(|err| in_manifest(&err))?;
+    let manifest: Manifest = serde_json::from_slice(&raw).map_err(|err| in_manifest(&err))?;
     if manifest.schema != SCHEMA_V1 {
         return Err(invalid(name, format!("schema must be `{SCHEMA_V1}`")));
     }
@@ -84,25 +155,11 @@ pub fn load_template(
     {
         return Err(invalid(name, format!("bad SHA-256 digest for `{path}`")));
     }
-    let resolve = |relative: PathBuf| {
-        let confined = relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
-        let path = fs::canonicalize(root.join(&relative))
-            .map_err(|err| invalid(name, format!("{}: {err}", relative.display())))?;
-        if !confined || path == root || !path.starts_with(&root) {
-            let problem = format!("{} is outside the template", relative.display());
-            return Err(invalid(name, problem));
-        }
-        // A directory is covered by the digests of the files in it.
-        if !digests
-            .keys()
-            .any(|key| Path::new(key).starts_with(&relative))
-        {
-            let problem = format!("{} has no SHA-256 digest", relative.display());
-            return Err(invalid(name, problem));
-        }
-        Ok(path)
+    let file = |relative: PathBuf| {
+        resolve(&root, digests, &relative, false).map_err(|problem| invalid(name, problem))
+    };
+    let dir = |relative: PathBuf| {
+        resolve(&root, digests, &relative, true).map_err(|problem| invalid(name, problem))
     };
     let boot = match manifest.boot {
         ManifestBoot::LinuxDirect {
@@ -111,9 +168,9 @@ pub fn load_template(
             base_rootfs_path,
             extra_cmdline,
         } => BootSpec::LinuxDirect {
-            kernel_path: resolve(kernel_path)?,
-            initramfs_path: initramfs_path.map(resolve).transpose()?,
-            base_rootfs_path: resolve(base_rootfs_path)?,
+            kernel_path: file(kernel_path)?,
+            initramfs_path: initramfs_path.map(file).transpose()?,
+            base_rootfs_path: file(base_rootfs_path)?,
             extra_cmdline,
         },
         ManifestBoot::QemuUefi {
@@ -122,10 +179,10 @@ pub fn load_template(
             base_tpm_dir,
             secure_boot,
         } => BootSpec::QemuUefi {
-            base_disk_path: resolve(base_disk_path)?,
+            base_disk_path: file(base_disk_path)?,
             ovmf_code_path: ovmf_code_path.to_owned(),
-            base_nvram_path: resolve(base_nvram_path)?,
-            base_tpm_dir: base_tpm_dir.map(resolve).transpose()?,
+            base_nvram_path: file(base_nvram_path)?,
+            base_tpm_dir: base_tpm_dir.map(dir).transpose()?,
             secure_boot,
             hyperv_enlightenments: manifest.os == GuestOs::Windows,
         },

@@ -19,7 +19,7 @@ use gantry_guest_agent::session_broker::{
 use gantry_guest_agent::{AgentServer, ShutdownHook};
 use gantry_guest_protocol::{
     AgentRequest, AgentResponse, AsyncIo, DesktopState, DuplexTransport, GuestTransport,
-    ProtocolError,
+    ProtocolError, ProtocolErrorCode,
 };
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
@@ -30,6 +30,7 @@ use gantry_vm::{
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
@@ -51,6 +52,10 @@ pub(crate) struct FakeBackend {
     pub(crate) refuse: Mutex<Option<i32>>,
     pub(crate) fail_destroy: AtomicBool,
     pub(crate) destroys: AtomicUsize,
+    /// The handle of the latest `destroy`.
+    pub(crate) destroyed: Mutex<Option<VmHandle>>,
+    /// `boot` succeeds, but the leases in this state directory cannot be read or saved any more.
+    pub(crate) lose_ledger: Mutex<Option<PathBuf>>,
     pub(crate) no_display: AtomicBool,
 }
 
@@ -80,7 +85,7 @@ impl VmBackend for FakeBackend {
         })?;
         Ok(VmHandle {
             vm_id: spec.vm_id.clone(),
-            instance_id: None,
+            instance_id: Some(format!("instance of {}", spec.vm_id)),
             backend: self.name().to_owned(),
             os: spec.os,
             runtime_dir: spec.runtime_dir.clone(),
@@ -119,7 +124,13 @@ impl VmBackend for FakeBackend {
             AdmissionWrapper::Cede { .. } => (LaunchMode::Cede, Some(JOB.to_owned())),
         };
         lock(&self.children).insert(handle.vm_id.clone(), child);
-        Ok(())
+        let ledger = lock(&self.lose_ledger).take();
+        ledger
+            .map_or(Ok(()), |state_dir| lose_ledger(&state_dir))
+            .map_err(|source| VmError::Io {
+                op: "lose ledger",
+                source,
+            })
     }
 
     async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
@@ -151,6 +162,7 @@ impl VmBackend for FakeBackend {
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
         self.destroys.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.destroyed) = Some(handle.clone());
         if self.fail_destroy.load(Ordering::Relaxed) {
             return Err(VmError::ControlProtocol("VMM did not stop".to_owned()));
         }
@@ -180,7 +192,8 @@ impl ShutdownHook for IgnoreShutdown {
     }
 }
 
-/// A desktop that is ready and shows one PNG larger than a stream window.
+/// A desktop that is ready and shows one PNG larger than a stream window. Launching a program fails
+/// and repeats its secrets, with an error reply if the program is `refuse`.
 struct ReadyDesktop;
 
 #[async_trait]
@@ -189,7 +202,31 @@ impl Desktop for ReadyDesktop {
         DesktopState::DesktopReady
     }
 
-    async fn handle(&self, _: AgentRequest) -> DesktopReply {
+    async fn handle(&self, request: AgentRequest) -> DesktopReply {
+        if let AgentRequest::GuiLaunch {
+            argv, secret_env, ..
+        } = request
+        {
+            let secrets: Vec<String> = secret_env.0.into_values().collect();
+            let detail = format!("cannot start with {}", secrets.join(","));
+            let body = if argv == ["refuse"] {
+                AgentResponse::ErrorReply {
+                    code: ProtocolErrorCode::Internal,
+                    message: detail,
+                }
+            } else {
+                AgentResponse::GuiLaunchReply {
+                    pid: None,
+                    launched: false,
+                    desktop_state: DesktopState::DesktopReady,
+                    detail: Some(detail),
+                }
+            };
+            return DesktopReply {
+                body,
+                png: Vec::new(),
+            };
+        }
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.resize(100_000, 7);
         DesktopReply {
@@ -213,6 +250,8 @@ pub(crate) struct FakeGuest {
     pub(crate) connections: AtomicUsize,
     /// The agent does not answer, as if the guest had not booted.
     pub(crate) offline: AtomicBool,
+    /// Holds back data for the guest that has this text for this long. Every message has the text "".
+    pub(crate) stall: Arc<Mutex<Option<(&'static str, Duration)>>>,
 }
 
 impl FakeGuest {
@@ -240,6 +279,10 @@ impl FakeGuest {
         }
     }
 
+    pub(crate) fn stall(&self, text: &'static str, time: Duration) {
+        *lock(&self.stall) = Some((text, time));
+    }
+
     /// Cuts every connection, as if the guest had crashed.
     pub(crate) fn crash(&self) {
         self.offline.store(true, Ordering::Relaxed);
@@ -256,17 +299,49 @@ impl GuestConnector for FakeGuest {
             return Err(ProtocolError::Disconnected);
         }
         self.connections.fetch_add(1, Ordering::Relaxed);
-        let (transport, guest) = DuplexTransport::pair(64 * 1024);
+        let (transport, host_side) = DuplexTransport::pair(64 * 1024);
+        let (guest_side, guest) = tokio::io::duplex(64 * 1024);
+        let bridge = bridge(host_side, guest_side, Arc::clone(&self.stall));
         let mut server = AgentServer::new(IgnoreShutdown);
         if let Some(broker) = &self.broker {
             server = server.with_desktop(broker.clone());
         }
         let session = tokio::spawn(async move {
-            let _ = server.serve(guest).await;
+            let _ = tokio::join!(server.serve(guest), bridge);
         });
         lock(&self.sessions).push(session);
         transport.connect().await
     }
+}
+
+/// Copies bytes between the daemon and the guest agent, as slowly as `FakeGuest::stall` says.
+async fn bridge(
+    host: DuplexStream,
+    guest: DuplexStream,
+    stall: Arc<Mutex<Option<(&'static str, Duration)>>>,
+) {
+    let (mut from_host, mut to_host) = tokio::io::split(host);
+    let (mut from_guest, mut to_guest) = tokio::io::split(guest);
+    let requests = async {
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(len @ 1..) = from_host.read(&mut buffer).await {
+            let stall = *lock(&stall);
+            if let Some((text, time)) = stall
+                && String::from_utf8_lossy(&buffer[..len]).contains(text)
+            {
+                tokio::time::sleep(time).await;
+            }
+            if to_guest.write_all(&buffer[..len]).await.is_err() {
+                break;
+            }
+        }
+        let _ = to_guest.shutdown().await;
+    };
+    let replies = async {
+        let _ = tokio::io::copy(&mut from_guest, &mut to_host).await;
+        let _ = to_host.shutdown().await;
+    };
+    tokio::join!(requests, replies);
 }
 
 /// A daemon with its own state directory, serving on a real socket.
@@ -410,6 +485,17 @@ impl Host {
         Ok(store.get(lease_id)?.ok_or("lease not found")?)
     }
 
+    /// Changes a lease on disk behind the back of the daemon.
+    pub(crate) fn edit(
+        &self,
+        lease_id: &str,
+        change: impl FnOnce(&mut LeaseRecord),
+    ) -> TestResult<LeaseRecord> {
+        let mut lease = self.stored(lease_id)?;
+        change(&mut lease);
+        Ok(LeaseStore::open(&self.config.state_dir)?.save(&lease)?)
+    }
+
     pub(crate) fn only_lease(&self) -> TestResult<LeaseRecord> {
         let leases = LeaseStore::open(&self.config.state_dir)?.list(None)?;
         assert_eq!(leases.len(), 1, "{leases:?}");
@@ -431,6 +517,33 @@ impl Host {
 }
 
 pub(crate) use gantry_daemon::ExecResult;
+
+/// Makes every read and write of a lease fail until `restore_ledger`.
+pub(crate) fn lose_ledger(state_dir: &Path) -> io::Result<()> {
+    fs::rename(state_dir.join("leases"), state_dir.join("leases.away"))
+}
+
+pub(crate) fn restore_ledger(state_dir: &Path) -> io::Result<()> {
+    fs::rename(state_dir.join("leases.away"), state_dir.join("leases"))
+}
+
+pub(crate) const NO_FILES: [&str; 0] = [];
+
+/// What is left in the runtime directory of a lease, apart from the lock file, which stays.
+pub(crate) fn runtime_files(lease: &LeaseRecord) -> TestResult<Vec<String>> {
+    let mut names = Vec::new();
+    match fs::read_dir(&lease.runtime_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        entries => {
+            for entry in entries? {
+                names.push(entry?.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    names.retain(|name| name != ".runtime.lock");
+    names.sort();
+    Ok(names)
+}
 
 pub(crate) fn boot() -> Value {
     json!({"kind": "linux-direct", "kernel_path": "/k", "initramfs_path": null,

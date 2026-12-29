@@ -12,18 +12,19 @@ use gantry_guest_protocol::{
 };
 use gantry_policy::{AdmissionMode, PolitenessConfig, evaluate_capacity, sample_linux_pressure};
 use gantry_vm::{
-    AdmissionWrapper, BootSpec, CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestWorkload,
-    LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec, VmBackend, VmError,
-    VmHandle, VmRuntimeState, VmSpec, check_owner_permission, now_epoch_secs, remove_dir_if_exists,
+    AdmissionWrapper, BootSpec, CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs,
+    GuestWorkload, LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec,
+    VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_owner_permission, now_epoch_secs,
+    remove_dir_if_exists, remove_kept_subdir_if_vacant,
 };
-use serde::Deserialize;
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
-use crate::cede_pause::PauseProbe;
+use crate::cede_pause::{CedePauseStatus, PauseProbe};
 use crate::guest::{self, GuestConnector};
 use crate::protocol::DaemonError;
+use crate::run::FinishedRun;
 use crate::server::private_dir;
 use crate::templates::load_template;
 
@@ -35,6 +36,8 @@ const CEDE_DEFERRED: i32 = 75;
 const POWER_OFF_GRACE: Duration = Duration::from_secs(10);
 /// How long a guest that was ready before may take to answer a new connection.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Directory below the runtime directory that holds the disk of a failed VM.
+const KEPT_DIR: &str = "kept";
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -52,6 +55,8 @@ pub struct DaemonConfig {
     pub ready_timeout: Duration,
     /// Guest directory for `workspace_in` and `workspace_out`. The default depends on the OS.
     pub guest_workspace: Option<String>,
+    /// How long a TCP forward stays open without data once the caller has finished sending.
+    pub half_closed_timeout: Duration,
 }
 
 impl DaemonConfig {
@@ -68,6 +73,7 @@ impl DaemonConfig {
             max_slots: 4,
             ready_timeout: Duration::from_secs(300),
             guest_workspace: None,
+            half_closed_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -88,6 +94,10 @@ impl Latch {
         self.0.send_replace(true);
     }
 
+    fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
     pub(crate) async fn wait(&self) {
         let _ = self.0.subscribe().wait_for(|set| *set).await;
     }
@@ -102,8 +112,10 @@ pub(crate) struct Vm {
     /// connection that launched them.
     pub client: Option<GuestClient>,
     pub desktop: Option<DesktopState>,
-    /// Pause time already credited to the idle timer.
-    pause_seen_ms: u64,
+    /// Set by the run that created the lease once it is over, for identical requests that wait.
+    pub finished: Option<FinishedRun>,
+    /// The disk is to be kept. The lease says so too, unless it could not be saved.
+    retain: bool,
 }
 
 #[derive(Default)]
@@ -131,7 +143,32 @@ pub(crate) struct Reservation {
     pub held: Held,
     pub created: bool,
     pub boot: BootSpec,
-    pub image_digest: Option<String>,
+}
+
+/// What a new lease records about its VM, and what a request must match to reuse one.
+#[derive(PartialEq, Eq)]
+struct VmConfig {
+    os: GuestOs,
+    memory_mib: u32,
+    vcpus: u32,
+    backend: String,
+    image_digest: Option<String>,
+    egress_mode: Option<String>,
+    fingerprint: Option<String>,
+}
+
+impl VmConfig {
+    fn of(lease: &LeaseRecord) -> Self {
+        Self {
+            os: lease.os,
+            memory_mib: lease.memory_mib,
+            vcpus: lease.vcpus,
+            backend: lease.backend.clone(),
+            image_digest: lease.image_digest.clone(),
+            egress_mode: lease.egress_mode.clone(),
+            fingerprint: lease.config_fingerprint.clone(),
+        }
+    }
 }
 
 pub struct LeaseManager {
@@ -186,14 +223,6 @@ impl LeaseManager {
             DaemonError::infra(format!("lock {}: {problem}", config.state_dir.display()))
         })?;
         let store = LeaseStore::open(&config.state_dir)?;
-        store.reconcile_on_startup(now_epoch_secs())?;
-        // The request that was using such a VM died with the earlier daemon.
-        for mut lease in store.list(None)? {
-            if !lease.state.is_terminal() && lease.state != LeaseState::Ready {
-                lease.state = LeaseState::Destroying;
-                store.save(&lease)?;
-            }
-        }
         let manager = Arc::new(Self {
             config,
             backends,
@@ -204,8 +233,28 @@ impl LeaseManager {
             shutdown: Latch::default(),
             state_lock,
         });
+        // A VM that Cede paused while no daemon ran was not idle.
+        let leases = manager.store().list(None)?;
+        for lease in leases.iter().filter(|lease| holds_vm(lease)) {
+            manager.credit_pauses(lease).await?;
+        }
+        manager.reclaim()?;
         manager.sweep().await?;
         Ok(manager)
+    }
+
+    /// Marks what an earlier daemon left behind for teardown.
+    fn reclaim(&self) -> Result<(), VmError> {
+        let store = self.store();
+        store.reconcile_on_startup(now_epoch_secs())?;
+        // The request that was using such a VM died with the earlier daemon.
+        for mut lease in store.list(None)? {
+            if !lease.state.is_terminal() && lease.state != LeaseState::Ready {
+                lease.state = LeaseState::Destroying;
+                store.save(&lease)?;
+            }
+        }
+        Ok(())
     }
 
     /// Interrupts operations in progress and stops [`crate::DaemonServer::run`]. Runs still destroy
@@ -231,21 +280,62 @@ impl LeaseManager {
     }
 
     /// Changes the stored lease. Every write goes through the `store` mutex, so none is lost.
+    ///
+    /// The lease is known to exist, so a failure is never the caller's mistake.
     pub(crate) fn update(
         &self,
         lease_id: &str,
         change: impl FnOnce(&mut LeaseRecord),
     ) -> Result<LeaseRecord, VmError> {
         let store = self.store();
-        let mut lease = find(&store, lease_id)?;
-        change(&mut lease);
-        store.save(&lease)
+        let saved = find(&store, lease_id).and_then(|mut lease| {
+            change(&mut lease);
+            store.save(&lease)
+        });
+        saved.map_err(|err| match err {
+            VmError::InvalidSpec(problem) => VmError::Io {
+                op: "update lease",
+                source: io::Error::other(problem),
+            },
+            err => err,
+        })
     }
 
-    /// Restarts the idle timer, also of a lease that ran out of idle time during an operation.
-    pub(crate) fn renew(&self, lease_id: &str) -> Result<LeaseRecord, VmError> {
-        self.update(lease_id, |lease| {
-            lease.last_active_epoch_s = now_epoch_secs();
+    /// Restarts the idle timer of a lease in use, also if it ran out during the operation, and applies
+    /// `change`. New operations need [`Self::admit`] instead.
+    pub(crate) async fn renew(
+        &self,
+        lease: &LeaseRecord,
+        change: impl FnOnce(&mut LeaseRecord),
+    ) -> Result<LeaseRecord, VmError> {
+        let pause = self.probe(lease).status().await;
+        self.update(&lease.lease_id, |lease| {
+            // It may have ended while Cede was asked.
+            if holds_vm(lease) {
+                lease.last_active_epoch_s = now_epoch_secs();
+                see_pauses(lease, pause);
+                change(lease);
+            }
+        })
+    }
+
+    /// Moves the idle timer on by the time for which Cede paused the VM since it was last set.
+    async fn credit_pauses(&self, lease: &LeaseRecord) -> Result<LeaseRecord, VmError> {
+        let probe = self.probe(lease);
+        if !probe.has_job() {
+            return Ok(lease.clone());
+        }
+        let pause = probe.status().await;
+        self.update(&lease.lease_id, |lease| {
+            let now = now_epoch_secs();
+            let paused_ms = pause
+                .pause_total_ms
+                .saturating_sub(lease.pause_total_ms_baseline);
+            let credited = lease
+                .last_active_epoch_s
+                .saturating_add(paused_ms.div_ceil(1000));
+            lease.last_active_epoch_s = if pause.paused { now } else { now.min(credited) };
+            see_pauses(lease, pause);
         })
     }
 
@@ -263,44 +353,86 @@ impl LeaseManager {
 
     /// Waits for exclusive use of a lease, and reads the lease again once it has it.
     pub(crate) async fn hold(&self, lease_id: &str) -> Result<Held, DaemonError> {
-        let slot = self.slot(lease_id);
+        self.hold_slot(self.slot(lease_id), lease_id).await
+    }
+
+    async fn hold_slot(&self, slot: Arc<Slot>, lease_id: &str) -> Result<Held, DaemonError> {
         let vm = Arc::clone(&slot.vm).lock_owned().await;
         let lease = self.lease(lease_id)?;
         Ok(Held { slot, vm, lease })
     }
 
-    /// Holds a ready lease for an operation by `owner` and connects to its guest.
+    /// Holds a ready lease for a new operation by `owner`. Asks nothing of the guest.
+    pub(crate) async fn acquire_lease_handle(
+        &self,
+        lease_id: &str,
+        owner: &str,
+    ) -> Result<Held, DaemonError> {
+        check_owner_permission(&self.lease(lease_id)?, owner)?;
+        let mut held = self.hold(lease_id).await?;
+        self.admit(&mut held).await?;
+        Ok(held)
+    }
+
+    /// Holds a ready lease for a new operation by `owner` and connects to its guest.
     pub(crate) async fn acquire(
         &self,
         lease_id: &str,
         owner: &str,
     ) -> Result<(Held, GuestClient), DaemonError> {
-        check_owner_permission(&self.lease(lease_id)?, owner)?;
-        let mut held = self.hold(lease_id).await?;
+        let mut held = self.acquire_lease_handle(lease_id, owner).await?;
         let client = self.connect(&mut held).await?;
         Ok((held, client))
     }
 
-    /// Restarts the idle timer of a ready lease and returns a client that the guest answers.
-    pub(crate) async fn connect(&self, held: &mut Held) -> Result<GuestClient, DaemonError> {
+    /// Restarts the idle timer for a new operation. Fails unless the lease is ready, not expired and
+    /// not replaced by a newer one.
+    pub(crate) async fn admit(&self, held: &mut Held) -> Result<(), DaemonError> {
         let lease_id = held.lease.lease_id.clone();
         let state = held.lease.state;
-        if state != LeaseState::Ready || now_epoch_secs() >= held.lease.hard_deadline_epoch_s {
+        if state != LeaseState::Ready {
             return Err(DaemonError::usage(format!(
-                "lease `{lease_id}` is {state:?} or expired and cannot be used"
+                "lease `{lease_id}` is {state:?} and cannot be used"
             )));
         }
-        held.lease = self.renew(&lease_id)?;
-        if let Some(client) = held.vm.client.clone()
-            && let Ok(_) = client.call(AgentRequest::Ping, guest::CALL_TIMEOUT).await
-        {
-            return Ok(client);
+        self.credit_pauses(&held.lease).await?;
+        held.lease = self.store().touch(&lease_id, now_epoch_secs())?;
+        Ok(())
+    }
+
+    /// Returns a client that the guest answers.
+    pub(crate) async fn connect(&self, held: &mut Held) -> Result<GuestClient, DaemonError> {
+        if let Some(client) = held.vm.client.clone() {
+            let probe = self.probe(&held.lease);
+            let ping =
+                guest::call_unpaused(&client, AgentRequest::Ping, guest::CALL_TIMEOUT, &probe);
+            let answered = self.bounded(held, async { Ok(ping.await.is_ok()) }).await?;
+            if answered {
+                return Ok(client);
+            }
+            // The port of a QEMU guest takes one connection at a time.
+            held.vm.client = None;
         }
         let ready = self.wait_ready(held, RECONNECT_TIMEOUT);
         let (client, desktop) = self.bounded(held, ready).await?;
         held.vm.client = Some(client.clone());
         held.vm.desktop = Some(desktop);
         Ok(client)
+    }
+
+    /// Runs an admitted operation within [`Self::bounded`], then restarts the idle timer: a long
+    /// operation is not idle time.
+    pub(crate) async fn operate<T>(
+        &self,
+        held: &Held,
+        work: impl Future<Output = Result<T, DaemonError>>,
+    ) -> Result<T, DaemonError> {
+        let result = self.bounded(held, work).await;
+        if let Err(err) = self.renew(&held.lease, |_| {}).await {
+            let id = &held.lease.lease_id;
+            eprintln!("gantryd: cannot restart the idle timer of lease {id}: {err}");
+        }
+        result
     }
 
     /// Runs `work` until it ends, the lease is to be destroyed or reaches its hard TTL, or the daemon
@@ -327,9 +459,20 @@ impl LeaseManager {
         }
     }
 
-    /// Creates a lease, or waits for the active one with the same idempotency key.
-    pub(crate) async fn reserve(&self, spec: &RunSpec) -> Result<Reservation, DaemonError> {
+    /// Resolves the image and the driver of `spec`.
+    fn resolve(&self, spec: &RunSpec) -> Result<(BootSpec, VmConfig), DaemonError> {
         spec.validate()?;
+        let egress_mode = match spec.network {
+            NetworkSpec::None => "none",
+            NetworkSpec::Mediated { .. } => "mediated",
+            NetworkSpec::Filtered(_) => {
+                return Err(DaemonError::new(
+                    GantryExitCode::PolicyDenied,
+                    "`filtered` networking requires `gantry-net-helper` (Milestone 2), because \
+                     gantryd cannot install its firewall rules; use `none` or `mediated`",
+                ));
+            }
+        };
         let (boot, image_digest) = if let Some(name) = &spec.template {
             let (dir, ovmf) = (&self.config.templates_dir, &self.config.ovmf_code_path);
             let template = load_template(dir, name, ovmf)?;
@@ -352,50 +495,82 @@ impl LeaseManager {
                 return Err(DaemonError::infra("macOS guests are not supported yet"));
             }
         };
-        let admission = self.admission.lock().await;
-        let (lease, created) = self.store().create_or_get(&CreateLeaseRequest {
-            owner: spec.owner.clone(),
-            idempotency_key: spec.idempotency_key.clone(),
+        let fingerprint = serde_json::to_string(&(&spec.template, &boot, &spec.network))
+            .map_err(io::Error::from)?;
+        let config = VmConfig {
             os: spec.os,
-            backend: backend.name().to_owned(),
             memory_mib: spec.memory_mib.get(),
             vcpus: spec.vcpus.get(),
-            ttl_secs: spec.ttl_secs,
-            idle_timeout_secs: spec.idle_timeout_secs,
-            keep_on_fail_secs: spec.keep_on_fail_secs,
-            now_epoch_s: now_epoch_secs(),
-        })?;
+            backend: backend.name().to_owned(),
+            image_digest,
+            egress_mode: Some(egress_mode.to_owned()),
+            fingerprint: Some(fingerprint),
+        };
+        Ok((boot, config))
+    }
+
+    /// Creates a lease, or waits for the active one with the same idempotency key.
+    pub(crate) async fn reserve(&self, spec: &RunSpec) -> Result<Reservation, DaemonError> {
+        let (boot, config) = self.resolve(spec)?;
+        if spec.idempotency_key.is_some() {
+            // Otherwise a lease that Cede paused would look idle and be replaced.
+            let leases = self.store().list(Some(&spec.owner))?;
+            for lease in leases.iter().filter(|lease| {
+                lease.state == LeaseState::Ready && lease.idempotency_key == spec.idempotency_key
+            }) {
+                self.credit_pauses(lease).await?;
+            }
+        }
+        let admission = self.admission.lock().await;
+        let (lease, created, slot) = {
+            let store = self.store();
+            let (lease, created) = store.create_or_get(&CreateLeaseRequest {
+                owner: spec.owner.clone(),
+                idempotency_key: spec.idempotency_key.clone(),
+                os: config.os,
+                backend: config.backend.clone(),
+                memory_mib: config.memory_mib,
+                vcpus: config.vcpus,
+                ttl_secs: spec.ttl_secs,
+                idle_timeout_secs: spec.idle_timeout_secs,
+                keep_on_fail_secs: spec.keep_on_fail_secs,
+                now_epoch_s: now_epoch_secs(),
+            })?;
+            // Before the lease can be released, so that a run which ends now is seen in this slot.
+            let slot = self.slot(&lease.lease_id);
+            (lease, created, slot)
+        };
         if !created {
             // Its creator may still be booting it, and must not hold up other admissions.
             drop(admission);
         }
         let mut reservation = Reservation {
-            held: self.hold(&lease.lease_id).await?,
+            held: self.hold_slot(slot, &lease.lease_id).await?,
             created,
             boot,
-            image_digest,
         };
         if created {
-            if let Err(err) = self.check_capacity(&lease) {
+            if let Err(err) = self.set_up(&mut reservation.held, config) {
                 return Err(self.abandon(&mut reservation, spec, err).await);
             }
-        } else if (
-            lease.os,
-            lease.memory_mib,
-            lease.vcpus,
-            lease.backend.as_str(),
-        ) != (
-            spec.os,
-            spec.memory_mib.get(),
-            spec.vcpus.get(),
-            backend.name(),
-        ) {
+        } else if VmConfig::of(&reservation.held.lease) != config {
             return Err(DaemonError::usage(format!(
-                "idempotency_key belongs to lease `{}` with another os, size or backend",
+                "idempotency_key belongs to lease `{}` with another os, size, backend, image or \
+                 network",
                 lease.lease_id
             )));
         }
         Ok(reservation)
+    }
+
+    /// Records what a new lease will run, and checks that the host has room for it.
+    fn set_up(&self, held: &mut Held, config: VmConfig) -> Result<(), DaemonError> {
+        held.lease = self.update(&held.lease.lease_id, |lease| {
+            lease.image_digest = config.image_digest;
+            lease.egress_mode = config.egress_mode;
+            lease.config_fingerprint = config.fingerprint;
+        })?;
+        self.check_capacity(&held.lease)
     }
 
     /// Without Cede, defers a new lease unless the host has room for it.
@@ -468,7 +643,16 @@ impl LeaseManager {
             workload: GuestWorkload::default(),
         };
         let mut handle = backend.prepare(&vm_spec).await?;
-        held.lease = self.update(&id, |lease| lease.state = LeaseState::Booting)?;
+        held.vm.handle = Some(handle.clone());
+        // A later daemon has only this to tell the VM by if this one dies during the boot.
+        held.lease = self.update(&id, |lease| {
+            lease.state = LeaseState::Booting;
+            lease.instance_id.clone_from(&handle.instance_id);
+            lease.launch_mode = match self.config.admission {
+                AdmissionMode::Cede => LaunchMode::Cede,
+                AdmissionMode::FallbackHost => LaunchMode::Direct,
+            };
+        })?;
         let booted = backend.boot(&mut handle, &vm_spec).await;
         // A failed boot can leave processes that teardown must know about.
         held.vm.handle = Some(handle.clone());
@@ -492,10 +676,8 @@ impl LeaseManager {
         let (client, desktop) = self.bounded(held, ready).await?;
         held.vm.client = Some(client);
         held.vm.desktop = Some(desktop);
-        held.lease = self.update(&id, |lease| {
-            lease.state = LeaseState::Ready;
-            lease.last_active_epoch_s = now_epoch_secs();
-        })?;
+        let ready = self.renew(&held.lease, |lease| lease.state = LeaseState::Ready);
+        held.lease = ready.await?;
         Ok(())
     }
 
@@ -505,20 +687,32 @@ impl LeaseManager {
         limit: Duration,
     ) -> Result<(GuestClient, DesktopState), DaemonError> {
         let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
-        let deadline = Instant::now() + limit;
-        loop {
-            let err = match guest::handshake(&*self.connector, &held.lease).await {
-                Ok(ready) => return Ok(ready),
-                Err(err) => err,
-            };
-            let stopped = matches!(backend.inspect(&handle).await, Ok(VmRuntimeState::Stopped));
-            if stopped || Instant::now() >= deadline || matches!(err, ProtocolError::Version(_)) {
-                let vm = if stopped { "stopped" } else { "running" };
-                return Err(DaemonError::infra(format!(
-                    "no guest agent is ready and the VM is {vm}: {err}"
-                )));
+        let probe = self.probe(&held.lease);
+        let limit = probe.limit(limit).await;
+        let not_ready = |vm, err: &ProtocolError| {
+            DaemonError::infra(format!("no guest agent is ready and the VM is {vm}: {err}"))
+        };
+        let mut last = ProtocolError::Timeout;
+        let ready = async {
+            loop {
+                let err = match guest::handshake(&*self.connector, &held.lease).await {
+                    Ok(ready) => return Ok(ready),
+                    Err(err) => err,
+                };
+                if matches!(backend.inspect(&handle).await, Ok(VmRuntimeState::Stopped)) {
+                    return Err(not_ready("stopped", &err));
+                }
+                if matches!(err, ProtocolError::Version(_)) {
+                    return Err(not_ready("running", &err));
+                }
+                last = err;
+                sleep(Duration::from_millis(100)).await;
             }
-            sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            biased;
+            result = ready => result,
+            () = limit.reached() => Err(not_ready("running", &last)),
         }
     }
 
@@ -529,16 +723,12 @@ impl LeaseManager {
         spec: &RunSpec,
         err: DaemonError,
     ) -> DaemonError {
-        let mut err = self.settle(&mut reservation.held, err).await;
-        let digest = reservation.image_digest.take();
-        let receipt = new_receipt(&reservation.held.lease, spec, err.exit_code).with_host_details(
-            digest,
-            None,
-            Vec::new(),
-            None,
-        );
+        let held = &mut reservation.held;
+        let mut err = self.settle(held, err).await;
+        let receipt = new_receipt(&held.lease, err.exit_code);
         save_receipt(&receipt);
         err.receipt = Some(Box::new(receipt));
+        held.vm.finished = Some(FinishedRun::new(spec, &Err(err.clone())));
         err
     }
 
@@ -552,8 +742,8 @@ impl LeaseManager {
 
     /// Stops the VM and releases the lease, or keeps the disk if `failed` and the lease asks for it.
     ///
-    /// Until the backend proves that the VM has stopped, the lease stays `Destroying`: its disk is
-    /// not deleted and its memory stays committed. The next sweep tries again.
+    /// Until the backend proves that the VM has stopped and the lease records it, the lease stays
+    /// `Destroying`: its memory stays committed. The next sweep tries again.
     pub(crate) async fn teardown(&self, held: &mut Held, failed: bool) -> Result<(), DaemonError> {
         let id = held.lease.lease_id.clone();
         held.slot.stop.set();
@@ -566,46 +756,73 @@ impl LeaseManager {
                 Ok(())
             }
             Err(err) => {
-                held.lease = self.update(&id, |lease| lease.state = LeaseState::Destroying)?;
-                Err(DaemonError::undetermined(format!(
-                    "teardown of lease `{id}` is not proven and will be retried: {err}"
-                )))
+                let mut message =
+                    format!("teardown of lease `{id}` is not proven and will be retried: {err}");
+                held.lease.state = LeaseState::Destroying;
+                match self.update(&id, |lease| lease.state = LeaseState::Destroying) {
+                    Ok(lease) => held.lease = lease,
+                    // The sweep retries all the same, because `stop` is set.
+                    Err(err) => message = format!("{message}; the lease was not updated: {err}"),
+                }
+                Err(DaemonError::undetermined(message))
             }
         }
     }
 
     async fn stop_vm(&self, held: &mut Held, failed: bool) -> Result<LeaseRecord, VmError> {
-        let lease = self.lease(&held.lease.lease_id)?;
-        let id = lease.lease_id.as_str();
-        if lease.state == LeaseState::Released {
-            return Ok(lease);
+        if held.lease.state == LeaseState::Released {
+            return Ok(held.lease.clone());
         }
-        let (backend, handle) = (self.backend(&lease.backend)?, held.handle());
+        let id = held.lease.lease_id.clone();
+        let (backend, handle) = (self.backend(&held.lease.backend)?, held.handle());
+        let was_kept = held.lease.state == LeaseState::KeptForForensics;
+        let keeps = held.lease.keep_on_fail_secs.is_some_and(|secs| secs > 0);
+        held.vm.retain = !was_kept
+            && (held.vm.retain
+                || held.lease.retain_for_forensics
+                || (failed && keeps && handle.pid.is_some()));
+        let retain = held.vm.retain;
+        // What is to be kept or deleted has to outlive this daemon, so record it first.
+        let marked = self.update(&id, |lease| {
+            lease.state = LeaseState::Destroying;
+            lease.retain_for_forensics = retain;
+            lease.cleanup_artifacts_on_release |= was_kept;
+        });
+        match marked {
+            Ok(lease) => held.lease = lease,
+            Err(err) if retain || was_kept => return Err(err),
+            // Stop the VM regardless. Its disk may be what fills up the filesystem of the leases.
+            Err(err) => eprintln!("gantryd: cannot record the teardown of lease {id}: {err}"),
+        }
         let client = held.vm.client.take();
-        let mut keep = failed && lease.keep_on_fail_secs.is_some() && handle.pid.is_some();
-        if keep && let Err(err) = preserve_disk(&*backend, &handle, client).await {
-            eprintln!("gantryd: cannot keep the disk of lease {id}: {err}");
-            keep = false;
-        }
-        if !keep {
-            self.update(id, |lease| lease.state = LeaseState::Destroying)?;
+        if retain {
+            preserve_disk(&*backend, &handle, client)
+                .await
+                .map_err(|source| VmError::Io {
+                    op: "keep the disk of a failed VM",
+                    source,
+                })?;
         }
         backend.destroy(&handle).await?;
         held.vm.handle = None;
-        if keep {
-            return self.store().mark_kept_for_forensics(id, now_epoch_secs());
+        if retain {
+            let kept = self
+                .store()
+                .complete_forensic_retention(&id, now_epoch_secs())?;
+            held.vm.retain = false;
+            return Ok(kept);
         }
-        remove_dir_if_exists(&lease.runtime_dir)?;
-        if lease.state == LeaseState::KeptForForensics
-            && let Some(artifact_dir) = &lease.artifact_dir
-        {
-            remove_dir_if_exists(artifact_dir)?;
+        if held.lease.cleanup_artifacts_on_release {
+            remove_kept_subdir_if_vacant(&held.lease.runtime_dir, KEPT_DIR).await?;
+            if let Some(artifact_dir) = &held.lease.artifact_dir {
+                remove_dir_if_exists(artifact_dir)?;
+            }
         }
-        self.store().mark_released(id, now_epoch_secs())
+        self.store().mark_released(&id, now_epoch_secs())
     }
 
     /// Tears down expired leases and retries unfinished teardowns. Returns the IDs of the leases that
-    /// it released and of those it could not.
+    /// it released and of those that it could not tear down or check.
     pub async fn sweep(self: &Arc<Self>) -> Result<(Vec<String>, Vec<String>), DaemonError> {
         let leases = self.store().list(None)?;
         let mut jobs = JoinSet::new();
@@ -614,63 +831,80 @@ impl LeaseManager {
                 continue;
             }
             let slot = self.slot(&lease.lease_id);
-            let Ok(vm) = Arc::clone(&slot.vm).try_lock_owned() else {
-                // An operation is using it, and enforces the hard TTL itself.
-                let idle_secs = now_epoch_secs().saturating_sub(lease.last_active_epoch_s);
-                if lease.state != LeaseState::Destroying && idle_secs > lease.idle_timeout_secs / 2
-                {
-                    self.renew(&lease.lease_id)?;
-                }
-                continue;
-            };
             let manager = Arc::clone(self);
-            jobs.spawn(async move {
-                let lease = manager.lease(&lease.lease_id).ok()?;
-                let mut held = Held { slot, vm, lease };
-                if !manager.is_due(&mut held).await {
-                    return None;
-                }
-                let result = manager.teardown(&mut held, false).await;
-                if let Err(err) = &result {
-                    eprintln!("gantryd: {err}");
-                }
-                Some((held.lease.lease_id, result.is_ok()))
-            });
+            if let Ok(vm) = Arc::clone(&slot.vm).try_lock_owned() {
+                jobs.spawn(async move {
+                    let result = manager.reap(slot, vm, &lease.lease_id).await;
+                    (lease.lease_id, result)
+                });
+                continue;
+            }
+            // An operation is using it, and enforces the hard TTL itself.
+            let idle_secs = now_epoch_secs().saturating_sub(lease.last_active_epoch_s);
+            if holds_vm(&lease) && idle_secs > lease.idle_timeout_secs / 2 {
+                jobs.spawn(async move {
+                    let renewed = manager.renew(&lease, |_| {}).await;
+                    (lease.lease_id, renewed.map(|_| false).map_err(Into::into))
+                });
+            }
         }
         let (mut released, mut pending) = (Vec::new(), Vec::new());
         while let Some(done) = jobs.join_next().await {
-            if let Ok(Some((id, ok))) = done {
-                if ok { &mut released } else { &mut pending }.push(id);
+            match done {
+                Ok((id, Ok(true))) => released.push(id),
+                Ok((_, Ok(false))) => {}
+                Ok((id, Err(err))) => {
+                    eprintln!("gantryd: lease {id}: {err}");
+                    pending.push(id);
+                }
+                Err(err) => eprintln!("gantryd: reaping a lease: {err}"),
             }
         }
         Ok((released, pending))
     }
 
+    /// Tears down a lease if that is due. Returns `true` if it is now released.
+    async fn reap(
+        &self,
+        slot: Arc<Slot>,
+        vm: OwnedMutexGuard<Vm>,
+        lease_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let lease = self.lease(lease_id)?;
+        let mut held = Held { slot, vm, lease };
+        if !self.is_due(&mut held).await? {
+            return Ok(false);
+        }
+        self.teardown(&mut held, false).await?;
+        Ok(held.lease.state == LeaseState::Released)
+    }
+
     /// Whether to tear down a lease now. Time that Cede kept the VM paused does not count as idle.
-    async fn is_due(&self, held: &mut Held) -> bool {
+    async fn is_due(&self, held: &mut Held) -> Result<bool, VmError> {
         let now = now_epoch_secs();
         let lease = &held.lease;
-        if lease.state == LeaseState::Destroying || !lease.is_expired_at(now) {
-            return lease.state == LeaseState::Destroying;
+        let unfinished =
+            lease.state == LeaseState::Destroying || (holds_vm(lease) && held.slot.stop.is_set());
+        if unfinished || !lease.is_expired_at(now) {
+            return Ok(unfinished);
         }
         if lease.state == LeaseState::KeptForForensics || now >= lease.hard_deadline_epoch_s {
-            return true;
+            return Ok(true);
         }
-        let pause = self.probe(lease).status().await;
-        let credit_secs = pause.pause_total_ms.saturating_sub(held.vm.pause_seen_ms) / 1000;
-        if !pause.paused && credit_secs == 0 {
-            return true;
-        }
-        held.vm.pause_seen_ms = pause.pause_total_ms;
-        let renewed = self.update(&held.lease.lease_id, |lease| {
-            lease.last_active_epoch_s = if pause.paused {
-                now
-            } else {
-                now.min(lease.last_active_epoch_s.saturating_add(credit_secs))
-            };
-        });
-        renewed.is_ok_and(|lease| lease.is_expired_at(now))
+        held.lease = self.credit_pauses(lease).await?;
+        Ok(held.lease.is_expired_at(now))
     }
+}
+
+/// Whether the lease has a VM, or will have one, that is not being torn down.
+fn holds_vm(lease: &LeaseRecord) -> bool {
+    !lease.state.is_terminal() && lease.state != LeaseState::Destroying
+}
+
+/// Counts every pause so far as over, so that it cannot extend the idle timer again.
+fn see_pauses(lease: &mut LeaseRecord, pause: CedePauseStatus) {
+    // The total is 0 if Cede could not be asked.
+    lease.pause_total_ms_baseline = lease.pause_total_ms_baseline.max(pause.pause_total_ms);
 }
 
 fn find(store: &LeaseStore, lease_id: &str) -> Result<LeaseRecord, VmError> {
@@ -678,17 +912,15 @@ fn find(store: &LeaseStore, lease_id: &str) -> Result<LeaseRecord, VmError> {
     found.ok_or_else(|| VmError::InvalidSpec(format!("lease `{lease_id}` not found")))
 }
 
-pub(crate) fn new_receipt(
-    lease: &LeaseRecord,
-    spec: &RunSpec,
-    exit_code: GantryExitCode,
-) -> GantryReceipt {
-    let egress = match spec.network {
-        NetworkSpec::None => "none",
-        NetworkSpec::Mediated { .. } => "mediated",
-        NetworkSpec::Filtered(_) => "filtered",
-    };
-    GantryReceipt::from_lease(lease, exit_code, egress, now_epoch_secs())
+/// Describes the VM as the lease recorded it, whatever the request that used it asked for.
+pub(crate) fn new_receipt(lease: &LeaseRecord, exit_code: GantryExitCode) -> GantryReceipt {
+    let egress = lease.egress_mode.as_deref().unwrap_or("unknown");
+    let mut receipt = GantryReceipt::from_lease(lease, exit_code, egress, now_epoch_secs());
+    receipt
+        .host_observed
+        .image_digest
+        .clone_from(&lease.image_digest);
+    receipt
 }
 
 /// Writes `receipt.json` beside the artifacts of the lease. The caller also gets the receipt in the
@@ -710,11 +942,23 @@ pub(crate) fn save_receipt(receipt: &GantryReceipt) {
 
 /// Powers the guest off if it still answers, then links the VM's files into `kept` in its runtime
 /// directory. The links outlive `destroy`, which is the only way to stop a VMM and deletes its disk.
+///
+/// Can be repeated. `kept` appears only once it is complete, so an existing one is from an earlier
+/// attempt, after which `destroy` may have deleted the disk.
 async fn preserve_disk(
     backend: &dyn VmBackend,
     handle: &VmHandle,
     client: Option<GuestClient>,
 ) -> io::Result<()> {
+    let dir = &handle.runtime_dir;
+    let (kept, partial) = (dir.join(KEPT_DIR), dir.join("kept.tmp"));
+    let disk = handle.primary_disk_path.file_name().unwrap_or_default();
+    let has_disk = |copy: &Path| {
+        fs::symlink_metadata(copy.join(disk)).is_ok_and(|meta| meta.file_type().is_file())
+    };
+    if has_disk(&kept) {
+        return Ok(());
+    }
     if let Some(client) = client {
         let request = AgentRequest::ShutdownRequest { force: false };
         let reply = client.call(request, guest::CALL_TIMEOUT).await;
@@ -722,71 +966,62 @@ async fn preserve_disk(
             let _ = timeout(POWER_OFF_GRACE, backend.wait(handle)).await;
         }
     }
-    link_tree(&handle.runtime_dir, &handle.runtime_dir.join("kept"))
+    match fs::remove_dir_all(&partial) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    link_tree(dir, &partial, &[&kept, &partial])?;
+    if !has_disk(&partial) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is missing", handle.primary_disk_path.display()),
+        ));
+    }
+    fs::rename(&partial, &kept)
 }
 
-/// Hard-links the regular files below `from`, except hidden ones.
-fn link_tree(from: &Path, to: &Path) -> io::Result<()> {
+/// Hard-links the regular files below `from`, except hidden ones and those below `skip`.
+fn link_tree(from: &Path, to: &Path, skip: &[&Path]) -> io::Result<()> {
     let entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
     fs::create_dir(to)?;
     for entry in entries {
-        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let (path, name, kind) = (entry.path(), entry.file_name(), entry.file_type()?);
+        if skip.contains(&path.as_path()) {
+            continue;
+        }
         if kind.is_dir() {
-            link_tree(&entry.path(), &to.join(name))?;
+            link_tree(&path, &to.join(name), skip)?;
         } else if kind.is_file() && !name.as_encoded_bytes().starts_with(b".") {
-            fs::hard_link(entry.path(), to.join(name))?;
+            fs::hard_link(path, to.join(name))?;
         }
     }
     Ok(())
 }
 
-/// Rebuilds the handle of a VM that an earlier daemon booted.
+/// Rebuilds the handle of a VM that an earlier daemon booted, from the lease alone.
 ///
-/// The lease has no instance ID, and no PIDs if that daemon died during boot. The driver's own marker
-/// has both. Without them the driver refuses to destroy the VM.
+/// The driver compares it with its own marker in the runtime directory, and refuses to destroy a VM
+/// if they disagree. Reading that marker here would defeat the check.
 pub(crate) fn recover_handle(lease: &LeaseRecord) -> VmHandle {
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    struct Marker {
-        instance_id: Option<String>,
-        pid: Option<u32>,
-        pid_start_ticks: Option<u64>,
-        aux_pid: Option<u32>,
-        aux_pid_start_ticks: Option<u64>,
-        cede_job_id: Option<String>,
-        launch_mode: LaunchMode,
-    }
     let dir = &lease.runtime_dir;
-    let marker: Marker = fs::read(dir.join(".instance.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
     let (disk, socket) = if lease.backend == "cloud-hypervisor" {
         ("rootfs.raw", "ch-api.sock")
     } else {
         ("disk.qcow2", "qmp.sock")
     };
-    let mut handle = VmHandle {
+    VmHandle {
         vm_id: lease.lease_id.clone(),
-        instance_id: marker.instance_id,
+        instance_id: lease.instance_id.clone(),
         backend: lease.backend.clone(),
         os: lease.os,
         runtime_dir: dir.clone(),
         primary_disk_path: dir.join(disk),
         control_socket_path: dir.join(socket),
-        pid: marker.pid,
-        aux_pid: marker.aux_pid,
-        pid_start_ticks: marker.pid_start_ticks,
-        aux_pid_start_ticks: marker.aux_pid_start_ticks,
-        cede_job_id: lease.cede_job_id.clone().or(marker.cede_job_id),
-        launch_mode: marker.launch_mode,
-    };
-    if lease.pid.is_some() {
-        (handle.pid, handle.pid_start_ticks) = (lease.pid, lease.pid_start_ticks);
-        (handle.aux_pid, handle.aux_pid_start_ticks) = (lease.aux_pid, lease.aux_pid_start_ticks);
+        pid: lease.pid,
+        aux_pid: lease.aux_pid,
+        pid_start_ticks: lease.pid_start_ticks,
+        aux_pid_start_ticks: lease.aux_pid_start_ticks,
+        cede_job_id: lease.cede_job_id.clone(),
+        launch_mode: lease.launch_mode,
     }
-    if lease.launch_mode != LaunchMode::Unknown {
-        handle.launch_mode = lease.launch_mode;
-    }
-    handle
 }

@@ -1969,6 +1969,38 @@ impl RuntimeDirLock {
 
 const MARKER_FILE: &str = ".instance.json";
 
+/// Deletes `subdir` of a runtime directory whose VM was destroyed, under the lock of that directory.
+/// Succeeds if there is none.
+///
+/// Deletes nothing if a VM is recorded in the directory: it then belongs to that VM. Never touches
+/// anything beside `subdir`.
+pub async fn remove_kept_subdir_if_vacant(runtime_dir: &Path, subdir: &str) -> Result<(), VmError> {
+    if subdir.is_empty()
+        || subdir.starts_with('.')
+        || subdir.contains("..")
+        || subdir.contains(['/', '\\'])
+    {
+        return Err(VmError::InvalidSpec(format!(
+            "invalid runtime subdirectory {subdir:?}"
+        )));
+    }
+    let Some(lock) = RuntimeDirLock::acquire_existing(runtime_dir).await? else {
+        return Ok(());
+    };
+    let path = runtime_dir.join(subdir);
+    // The blocking task owns the lock, so cancelling the caller cannot release it halfway.
+    tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&lock.marker_path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => remove_path(&path),
+        Err(source) => Err(VmError::Io {
+            op: "read .instance.json",
+            source,
+        }),
+    })
+    .await
+    .map_err(|err| VmError::ControlProtocol(format!("runtime file removal: {err}")))?
+}
+
 fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
     match std::fs::read(path) {
         Ok(raw) => serde_json::from_slice(&raw)

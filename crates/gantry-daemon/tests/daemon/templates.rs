@@ -3,7 +3,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use gantry_daemon::load_template;
-use gantry_vm::{BootSpec, GantryExitCode, GuestOs};
+use gantry_vm::{BootSpec, GantryExitCode, GuestOs, LeaseState};
 use serde_json::{Value, json};
 
 use crate::support::{Host, TestResult, merge, sh, spec};
@@ -77,6 +77,11 @@ fn manifests_of_both_prepare_scripts_load() -> TestResult {
         load_template(&root, "win11", Path::new(OVMF))?.boot,
         expected
     );
+    // The digest of one file does not vouch for another in the same directory.
+    fs::write(win.join("base-tpm/state/extra"), "")?;
+    let err = load_template(&root, "win11", Path::new(OVMF)).err();
+    let message = err.ok_or("loaded a file without a digest")?.to_string();
+    assert!(message.contains("base-tpm/state/extra has no"), "{message}");
     Ok(())
 }
 
@@ -126,12 +131,62 @@ fn templates_cannot_reach_outside_their_directory() -> TestResult {
     }
     fs::write(dir.join("manifest.json"), good.to_string())?;
     assert!(load("t").is_ok());
+    symlink("t", root.join("alias"))?;
+    assert!(load("alias").is_err());
+    fs::rename(dir.join("manifest.json"), root.join("elsewhere.json"))?;
+    symlink(root.join("elsewhere.json"), dir.join("manifest.json"))?;
+    assert!(load("t").is_err());
     let long = "t".repeat(65);
     for name in [
         "", ".", "..", "../t", "t/", "t/../t", ".t", "a..b", "t\0", "t t", "absent", &long,
     ] {
         assert!(load(name).is_err(), "accepted {name:?}");
     }
+    Ok(())
+}
+
+/// The receipt describes the VM that ran, so a request for another one cannot use it.
+#[tokio::test]
+async fn a_keyed_lease_is_reused_only_with_the_same_image_and_network() -> TestResult {
+    let host = Host::start().await?;
+    let dir = host.config.templates_dir.join("base");
+    let manifest = linux(&dir)?;
+    let named = json!({"boot": null, "template": "base", "idempotency_key": "k"});
+    let (lease, _) = host.create(named.clone()).await?;
+    let host = host.restart().await?;
+    let (receipt, _) = host.run(spec(json!([sh("true")]), named.clone())).await?;
+    assert_eq!(receipt.lease_id, lease.lease_id);
+    assert_eq!(receipt.host_observed.image_digest, lease.image_digest);
+    assert!(lease.image_digest.is_some());
+    assert_eq!(receipt.host_observed.egress_mode, "none");
+
+    let mediated = json!({"network": {"mode": "mediated", "vsock_cid": 7, "services": []}});
+    let explicit = json!({"boot": crate::support::boot(), "template": null});
+    let refused = async |changes: Value| -> TestResult {
+        let steps = json!([sh("true")]);
+        let run = json!({"type": "run", "spec": spec(steps, merge(named.clone(), changes))});
+        let err = host.refused(run).await?;
+        assert_eq!(err.exit_code, GantryExitCode::Usage);
+        assert!(err.message.contains("another os, size"), "{err}");
+        Ok(())
+    };
+    refused(mediated).await?;
+    refused(explicit).await?;
+    // The template was rebuilt under the same name.
+    let mut digests = manifest["sha256"].clone();
+    digests["rootfs.raw"] = json!("e".repeat(64));
+    let rebuilt = merge(manifest, json!({"sha256": digests}));
+    fs::write(dir.join("manifest.json"), rebuilt.to_string())?;
+    refused(json!({})).await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::Ready);
+
+    // Boot files without a template have no digest, so only their paths tell them apart.
+    let key = json!({"idempotency_key": "paths"});
+    host.create(key.clone()).await?;
+    let other = merge(crate::support::boot(), json!({"kernel_path": "/other"}));
+    let run = spec(json!([sh("true")]), merge(key, json!({"boot": other})));
+    let err = host.refused(json!({"type": "run", "spec": run})).await?;
+    assert_eq!(err.exit_code, GantryExitCode::Usage);
     Ok(())
 }
 

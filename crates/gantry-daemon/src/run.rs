@@ -17,6 +17,23 @@ use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_outp
 /// How much of each output goes into the receipt. The artifact directory has the rest.
 const TAIL_BYTES: usize = 16 * 1024;
 
+type Outcome = Result<(Box<GantryReceipt>, Option<String>), DaemonError>;
+
+/// How the run that created a lease ended.
+pub(crate) struct FinishedRun {
+    spec: RunSpec,
+    outcome: Outcome,
+}
+
+impl FinishedRun {
+    pub(crate) fn new(spec: &RunSpec, outcome: &Outcome) -> Self {
+        Self {
+            spec: spec.clone(),
+            outcome: outcome.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Evidence {
     guest: GuestReportedEvidence,
@@ -41,87 +58,101 @@ impl LeaseManager {
         spec.workspace_out.as_deref().map_or(Ok(()), empty_dir)?;
 
         let mut reservation = self.reserve(spec).await?;
-        if reservation.created {
+        let created = reservation.created;
+        if created {
             if let Err(err) = self.start(&mut reservation, spec).await {
                 return Err(self.abandon(&mut reservation, spec, err).await);
             }
-        } else if reservation.held.lease.state != LeaseState::Ready {
-            // Another request with this key ran it while this one waited.
-            return finished_run(&reservation.held);
-        } else {
+        } else if reservation.held.lease.state == LeaseState::Ready {
+            self.admit(&mut reservation.held).await?;
             self.connect(&mut reservation.held).await?;
+        } else {
+            return finished_run(&reservation.held, spec);
         }
         let held = &mut reservation.held;
-        let id = held.lease.lease_id.clone();
-        held.lease = self.update(&id, |lease| lease.state = LeaseState::Running)?;
-
         let mut evidence = Evidence::default();
-        let mut outcome = self
-            .bounded(held, self.steps(held, spec, &mut evidence))
-            .await;
-        let guest_lost = |err: &DaemonError| err.exit_code == GantryExitCode::Undetermined;
-        if !outcome.as_ref().is_err_and(guest_lost) {
-            // The workspace of a failed run shows what went wrong.
-            held.lease = self.update(&id, |lease| lease.state = LeaseState::Collecting)?;
-            let collected = self
-                .bounded(held, self.collect(held, spec, &mut evidence))
-                .await;
-            outcome = match (outcome, collected) {
-                (Err(err), Err(also)) => Err(DaemonError {
-                    message: format!("{}; collecting the workspace failed: {also}", err.message),
-                    ..err
-                }),
-                (outcome, collected) => outcome.and(collected),
-            };
-        }
+        let outcome = self.execute(held, spec, &mut evidence).await;
         let desktop = held
             .vm
             .desktop
             .and_then(|state| serde_json::to_value(state).ok());
-        outcome = if !reservation.created {
+        let outcome = match outcome {
             // The VM belongs to whoever created the lease.
-            held.lease = self.update(&id, |lease| lease.state = LeaseState::Ready)?;
-            outcome
-        } else if let Err(err) = outcome {
-            Err(self.settle(held, err).await)
-        } else {
-            self.teardown(held, false).await
+            outcome if !created => self.give_back(held, outcome).await,
+            Ok(()) => self.teardown(held, false).await,
+            Err(err) => Err(self.settle(held, err).await),
         };
-
-        let secrets: Vec<&str> = spec.secret_env.values().map(String::as_str).collect();
         let exit_code = outcome
             .as_ref()
             .map_or_else(|err| err.exit_code, |()| GantryExitCode::Ok);
-        let receipt = new_receipt(&held.lease, spec, exit_code)
+        let secrets: Vec<&str> = spec.secret_env.values().map(String::as_str).collect();
+        let receipt = new_receipt(&held.lease, exit_code)
             .with_host_details(
-                reservation.image_digest,
+                held.lease.image_digest.clone(),
                 desktop.and_then(|state| state.as_str().map(str::to_owned)),
                 evidence.screenshots,
                 evidence.diff_path,
             )
             .with_guest_reported(evidence.guest, &secrets);
         save_receipt(&receipt);
-        let receipt = Box::new(receipt);
-        match outcome {
-            Ok(()) => Ok(DaemonResponse::RunFinished {
-                receipt,
-                message: None,
-            }),
-            Err(err) => {
-                let message = sanitize_guest_output(&err.message, &secrets);
-                if matches!(
-                    exit_code,
-                    GantryExitCode::GuestNonZero | GantryExitCode::TimedOut
-                ) {
-                    let message = Some(message);
-                    return Ok(DaemonResponse::RunFinished { receipt, message });
-                }
-                Err(DaemonError {
-                    message,
-                    receipt: Some(receipt),
-                    ..err
-                })
+        let outcome = conclude(outcome, Box::new(receipt), &secrets);
+        if created {
+            held.vm.finished = Some(FinishedRun::new(spec, &outcome));
+        }
+        outcome.map(|(receipt, message)| DaemonResponse::RunFinished { receipt, message })
+    }
+
+    /// Runs the steps and collects the workspace. Whatever fails here, also saving the lease, the
+    /// caller still has to end the VM.
+    async fn execute(
+        &self,
+        held: &mut Held,
+        spec: &RunSpec,
+        evidence: &mut Evidence,
+    ) -> Result<(), DaemonError> {
+        let id = held.lease.lease_id.clone();
+        held.lease = self.update(&id, |lease| lease.state = LeaseState::Running)?;
+        let outcome = self.bounded(held, self.steps(held, spec, evidence)).await;
+        if outcome
+            .as_ref()
+            .is_err_and(|err| err.exit_code == GantryExitCode::Undetermined)
+        {
+            return outcome;
+        }
+        // The workspace of a failed run shows what went wrong.
+        let collected = match self.update(&id, |lease| lease.state = LeaseState::Collecting) {
+            Ok(lease) => {
+                held.lease = lease;
+                self.bounded(held, self.collect(held, spec, evidence)).await
             }
+            Err(err) => Err(err.into()),
+        };
+        match (outcome, collected) {
+            (Err(err), Err(also)) => Err(DaemonError {
+                message: format!("{}; collecting the workspace failed: {also}", err.message),
+                ..err
+            }),
+            (outcome, collected) => outcome.and(collected),
+        }
+    }
+
+    /// Makes a lease that this run did not create ready again, or destroys it if that fails, because
+    /// then nothing could use it.
+    async fn give_back(
+        &self,
+        held: &mut Held,
+        outcome: Result<(), DaemonError>,
+    ) -> Result<(), DaemonError> {
+        if held.lease.state == LeaseState::Ready {
+            return outcome;
+        }
+        let ready = self.renew(&held.lease, |lease| lease.state = LeaseState::Ready);
+        match ready.await {
+            Ok(lease) => {
+                held.lease = lease;
+                outcome
+            }
+            Err(err) => Err(self.settle(held, err.into()).await),
         }
     }
 
@@ -198,7 +229,7 @@ impl LeaseManager {
                         .map(drop)
                 }
                 RunStep::Screenshot { name, source } => self
-                    .screenshot(held, &client, name, *source, None)
+                    .screenshot(held, Some(&client), name, *source, None)
                     .await
                     .map(|shot| evidence.screenshots.push(shot)),
             };
@@ -265,30 +296,47 @@ pub(crate) fn artifact_dir(held: &Held) -> Result<&Path, DaemonError> {
     dir.ok_or_else(|| DaemonError::infra("the lease has no artifact directory"))
 }
 
-/// The response to a repeated request whose run has just ended.
-fn finished_run(held: &Held) -> Result<DaemonResponse, DaemonError> {
-    let raw = fs::read(artifact_dir(held)?.join("receipt.json"))?;
-    let receipt: Box<GantryReceipt> = serde_json::from_slice(&raw).map_err(std::io::Error::from)?;
-    let message = "another request with the same idempotency_key ran this".to_owned();
-    let failures = [
-        GantryExitCode::Undetermined,
-        GantryExitCode::InfraFailed,
-        GantryExitCode::Deferred,
-    ];
-    match failures
-        .into_iter()
-        .find(|exit_code| exit_code.code() == receipt.exit_code)
-    {
-        Some(exit_code) => {
-            let receipt = Some(receipt);
-            Err(DaemonError {
+/// Pairs the receipt of a run with why it failed. A run that failed for other reasons than its
+/// command is an error, which has the receipt.
+fn conclude(
+    outcome: Result<(), DaemonError>,
+    receipt: Box<GantryReceipt>,
+    secrets: &[&str],
+) -> Outcome {
+    let Err(err) = outcome else {
+        return Ok((receipt, None));
+    };
+    let message = sanitize_guest_output(&err.message, secrets);
+    if matches!(
+        err.exit_code,
+        GantryExitCode::GuestNonZero | GantryExitCode::TimedOut
+    ) {
+        return Ok((receipt, Some(message)));
+    }
+    Err(DaemonError {
+        message,
+        receipt: Some(receipt),
+        ..err
+    })
+}
+
+/// The response to a request that waited for a lease which has ended meanwhile.
+///
+/// Only an identical run that created the lease and has finished answers it. Any receipt on disk may
+/// be from an earlier use of the lease, and says nothing about this request.
+fn finished_run(held: &Held, spec: &RunSpec) -> Result<DaemonResponse, DaemonError> {
+    const NOTE: &str = "another request with the same idempotency_key ran this";
+    match held.vm.finished.as_ref().filter(|run| run.spec == *spec) {
+        Some(run) => match run.outcome.clone() {
+            Ok((receipt, message)) => Ok(DaemonResponse::RunFinished {
                 receipt,
-                ..DaemonError::new(exit_code, message)
-            })
-        }
-        None => Ok(DaemonResponse::RunFinished {
-            receipt,
-            message: Some(message),
-        }),
+                message: Some(message.map_or(NOTE.to_owned(), |why| format!("{NOTE}: {why}"))),
+            }),
+            Err(err) => Err(err.context(NOTE)),
+        },
+        None => Err(DaemonError::infra(format!(
+            "lease `{}` of an earlier request with this key ended before this run could start",
+            held.lease.lease_id
+        ))),
     }
 }

@@ -8,10 +8,13 @@ use gantry_daemon::{CedePauseStatus, DaemonConfig, DaemonResponse, parse_pause_s
 use gantry_policy::AdmissionMode;
 use gantry_vm::{GantryExitCode, LeaseRecord, LeaseState, VmRuntimeState};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::support::{FakeGuest, Host, OWNER, TestResult, eventually, exec, install, merge};
+use crate::support::{
+    FakeGuest, Host, OWNER, TestResult, eventually, exec, install, merge, runtime_files,
+};
 
 fn on(lease: &LeaseRecord, kind: &str, fields: Value) -> Value {
     let request = json!({"type": kind, "lease_id": lease.lease_id, "owner": lease.owner});
@@ -272,6 +275,120 @@ async fn a_tcp_forward_carries_bytes_both_ways_until_the_lease_ends() -> TestRes
     Ok(())
 }
 
+/// The guest service sees the end of input, but neither replies nor closes its side.
+#[tokio::test]
+async fn a_tcp_forward_ends_after_the_caller_even_if_the_service_stays() -> TestResult {
+    let host = Host::start_with(FakeGuest::default(), |config| {
+        config.half_closed_timeout = Duration::from_secs(1);
+    })
+    .await?;
+    let (lease, _) = host.create(json!({})).await?;
+    let service = TcpListener::bind("127.0.0.1:0").await?;
+    let port = NonZeroU16::new(service.local_addr()?.port()).ok_or("no port")?;
+    let request = tokio::spawn(async move {
+        let (mut socket, _) = service.accept().await?;
+        let mut request = String::new();
+        socket.read_to_string(&mut request).await?;
+        std::io::Result::Ok((socket, request))
+    });
+    let mut proxy = host
+        .client
+        .tcp_forward(&lease.lease_id, OWNER, port)
+        .await?;
+    proxy.write_all(b"request").await?;
+    proxy.shutdown().await?;
+    let (_socket, request) = tokio::time::timeout(Duration::from_secs(5), request).await???;
+    assert_eq!(request, "request");
+    let closed = tokio::time::timeout(Duration::from_secs(10), proxy.read(&mut [0; 8])).await?;
+    assert_eq!(closed?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gui_launch_errors_reveal_no_secrets() -> TestResult {
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let (lease, _) = host.create(json!({})).await?;
+    for (program, exit_code) in [
+        ("exits", GantryExitCode::GuestNonZero),
+        ("refuse", GantryExitCode::InfraFailed),
+    ] {
+        let launch = json!({"argv": [program], "secret_env": {"KEY": "hunter2-canary"}});
+        let err = host.refused(on(&lease, "gui_launch", launch)).await?;
+        assert_eq!(err.exit_code, exit_code);
+        assert!(
+            err.message.contains("cannot start with [REDACTED]"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn releasing_a_lease_leaves_the_files_of_another_vm_alone() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    // The runtime directory was taken over after the VM of the lease was gone.
+    let other = json!({"instance_id": "other", "pid": null, "pid_start_ticks": null,
+        "aux_pid": null, "aux_pid_start_ticks": null});
+    fs::write(lease.runtime_dir.join(".instance.json"), other.to_string())?;
+    fs::write(lease.runtime_dir.join("other.raw"), "other disk")?;
+    host.request(on(&lease, "destroy_lease", json!({}))).await?;
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
+    assert_eq!(runtime_files(&lease)?, [".instance.json", "other.raw"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_and_replaced_leases_take_no_new_operations() -> TestResult {
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let (replaced, _) = host.create(json!({})).await?;
+    let (idle, _) = host.create(json!({})).await?;
+    let replaced = host.edit(&replaced.lease_id, |lease| lease.superseded = true)?;
+    let idle = host.edit(&idle.lease_id, |lease| lease.last_active_epoch_s -= 301)?;
+    let dir = host.path("dir");
+    for (lease, reason) in [(&replaced, "replaced"), (&idle, "expired")] {
+        for request in [
+            exec(lease, "true", json!({})),
+            on(
+                lease,
+                "sync_in",
+                json!({"host_dir": dir, "guest_dir": "/x"}),
+            ),
+            on(
+                lease,
+                "sync_out",
+                json!({"host_dir": dir, "guest_dir": "/x"}),
+            ),
+            on(
+                lease,
+                "diff",
+                json!({"baseline_dir": dir, "guest_dir": "/x"}),
+            ),
+            on(lease, "gui_launch", json!({"argv": ["x"]})),
+            on(lease, "screenshot", json!({"name": "x", "source": "host"})),
+            on(lease, "tcp_forward", json!({"guest_port": 1})),
+        ] {
+            let err = host.refused(request.clone()).await?;
+            assert_eq!(err.exit_code, GantryExitCode::Usage, "{request}");
+            assert!(err.message.contains(reason), "{err}");
+        }
+        assert_eq!(
+            host.stored(&lease.lease_id)?.last_active_epoch_s,
+            lease.last_active_epoch_s
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_idle_timer_starts_again_when_an_operation_ends() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(json!({"idle_timeout_secs": 1})).await?;
+    host.shell(&lease, "sleep 2.5").await?;
+    assert_eq!(host.shell(&lease, "echo hi").await?.stdout, "hi\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_idle_lease_is_reaped_but_a_busy_one_is_not() -> TestResult {
     let host = Host::start().await?;
@@ -305,18 +422,7 @@ fn with_cede(config: &mut DaemonConfig, dir: &Path) -> TestResult {
 
 #[tokio::test]
 async fn time_paused_by_cede_is_neither_idle_time_nor_command_time() -> TestResult {
-    let mut installed = Ok(());
-    let bin = tempfile::tempdir()?;
-    let host = Host::start_with(FakeGuest::default(), |config| {
-        installed = with_cede(config, bin.path());
-    })
-    .await?;
-    installed?;
-    let view = |paused, total: u64| {
-        json!({"stale": false, "paused": paused,
-               "guard": {"stopped": false, "pause_count": 1, "pause_total_ms": total}})
-    };
-    set_pause(bin.path(), &view(false, 0))?;
+    let (host, bin) = cede_host().await?;
     let (lease, _) = host.create(json!({"idle_timeout_secs": 2})).await?;
 
     set_pause(bin.path(), &view(true, 1000))?;
@@ -366,6 +472,93 @@ async fn time_paused_by_cede_is_neither_idle_time_nor_command_time() -> TestResu
         Ok(host.stored(&lease.lease_id)?.state == LeaseState::Released)
     })
     .await?;
+    Ok(())
+}
+
+fn view(paused: bool, total_ms: u64) -> Value {
+    json!({"stale": false, "paused": paused,
+           "guard": {"stopped": false, "pause_count": 1, "pause_total_ms": total_ms}})
+}
+
+/// A host with a `cede` that reports no pause yet, and the directory for `set_pause`.
+async fn cede_host() -> TestResult<(Host, TempDir)> {
+    let mut installed = Ok(());
+    let bin = tempfile::tempdir()?;
+    let host = Host::start_with(FakeGuest::default(), |config| {
+        installed = with_cede(config, bin.path());
+    })
+    .await?;
+    installed?;
+    set_pause(bin.path(), &view(false, 0))?;
+    Ok((host, bin))
+}
+
+#[tokio::test]
+async fn a_vm_that_cede_paused_survives_a_daemon_restart() -> TestResult {
+    let (mut host, bin) = cede_host().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    // The lease has been idle for 1000 of its 300 seconds. Cede paused the VM meanwhile, or not.
+    for (paused, total_ms, survives) in [
+        (true, 5000, true),
+        (false, 1_005_000, true),
+        (false, 1_005_000, false),
+    ] {
+        host.edit(&lease.lease_id, |lease| lease.last_active_epoch_s -= 1000)?;
+        set_pause(bin.path(), &view(paused, total_ms))?;
+        host = host.restart().await?;
+        let stored = host.stored(&lease.lease_id)?;
+        assert_eq!(stored.state == LeaseState::Ready, survives, "{stored:?}");
+        let destroys = host.backend.destroys.load(Ordering::Relaxed);
+        assert_eq!(destroys, usize::from(!survives));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pause_before_the_last_use_does_not_extend_the_idle_timer() -> TestResult {
+    let (host, bin) = cede_host().await?;
+    set_pause(bin.path(), &view(false, 5_000_000))?;
+    let (at_ready, _) = host.create(json!({})).await?;
+    assert_eq!(at_ready.pause_total_ms_baseline, 5_000_000);
+    let (used, _) = host.create(json!({})).await?;
+    set_pause(bin.path(), &view(false, 9_000_000))?;
+    host.shell(&used, "true").await?;
+    set_pause(bin.path(), &view(false, 9_001_000))?;
+    let used = host.edit(&used.lease_id, |lease| lease.last_active_epoch_s -= 1000)?;
+    host.reconcile().await?;
+    assert_eq!(host.stored(&used.lease_id)?.state, LeaseState::Released);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_paused_keyed_lease_is_not_replaced() -> TestResult {
+    let (host, bin) = cede_host().await?;
+    let key = json!({"idempotency_key": "k"});
+    let (lease, _) = host.create(key.clone()).await?;
+    host.edit(&lease.lease_id, |lease| lease.last_active_epoch_s -= 1000)?;
+    set_pause(bin.path(), &view(true, 5000))?;
+    let (again, created) = host.create(key).await?;
+    assert_eq!((again.lease_id, created), (lease.lease_id, false));
+    Ok(())
+}
+
+/// The guest gets the request only after longer than a running guest may take to answer.
+#[tokio::test]
+async fn a_command_can_start_in_a_vm_that_cede_has_paused() -> TestResult {
+    let (host, bin) = cede_host().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    set_pause(bin.path(), &view(true, 1000))?;
+    host.guest.stall("exec_start", Duration::from_millis(6500));
+    let request = exec(&lease, "echo done", json!({"timeout_secs": 1}));
+    let DaemonResponse::ExecFinished(result) = host.request(request).await? else {
+        return Err("unexpected response".into());
+    };
+    assert_eq!(
+        (result.exit_code, result.stdout.as_str()),
+        (GantryExitCode::Ok, "done\n"),
+        "{}",
+        result.detail
+    );
     Ok(())
 }
 

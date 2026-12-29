@@ -9,12 +9,13 @@ use gantry_daemon::{Backends, DaemonConfig, DaemonRequest, DaemonResponse, Lease
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
     CloudHypervisorBackend, GantryExitCode, LaunchMode, LeaseRecord, LeaseState, LeaseStore,
-    QemuDesktopBackend, pid_matches_live_process,
+    QemuDesktopBackend, pid_matches_live_process, read_linux_pid_start_ticks,
 };
 use serde_json::json;
 
 use crate::support::{
-    FakeGuest, Host, OWNER, TestResult, boot_spec, eventually, install, sh, spec,
+    FakeGuest, Host, NO_FILES, OWNER, TestResult, boot_spec, eventually, install, runtime_files,
+    sh, spec,
 };
 
 fn is_running(lease: &LeaseRecord) -> bool {
@@ -74,7 +75,133 @@ async fn a_dead_vm_is_released_only_once_its_teardown_succeeds() -> TestResult {
     host.backend.fail_destroy.store(false, Ordering::Relaxed);
     let host = host.restart().await?;
     assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
-    assert!(!lease.runtime_dir.exists());
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recovered_handle_comes_from_the_lease_and_not_from_the_marker() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    assert!(lease.instance_id.is_some());
+    // The lease has lost its VMM, but not the helper process.
+    let helper = std::process::id();
+    let ticks = read_linux_pid_start_ticks(helper);
+    host.edit(&lease.lease_id, |lease| {
+        (lease.pid, lease.pid_start_ticks) = (None, None);
+        (lease.aux_pid, lease.aux_pid_start_ticks) = (Some(helper), ticks);
+    })?;
+    let forged = json!({"instance_id": "forged", "pid": lease.pid, "aux_pid": null,
+        "pid_start_ticks": lease.pid_start_ticks, "aux_pid_start_ticks": null,
+        "cede_job_id": "forged", "launch_mode": "cede"});
+    fs::write(lease.runtime_dir.join(".instance.json"), forged.to_string())?;
+    let host = host.restart().await?;
+    let destroyed = host
+        .backend
+        .destroyed
+        .lock()
+        .map_err(|err| err.to_string())?;
+    let handle = destroyed.as_ref().ok_or("nothing was destroyed")?;
+    assert_eq!(handle.instance_id, lease.instance_id);
+    assert_eq!((handle.pid, handle.cede_job_id.as_ref()), (None, None));
+    assert_eq!(
+        (handle.aux_pid, handle.aux_pid_start_ticks),
+        (Some(helper), ticks)
+    );
+    assert_eq!(handle.launch_mode, LaunchMode::Direct);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_vm_keeps_its_disk_however_often_teardown_is_retried() -> TestResult {
+    for restarts in [false, true] {
+        let mut host = Host::start().await?;
+        host.backend.fail_destroy.store(true, Ordering::Relaxed);
+        let run = spec(json!([sh("exit 1")]), json!({"keep_on_fail_secs": 600}));
+        let err = host.refused(json!({"type": "run", "spec": run})).await?;
+        assert_eq!(err.exit_code, GantryExitCode::Undetermined);
+        let lease = host.only_lease()?;
+        assert_eq!(lease.state, LeaseState::Destroying);
+        assert!(lease.retain_for_forensics && lease.runtime_dir.join("kept/rootfs.raw").exists());
+
+        // The failed attempt got as far as deleting the disk of the VM.
+        fs::remove_file(lease.runtime_dir.join("rootfs.raw"))?;
+        if restarts {
+            host = host.restart().await?;
+            assert_eq!(host.only_lease()?.state, LeaseState::Destroying);
+        }
+        host.backend.fail_destroy.store(false, Ordering::Relaxed);
+        if restarts {
+            host = host.restart().await?;
+        } else {
+            host.reconcile().await?;
+        }
+        let lease = host.only_lease()?;
+        assert_eq!(lease.state, LeaseState::KeptForForensics);
+        assert_eq!(runtime_files(&lease)?, ["kept"]);
+        let disk = lease.runtime_dir.join("kept/rootfs.raw");
+        assert_eq!(fs::read_to_string(disk)?, "guest disk");
+        assert!(lease.artifact_dir.ok_or("no artifacts")?.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_vm_whose_disk_cannot_be_kept_is_not_destroyed() -> TestResult {
+    let host = Host::start().await?;
+    let (started, go) = (host.path("started"), host.path("go"));
+    let script = format!(
+        "touch {}; while [ ! -e {} ]; do sleep 0.01; done; exit 1",
+        started.display(),
+        go.display()
+    );
+    let run = spec(json!([sh(&script)]), json!({"keep_on_fail_secs": 600}));
+    let run = host.refused(json!({"type": "run", "spec": run}));
+    let block = async {
+        eventually("command started", || Ok(started.exists())).await?;
+        // Something that is not a copy of the disk is in the way.
+        let kept = host.only_lease()?.runtime_dir.join("kept");
+        fs::create_dir(&kept)?;
+        fs::write(kept.join("unrelated"), "")?;
+        fs::write(&go, "")?;
+        TestResult::Ok(())
+    };
+    let (err, blocked) = tokio::join!(run, block);
+    blocked?;
+    assert_eq!(err?.exit_code, GantryExitCode::Undetermined);
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Destroying);
+    assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 0);
+    assert!(lease.runtime_dir.join("rootfs.raw").exists());
+
+    fs::remove_dir_all(lease.runtime_dir.join("kept"))?;
+    host.reconcile().await?;
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::KeptForForensics);
+    assert_eq!(runtime_files(&lease)?, ["kept"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_evidence_is_deleted_even_if_a_restart_interrupts_that() -> TestResult {
+    let host = Host::start().await?;
+    let run = spec(json!([sh("exit 1")]), json!({"keep_on_fail_secs": 600}));
+    host.run(run).await?;
+    let lease = host.only_lease()?;
+    let artifacts = lease.artifact_dir.clone().ok_or("no artifacts")?;
+    assert_eq!(lease.state, LeaseState::KeptForForensics);
+    host.edit(&lease.lease_id, |lease| lease.last_active_epoch_s -= 1000)?;
+
+    host.backend.fail_destroy.store(true, Ordering::Relaxed);
+    let host = host.restart().await?;
+    let pending = host.only_lease()?;
+    assert_eq!(pending.state, LeaseState::Destroying);
+    assert!(pending.cleanup_artifacts_on_release && artifacts.exists());
+
+    host.backend.fail_destroy.store(false, Ordering::Relaxed);
+    let host = host.restart().await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::Released);
+    assert!(runtime_files(&lease)?.is_empty() && !artifacts.exists());
     Ok(())
 }
 
@@ -166,7 +293,6 @@ async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResu
         state: LeaseState::Booting,
         pid: None,
         pid_start_ticks: None,
-        launch_mode: LaunchMode::Unknown,
         ..booting.clone()
     })?;
     assert!(is_running(&booting));
@@ -176,8 +302,9 @@ async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResu
         Ok(store.get(&lease.lease_id)?.ok_or("no lease")?.state)
     };
     assert_eq!(state(&died)?, LeaseState::Released);
-    assert_eq!(state(&booting)?, LeaseState::Released);
-    assert!(!is_running(&booting) && !booting.runtime_dir.exists());
+    // The lease does not name its VMM, so that must not be guessed: its disk stays while it runs.
+    assert_eq!(state(&booting)?, LeaseState::Destroying);
+    assert!(is_running(&booting) && booting.runtime_dir.join("rootfs.raw").exists());
 
     assert_eq!(state(&ready)?, LeaseState::Ready);
     let destroy = json!({"type": "destroy_lease", "lease_id": ready.lease_id, "owner": OWNER});
@@ -186,6 +313,11 @@ async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResu
         matches!(response, DaemonResponse::LeaseDestroyed { .. }),
         "{response:?}"
     );
-    assert!(!is_running(&ready) && !ready.runtime_dir.exists());
+    assert!(!is_running(&ready) && runtime_files(&ready)?.is_empty());
+
+    kill(&booting).await?;
+    manager.sweep().await?;
+    assert_eq!(state(&booting)?, LeaseState::Released);
+    assert_eq!(runtime_files(&booting)?, NO_FILES);
     Ok(())
 }

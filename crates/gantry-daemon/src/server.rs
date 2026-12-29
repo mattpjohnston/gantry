@@ -1,7 +1,6 @@
 //! The Unix socket of the daemon.
 
 use std::fs::{self, DirBuilder, Permissions};
-use std::future::pending;
 use std::io;
 use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -11,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gantry_guest_protocol::{AgentRequest, ExecHandle, StreamEvent};
-use gantry_vm::GantryExitCode;
+use gantry_vm::{GantryExitCode, LeaseRecord};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
@@ -129,13 +128,13 @@ async fn serve(manager: Arc<LeaseManager>, mut stream: UnixStream) {
             owner,
             guest_port,
         }) => match manager.open_forward(&lease_id, &owner, guest_port).await {
-            Ok((slot, guest)) => {
+            Ok((slot, lease, guest)) => {
                 if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
                     .await
                     .is_ok()
                 {
                     // The caller sees the connection close, whatever the reason.
-                    let _ = relay(&manager, &lease_id, &slot, guest, stream).await;
+                    let _ = relay(&manager, &lease, &slot, guest, stream).await;
                 }
                 return;
             }
@@ -170,18 +169,21 @@ impl LeaseManager {
         lease_id: &str,
         owner: &str,
         port: NonZeroU16,
-    ) -> Result<(Arc<Slot>, ExecHandle), DaemonError> {
+    ) -> Result<(Arc<Slot>, LeaseRecord, ExecHandle), DaemonError> {
         let (held, client) = self.acquire(lease_id, owner).await?;
         let opened = guest::open(&client, AgentRequest::TcpForwardStart { port });
         let (_, stream) = self.bounded(&held, opened).await?;
-        Ok((held.slot, stream))
+        Ok((held.slot, held.lease, stream))
     }
 }
 
 /// Copies bytes both ways until the guest closes the stream, the caller is gone, or the lease ends.
+///
+/// Once the caller has finished sending, the guest gets that end of input and can still reply. The
+/// stream closes if it then sends nothing for `half_closed_timeout`.
 async fn relay(
     manager: &LeaseManager,
-    lease_id: &str,
+    lease: &LeaseRecord,
     slot: &Slot,
     guest: ExecHandle,
     stream: UnixStream,
@@ -192,21 +194,22 @@ async fn relay(
     } = guest;
     let (mut from_caller, mut to_caller) = stream.into_split();
     let active = AtomicBool::new(false);
+    let received = AtomicBool::new(false);
     let upload = async {
         let mut buffer = vec![0; 16 * 1024];
         loop {
             let len = from_caller.read(&mut buffer).await?;
+            if len == 0 {
+                let _ = input.close().await;
+                return Ok::<_, io::Error>(());
+            }
             let mut rest = &buffer[..len];
             while !rest.is_empty() {
                 let Ok(sent) = input.send(rest).await else {
                     // The guest has closed the stream. Deliver what it sent before that.
-                    return pending().await;
+                    return Ok(());
                 };
                 rest = &rest[sent..];
-            }
-            if len == 0 {
-                let _ = input.close().await;
-                return pending().await;
             }
             active.store(true, Ordering::Relaxed);
         }
@@ -215,20 +218,37 @@ async fn relay(
         while let Ok(StreamEvent::Data(frame)) = output.recv().await {
             to_caller.write_all(&frame.payload).await?;
             active.store(true, Ordering::Relaxed);
+            received.store(true, Ordering::Relaxed);
         }
         Ok(())
+    };
+    let copy = async {
+        tokio::pin!(download);
+        tokio::select! {
+            result = &mut download => return result,
+            result = upload => result?,
+        }
+        let silent = async {
+            received.store(true, Ordering::Relaxed);
+            while received.swap(false, Ordering::Relaxed) {
+                sleep(manager.config.half_closed_timeout).await;
+            }
+        };
+        tokio::select! {
+            result = download => result,
+            () = silent => Ok(()),
+        }
     };
     let keep_alive = async {
         loop {
             sleep(KEEPALIVE).await;
             if active.swap(false, Ordering::Relaxed) {
-                let _ = manager.renew(lease_id);
+                let _ = manager.renew(lease, |_| {}).await;
             }
         }
     };
     tokio::select! {
-        result = upload => result,
-        result = download => result,
+        result = copy => result,
         () = keep_alive => Ok(()),
         () = slot.stop.wait() => Ok(()),
         () = manager.shutdown.wait() => Ok(()),

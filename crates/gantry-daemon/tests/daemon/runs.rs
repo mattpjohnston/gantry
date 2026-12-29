@@ -1,13 +1,20 @@
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use gantry_daemon::DaemonResponse;
 use gantry_guest_protocol::ProtocolError;
 use gantry_policy::AdmissionMode;
-use gantry_vm::{AdmissionWrapper, GantryExitCode, GantryReceipt, LeaseState, ScreenshotSource};
+use gantry_vm::{
+    AdmissionWrapper, GantryExitCode, GantryReceipt, LaunchMode, LeaseState, ScreenshotSource,
+};
 use serde_json::{Value, json};
 
-use crate::support::{FakeGuest, Host, TestResult, eventually, sh, spec};
+use crate::support::{
+    FakeGuest, Host, NO_FILES, OWNER, TestResult, eventually, exec, merge, restore_ledger,
+    runtime_files, sh, spec,
+};
 
 #[tokio::test]
 async fn run_copies_the_workspace_reports_evidence_and_destroys_the_vm() -> TestResult {
@@ -56,7 +63,7 @@ async fn run_copies_the_workspace_reports_evidence_and_destroys_the_vm() -> Test
     }
     let lease = host.only_lease()?;
     assert_eq!(lease.state, LeaseState::Released);
-    assert!(!lease.runtime_dir.exists());
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
     Ok(())
 }
 
@@ -145,8 +152,8 @@ async fn success_is_undetermined_until_teardown_is_proven() -> TestResult {
 
     host.backend.fail_destroy.store(false, Ordering::Relaxed);
     let (released, pending) = host.reconcile().await?;
-    assert_eq!((released, pending.len()), (vec![lease.lease_id], 0));
-    assert!(!lease.runtime_dir.exists());
+    assert_eq!((released, pending.len()), (vec![lease.lease_id.clone()], 0));
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
     Ok(())
 }
 
@@ -175,7 +182,7 @@ async fn a_failed_run_keeps_its_disk_but_not_its_vm() -> TestResult {
         Ok(host.stored(&lease.lease_id)?.state == LeaseState::Released)
     })
     .await?;
-    assert!(!lease.runtime_dir.exists());
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
     assert!(!lease.artifact_dir.ok_or("no artifacts")?.exists());
 
     // Nothing is kept after a success.
@@ -345,6 +352,181 @@ async fn a_repeated_run_returns_the_receipt_of_the_first() -> TestResult {
     let (first, second) = tokio::join!(host.run(run.clone()), host.run(run));
     assert_eq!(first?.0, second?.0);
     assert_eq!(fs::read_to_string(log)?, "ran\n");
+    Ok(())
+}
+
+/// A command that creates the first file, then runs until the second one exists.
+fn hold_until(started: &Path, go: &Path) -> String {
+    let (started, go) = (started.display(), go.display());
+    format!("touch {started}; while [ ! -e {go} ]; do sleep 0.01; done")
+}
+
+#[tokio::test]
+async fn a_queued_run_never_gets_the_receipt_of_an_earlier_run() -> TestResult {
+    let host = Host::start().await?;
+    let key = json!({"idempotency_key": "k"});
+    let (lease, _) = host.create(key.clone()).await?;
+    let run = spec(json!([sh("true")]), key);
+    let (receipt, _) = host.run(run.clone()).await?;
+    assert_eq!((receipt.exit_code, &receipt.lease_id), (0, &lease.lease_id));
+
+    // While a command runs, a destroy that will fail and then the same run queue up behind it.
+    host.backend.fail_destroy.store(true, Ordering::Relaxed);
+    let (started, go) = (host.path("started"), host.path("go"));
+    let script = hold_until(&started, &go);
+    let busy = host.shell(&lease, &script);
+    let destroy = async {
+        eventually("command started", || Ok(started.exists())).await?;
+        let destroy = json!({"type": "destroy_lease", "lease_id": lease.lease_id, "owner": OWNER});
+        host.refused(destroy).await
+    };
+    let queued = async {
+        eventually("command started", || Ok(started.exists())).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        host.refused(json!({"type": "run", "spec": run})).await
+    };
+    let release = async {
+        eventually("command started", || Ok(started.exists())).await?;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        Ok(fs::write(&go, "")?) as TestResult
+    };
+    let (busy, destroyed, queued, released) = tokio::join!(busy, destroy, queued, release);
+    released?;
+    assert_eq!(busy?.exit_code, GantryExitCode::Ok);
+    assert_eq!(destroyed?.exit_code, GantryExitCode::Undetermined);
+    let err = queued?;
+    assert_eq!(err.exit_code, GantryExitCode::InfraFailed, "{err}");
+    assert!(err.receipt.is_none(), "{err:?}");
+    assert_eq!(host.only_lease()?.state, LeaseState::Destroying);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_identical_run_shares_the_outcome_of_a_run_in_progress() -> TestResult {
+    let host = Host::start().await?;
+    host.backend.fail_destroy.store(true, Ordering::Relaxed);
+    let (started, go, other) = (host.path("started"), host.path("go"), host.path("other"));
+    let key = json!({"idempotency_key": "k"});
+    let first = spec(json!([sh(&hold_until(&started, &go))]), key.clone());
+    let different = spec(json!([sh(&format!("touch {}", other.display()))]), key);
+    let request = |spec: &Value| json!({"type": "run", "spec": spec});
+    let later = async |spec: &Value| {
+        eventually("first run started", || Ok(started.exists())).await?;
+        host.refused(request(spec)).await
+    };
+    let release = async {
+        eventually("first run started", || Ok(started.exists())).await?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        Ok(fs::write(&go, "")?) as TestResult
+    };
+    let (ran, same, different, released) = tokio::join!(
+        host.refused(request(&first)),
+        later(&first),
+        later(&different),
+        release
+    );
+    released?;
+    let (ran, same, different) = (ran?, same?, different?);
+    // Its teardown is not proven, and the request that waited for it must hear so too.
+    assert_eq!(ran.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(same.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(
+        ran.receipt.ok_or("no receipt")?,
+        same.receipt.ok_or("no receipt")?
+    );
+    assert_eq!(different.exit_code, GantryExitCode::InfraFailed);
+    assert!(different.receipt.is_none() && !other.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_ledger_failure_after_boot_is_undetermined_and_stops_the_vm() -> TestResult {
+    for during_boot in [true, false] {
+        let host = Host::start().await?;
+        let state_dir = host.config.state_dir.clone();
+        let step = if during_boot {
+            let mut ledger = host
+                .backend
+                .lose_ledger
+                .lock()
+                .map_err(|err| err.to_string())?;
+            *ledger = Some(state_dir.clone());
+            "true".to_owned()
+        } else {
+            format!("mv {0}/leases {0}/leases.away", state_dir.display())
+        };
+        let run = json!({"type": "run", "spec": spec(json!([sh(&step)]), json!({}))});
+        let err = host.refused(run).await?;
+        assert_eq!(err.exit_code, GantryExitCode::Undetermined, "{err}");
+        let receipt = err.receipt.ok_or("no receipt")?;
+        assert_eq!(
+            (receipt.exit_code, receipt.host_observed.destroyed),
+            (3, false)
+        );
+        // The VM does not run on just because nothing could be recorded.
+        assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 1);
+
+        restore_ledger(&state_dir)?;
+        let lease = host.stored(&receipt.lease_id)?;
+        if during_boot {
+            // What a later daemon would have to go by was recorded before the boot.
+            assert_eq!(
+                (lease.state, lease.pid, lease.launch_mode),
+                (LeaseState::Booting, None, LaunchMode::Direct)
+            );
+            assert!(lease.instance_id.is_some());
+        }
+        host.reconcile().await?;
+        assert_eq!(host.stored(&receipt.lease_id)?.state, LeaseState::Released);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filtered_networking_is_refused_while_nothing_can_enforce_it() -> TestResult {
+    let host = Host::start().await?;
+    let network = json!({"network": {"mode": "filtered", "tap_device": "tap0",
+        "guest_ip": "10.0.0.2", "host_ip": "10.0.0.1", "cache_proxy_port": null,
+        "allow_host_dns": false}});
+    let create = json!({"type": "create_lease", "owner": OWNER, "os": "linux",
+        "boot": crate::support::boot(), "vcpus": 1, "memory_mib": 64, "ttl_secs": 600,
+        "idle_timeout_secs": 300});
+    let run = json!({"type": "run", "spec": spec(json!([sh("true")]), network.clone())});
+    for request in [merge(create, network), run] {
+        let err = host.refused(request).await?;
+        assert_eq!(err.exit_code, GantryExitCode::PolicyDenied);
+        assert!(err.message.contains("gantry-net-helper"), "{err}");
+    }
+    let leases = host.request(json!({"type": "list_leases"})).await?;
+    assert!(matches!(leases, DaemonResponse::Leases { leases } if leases.is_empty()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_screenshots_do_not_need_a_guest_that_answers() -> TestResult {
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let (lease, _) = host.create(json!({})).await?;
+    host.guest.stall("", Duration::from_hours(1));
+    for (source, limit) in [("host", 2), ("auto", 15)] {
+        let request = json!({"type": "screenshot", "lease_id": lease.lease_id, "owner": OWNER,
+            "name": source, "source": source});
+        let limit = Duration::from_secs(limit);
+        let response = tokio::time::timeout(limit, host.request(request)).await??;
+        let DaemonResponse::ScreenshotSaved { screenshot } = response else {
+            return Err("unexpected response".into());
+        };
+        assert_eq!(screenshot.source, ScreenshotSource::HostQmp);
+        assert_eq!(fs::read_to_string(&screenshot.path)?, "P6 host frame");
+    }
+    // The lease is still usable once the guest answers again.
+    *host.guest.stall.lock().map_err(|err| err.to_string())? = None;
+    host.guest.crash();
+    host.guest.offline.store(false, Ordering::Relaxed);
+    let request = exec(&lease, "echo hi", json!({}));
+    assert!(matches!(
+        host.request(request).await?,
+        DaemonResponse::ExecFinished(result) if result.stdout == "hi\n"
+    ));
     Ok(())
 }
 

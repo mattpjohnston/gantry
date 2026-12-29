@@ -7,9 +7,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often to ask whether a pause has ended.
+const PAUSED_POLL: Duration = Duration::from_secs(1);
 
 /// `pause_total_ms` includes the pause in progress.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,42 @@ impl PauseProbe {
                 parse_pause_status(&String::from_utf8_lossy(&output.stdout))
             }
             _ => CedePauseStatus::default(),
+        }
+    }
+
+    /// Starts a time limit that does not count the time for which Cede keeps the VM paused.
+    pub(crate) async fn limit(&self, limit: Duration) -> UnpausedLimit<'_> {
+        let paused_before_ms = self.status().await.pause_total_ms;
+        UnpausedLimit {
+            probe: self,
+            end: Instant::now() + limit,
+            paused_before_ms,
+        }
+    }
+}
+
+pub(crate) struct UnpausedLimit<'a> {
+    probe: &'a PauseProbe,
+    end: Instant,
+    paused_before_ms: u64,
+}
+
+impl UnpausedLimit<'_> {
+    /// Waits until the VM has run for the whole limit.
+    pub(crate) async fn reached(&self) {
+        let mut wake = self.end;
+        loop {
+            sleep_until(wake).await;
+            let pause = self.probe.status().await;
+            let paused_ms = pause.pause_total_ms.saturating_sub(self.paused_before_ms);
+            let (now, end) = (Instant::now(), self.end + Duration::from_millis(paused_ms));
+            if pause.paused {
+                wake = now + PAUSED_POLL;
+            } else if end > now {
+                wake = end;
+            } else {
+                return;
+            }
         }
     }
 }

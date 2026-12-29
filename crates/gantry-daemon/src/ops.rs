@@ -4,12 +4,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gantry_guest_protocol::{AgentRequest, GuestClient};
 use gantry_vm::{
     GantryExitCode, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence,
     ScreenshotSource, check_owner_permission, now_epoch_secs,
 };
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::guest;
@@ -17,6 +19,10 @@ use crate::manager::{Held, LeaseManager};
 use crate::protocol::{DaemonError, DaemonRequest, DaemonResponse, SCHEMA_V1};
 use crate::run::artifact_dir;
 use crate::templates::is_safe_name;
+
+/// How long an `Auto` screenshot waits for the guest to connect, and again for its picture. Shorter
+/// than a call to the guest may take, so that a slow guest keeps its connection.
+const AUTO_GUEST_LIMIT: Duration = Duration::from_secs(4);
 
 impl LeaseManager {
     /// Serves one request. Do not drop the future early, because it may have to destroy a VM.
@@ -99,7 +105,7 @@ impl LeaseManager {
                 absolute(&host_dir)?;
                 let (held, client) = self.acquire(&lease_id, &owner).await?;
                 let work = guest::sync_in(&client, &host_dir, &guest_dir);
-                let archive_bytes = self.bounded(&held, work).await?;
+                let archive_bytes = self.operate(&held, work).await?;
                 DaemonResponse::Synced { archive_bytes }
             }
             DaemonRequest::SyncOut {
@@ -113,7 +119,7 @@ impl LeaseManager {
                 let (held, client) = self.acquire(&lease_id, &owner).await?;
                 fs::create_dir_all(&host_dir)?;
                 let work = guest::sync_out(&client, &guest_dir, &host_dir);
-                let archive_bytes = self.bounded(&held, work).await?;
+                let archive_bytes = self.operate(&held, work).await?;
                 DaemonResponse::Synced { archive_bytes }
             }
             DaemonRequest::Diff {
@@ -134,7 +140,7 @@ impl LeaseManager {
                     guest::sync_out(&client, &guest_dir, &export).await?;
                     guest::write_diff(&baseline_dir, &export, &diff_path).await
                 };
-                let diff_bytes = self.bounded(&held, work).await;
+                let diff_bytes = self.operate(&held, work).await;
                 fs::remove_dir_all(&export)?;
                 DaemonResponse::DiffReady {
                     diff_path,
@@ -149,7 +155,7 @@ impl LeaseManager {
                 let (held, client) = self.acquire(&request.lease_id, &request.owner).await?;
                 let probe = self.probe(&held.lease);
                 let work = async { Ok(guest::exec(&client, request, &probe).await) };
-                DaemonResponse::ExecFinished(self.bounded(&held, work).await?)
+                DaemonResponse::ExecFinished(self.operate(&held, work).await?)
             }
             DaemonRequest::GuiLaunch {
                 lease_id,
@@ -170,7 +176,7 @@ impl LeaseManager {
                     wait_ms,
                 };
                 let work = guest::gui_launch(&client, request, wait_ms);
-                let (pid, desktop_state) = self.bounded(&held, work).await?;
+                let (pid, desktop_state) = self.operate(&held, work).await?;
                 DaemonResponse::GuiLaunched { pid, desktop_state }
             }
             DaemonRequest::Screenshot {
@@ -186,9 +192,17 @@ impl LeaseManager {
                         "invalid screenshot name {name:?}"
                     )));
                 }
-                let (held, client) = self.acquire(&lease_id, &owner).await?;
-                let work = self.screenshot(&held, &client, &name, source, output_path);
-                let screenshot = self.bounded(&held, work).await?;
+                let mut held = self.acquire_lease_handle(&lease_id, &owner).await?;
+                let client = match source {
+                    ScreenshotCaptureMode::Host => None,
+                    ScreenshotCaptureMode::Guest => Some(self.connect(&mut held).await?),
+                    ScreenshotCaptureMode::Auto => {
+                        let client = timeout(AUTO_GUEST_LIMIT, self.connect(&mut held)).await;
+                        client.ok().and_then(Result::ok)
+                    }
+                };
+                let work = self.screenshot(&held, client.as_ref(), &name, source, output_path);
+                let screenshot = self.operate(&held, work).await?;
                 DaemonResponse::ScreenshotSaved { screenshot }
             }
             DaemonRequest::DestroyLease {
@@ -226,14 +240,17 @@ impl LeaseManager {
         if created && let Err(err) = self.start(&mut reservation, spec).await {
             return Err(self.abandon(&mut reservation, spec, err).await);
         }
-        let lease = reservation.held.lease;
-        if lease.state != LeaseState::Ready {
+        let mut held = reservation.held;
+        if held.lease.state != LeaseState::Ready {
             return Err(DaemonError::infra(format!(
                 "lease `{}` of an earlier request with this key ended before it could be used",
-                lease.lease_id
+                held.lease.lease_id
             )));
         }
-        let lease = Box::new(self.renew(&lease.lease_id)?);
+        if !created {
+            self.admit(&mut held).await?;
+        }
+        let lease = Box::new(held.lease);
         Ok(DaemonResponse::LeaseCreated { lease, created })
     }
 
@@ -254,12 +271,12 @@ impl LeaseManager {
         }
     }
 
-    /// Saves a screenshot. `Auto` asks the guest first, and uses the host's view of the display if
-    /// the guest cannot capture its desktop.
+    /// Saves a screenshot. `Host` works without the guest. `Auto` asks the guest first, and uses the
+    /// host's view of the display if the guest does not answer or cannot capture its desktop.
     pub(crate) async fn screenshot(
         &self,
         held: &Held,
-        client: &GuestClient,
+        client: Option<&GuestClient>,
         name: &str,
         mode: ScreenshotCaptureMode,
         output_path: Option<PathBuf>,
@@ -271,7 +288,16 @@ impl LeaseManager {
         };
         let mut guest_error = None;
         if mode != ScreenshotCaptureMode::Host {
-            match guest::screenshot(client).await {
+            let shot = match client {
+                None => Err(DaemonError::infra("the guest agent does not answer")),
+                Some(client) if mode == ScreenshotCaptureMode::Guest => {
+                    guest::screenshot(client).await
+                }
+                Some(client) => timeout(AUTO_GUEST_LIMIT, guest::screenshot(client))
+                    .await
+                    .unwrap_or_else(|_| Err(DaemonError::infra("the guest took too long"))),
+            };
+            match shot {
                 Ok(shot) => {
                     let path = save_as("png");
                     fs::write(&path, &shot.png)?;

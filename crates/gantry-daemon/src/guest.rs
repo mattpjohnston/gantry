@@ -18,7 +18,6 @@ use gantry_vm::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, sleep_until};
 
 use crate::cede_pause::PauseProbe;
 use crate::protocol::{DaemonError, ExecRequest};
@@ -109,12 +108,33 @@ fn unexpected() -> DaemonError {
     DaemonError::undetermined("unexpected reply from the guest agent")
 }
 
+/// Calls the guest. Time that Cede keeps the VM paused does not count toward the limit.
+pub(crate) async fn call_unpaused(
+    client: &GuestClient,
+    request: AgentRequest,
+    limit: Duration,
+    probe: &PauseProbe,
+) -> Result<Reply, ProtocolError> {
+    let limit = probe.limit(limit).await;
+    tokio::select! {
+        biased;
+        reply = client.call(request, DAY) => reply,
+        () = limit.reached() => Err(ProtocolError::Timeout),
+    }
+}
+
 /// Starts a stream. An error with `InfraFailed` means that the guest did not start the operation.
 pub(crate) async fn open(
     client: &GuestClient,
     request: AgentRequest,
 ) -> Result<(AgentResponse, ExecHandle), DaemonError> {
-    match client.call(request, CALL_TIMEOUT).await {
+    started(client.call(request, CALL_TIMEOUT).await)
+}
+
+fn started(
+    reply: Result<Reply, ProtocolError>,
+) -> Result<(AgentResponse, ExecHandle), DaemonError> {
+    match reply {
         Ok(Reply {
             body,
             stream: Some(stream),
@@ -199,7 +219,6 @@ impl Output {
         probe: &PauseProbe,
     ) -> Result<End, DaemonError> {
         let allowed = Duration::from_secs(args.timeout_secs).min(DAY);
-        let paused_before = probe.status().await.pause_total_ms;
         // The guest clock runs on while Cede pauses the VM, so then only the host can time it.
         let (guest_timeout, grace) = if probe.has_job() {
             (DAY, Duration::ZERO)
@@ -215,28 +234,21 @@ impl Output {
             session: args.session,
             max_output_bytes: self.limit as u64,
         };
-        let started = Instant::now();
-        let (_, mut stream) = open(client, request).await?;
+        let limit = probe.limit(allowed + grace).await;
+        // Cede can pause the VM before it answers.
+        let reply = call_unpaused(client, request, CALL_TIMEOUT, probe).await;
+        let (_, mut stream) = started(reply)?;
         // There is no input. Failing to say so also ends the output below.
         let _ = stream.input.close().await;
-        let mut deadline = started + allowed + grace;
+        let timed_out = limit.reached();
+        tokio::pin!(timed_out);
         loop {
             let event = tokio::select! {
                 event = stream.output.recv() => event.map_err(|err| lost(&err))?,
-                () = sleep_until(deadline) => {
-                    let pause = probe.status().await;
-                    let paused_ms = pause.pause_total_ms.saturating_sub(paused_before);
-                    let extended = started + allowed + grace + Duration::from_millis(paused_ms);
-                    if pause.paused {
-                        deadline = Instant::now() + Duration::from_secs(1);
-                    } else if extended > Instant::now() {
-                        deadline = extended;
-                    } else {
-                        let _ = stream.input.cancel(CALL_TIMEOUT).await;
-                        self.truncated = true;
-                        return Ok(End::TimedOut);
-                    }
-                    continue;
+                () = &mut timed_out => {
+                    let _ = stream.input.cancel(CALL_TIMEOUT).await;
+                    self.truncated = true;
+                    return Ok(End::TimedOut);
                 }
             };
             match event {
@@ -431,7 +443,25 @@ async fn receive(
     }
 }
 
+/// Sends a `GuiLaunch` request. Errors do not have the values of its `secret_env`, which a guest can
+/// repeat in its replies.
 pub(crate) async fn gui_launch(
+    client: &GuestClient,
+    request: AgentRequest,
+    wait_ms: u64,
+) -> Result<(Option<u32>, DesktopState), DaemonError> {
+    let secrets = match &request {
+        AgentRequest::GuiLaunch { secret_env, .. } => secret_env.clone(),
+        _ => SecretEnv::default(),
+    };
+    let launched = launch(client, request, wait_ms).await;
+    launched.map_err(|err| DaemonError {
+        message: redact(err.message.as_bytes(), &secrets, false),
+        ..err
+    })
+}
+
+async fn launch(
     client: &GuestClient,
     request: AgentRequest,
     wait_ms: u64,

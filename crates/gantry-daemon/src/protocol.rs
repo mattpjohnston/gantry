@@ -200,7 +200,8 @@ pub enum DaemonResponse {
     TcpForwardReady,
     Reconciled {
         released: Vec<String>,
-        /// Teardown failed. These leases stay `destroying` and are retried.
+        /// Could not be torn down or checked. Leases whose teardown failed stay `destroying`. All
+        /// are retried.
         pending: Vec<String>,
     },
     ShuttingDown,
