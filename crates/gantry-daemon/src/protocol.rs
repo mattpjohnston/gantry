@@ -108,7 +108,8 @@ pub enum DaemonRequest {
     DestroyLease {
         lease_id: String,
         owner: String,
-        /// Interrupt the operation in progress instead of waiting for it.
+        /// Interrupt the operation in progress instead of waiting for it. Also delete the disk of a
+        /// failed VM that was to be kept, for example because it cannot be.
         #[serde(default)]
         force: bool,
     },

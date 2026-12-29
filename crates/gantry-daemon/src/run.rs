@@ -10,7 +10,7 @@ use gantry_vm::{
 };
 
 use crate::guest::{self, ExecResult};
-use crate::manager::{Held, LeaseManager, new_receipt, save_receipt};
+use crate::manager::{Ending, Held, LeaseManager, new_receipt, save_receipt};
 use crate::ops::{absolute, empty_dir};
 use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_output_bytes};
 
@@ -79,7 +79,7 @@ impl LeaseManager {
         let outcome = match outcome {
             // The VM belongs to whoever created the lease.
             outcome if !created => self.give_back(held, outcome).await,
-            Ok(()) => self.teardown(held, false).await,
+            Ok(()) => self.teardown(held, Ending::Done).await,
             Err(err) => Err(self.settle(held, err).await),
         };
         let exit_code = outcome

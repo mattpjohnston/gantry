@@ -85,21 +85,37 @@ pub(crate) struct UnpausedLimit<'a> {
 }
 
 impl UnpausedLimit<'_> {
+    /// The same limit, but `time` longer.
+    pub(crate) fn extended(&self, time: Duration) -> Self {
+        Self {
+            end: self.end + time,
+            ..*self
+        }
+    }
+
     /// Waits until the VM has run for the whole limit.
     pub(crate) async fn reached(&self) {
-        let mut wake = self.end;
-        loop {
+        while let Some(wake) = self.next_check().await {
             sleep_until(wake).await;
-            let pause = self.probe.status().await;
-            let paused_ms = pause.pause_total_ms.saturating_sub(self.paused_before_ms);
-            let (now, end) = (Instant::now(), self.end + Duration::from_millis(paused_ms));
-            if pause.paused {
-                wake = now + PAUSED_POLL;
-            } else if end > now {
-                wake = end;
-            } else {
-                return;
-            }
         }
+    }
+
+    /// Whether the VM has run for the whole limit. Asks Cede only if it can have.
+    pub(crate) async fn is_over(&self) -> bool {
+        self.next_check().await.is_none()
+    }
+
+    /// When the limit may be reached, or `None` once it is.
+    async fn next_check(&self) -> Option<Instant> {
+        if Instant::now() < self.end {
+            return Some(self.end);
+        }
+        let pause = self.probe.status().await;
+        let paused_ms = pause.pause_total_ms.saturating_sub(self.paused_before_ms);
+        let (now, end) = (Instant::now(), self.end + Duration::from_millis(paused_ms));
+        if pause.paused {
+            return Some(now + PAUSED_POLL);
+        }
+        (end > now).then_some(end)
     }
 }

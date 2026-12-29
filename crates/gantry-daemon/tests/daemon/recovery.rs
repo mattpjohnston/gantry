@@ -4,18 +4,20 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use gantry_daemon::{Backends, DaemonConfig, DaemonRequest, DaemonResponse, LeaseManager};
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
     CloudHypervisorBackend, GantryExitCode, LaunchMode, LeaseRecord, LeaseState, LeaseStore,
     QemuDesktopBackend, pid_matches_live_process, read_linux_pid_start_ticks,
+    terminate_verified_pid,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::support::{
-    FakeGuest, Host, NO_FILES, OWNER, TestResult, boot_spec, eventually, install, runtime_files,
-    sh, spec,
+    FakeGuest, Host, JOB, NO_FILES, OWNER, TestResult, boot_spec, eventually, install, lock_ledger,
+    runtime_files, sh, spec,
 };
 
 fn is_running(lease: &LeaseRecord) -> bool {
@@ -25,11 +27,9 @@ fn is_running(lease: &LeaseRecord) -> bool {
 }
 
 async fn kill(lease: &LeaseRecord) -> TestResult {
-    let pid = lease.pid.ok_or("no pid")?.to_string();
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &pid])
-        .status()?;
-    assert!(killed.success());
+    let pid = lease.pid.ok_or("no pid")?;
+    // Its parent is this process, which may not reap it.
+    let _ = terminate_verified_pid(pid, lease.pid_start_ticks).await;
     eventually("the VMM is dead", || Ok(!is_running(lease))).await
 }
 
@@ -146,9 +146,8 @@ async fn a_failed_vm_keeps_its_disk_however_often_teardown_is_retried() -> TestR
     Ok(())
 }
 
-#[tokio::test]
-async fn a_vm_whose_disk_cannot_be_kept_is_not_destroyed() -> TestResult {
-    let host = Host::start().await?;
+/// Fails a run whose disk is to be kept, once `plant` has put something in the way of `kept`.
+async fn fail_to_keep(host: &Host, plant: impl FnOnce(&Path) -> std::io::Result<()>) -> TestResult {
     let (started, go) = (host.path("started"), host.path("go"));
     let script = format!(
         "touch {}; while [ ! -e {} ]; do sleep 0.01; done; exit 1",
@@ -159,10 +158,9 @@ async fn a_vm_whose_disk_cannot_be_kept_is_not_destroyed() -> TestResult {
     let run = host.refused(json!({"type": "run", "spec": run}));
     let block = async {
         eventually("command started", || Ok(started.exists())).await?;
-        // Something that is not a copy of the disk is in the way.
         let kept = host.only_lease()?.runtime_dir.join("kept");
         fs::create_dir(&kept)?;
-        fs::write(kept.join("unrelated"), "")?;
+        plant(&kept)?;
         fs::write(&go, "")?;
         TestResult::Ok(())
     };
@@ -172,13 +170,102 @@ async fn a_vm_whose_disk_cannot_be_kept_is_not_destroyed() -> TestResult {
     let lease = host.only_lease()?;
     assert_eq!(lease.state, LeaseState::Destroying);
     assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 0);
-    assert!(lease.runtime_dir.join("rootfs.raw").exists());
+    let disk = fs::read_to_string(lease.runtime_dir.join("rootfs.raw"))?;
+    assert_eq!(disk, "guest disk");
+    Ok(())
+}
 
+#[tokio::test]
+async fn a_vm_whose_disk_cannot_be_kept_is_not_destroyed() -> TestResult {
+    let host = Host::start().await?;
+    fail_to_keep(&host, |kept| fs::write(kept.join("unrelated"), "")).await?;
+    let lease = host.only_lease()?;
     fs::remove_dir_all(lease.runtime_dir.join("kept"))?;
     host.reconcile().await?;
     let lease = host.only_lease()?;
     assert_eq!(lease.state, LeaseState::KeptForForensics);
     assert_eq!(runtime_files(&lease)?, ["kept"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_that_cannot_be_kept_is_deleted_only_by_force() -> TestResult {
+    let host = Host::start().await?;
+    fail_to_keep(&host, |kept| fs::write(kept.join("rootfs.raw"), "spoofed")).await?;
+    let lease = host.only_lease()?;
+    let artifacts = lease.artifact_dir.clone().ok_or("no artifacts")?;
+    // An older client does not send `force`.
+    let destroy = json!({"type": "destroy_lease", "lease_id": lease.lease_id, "owner": OWNER});
+    let err = host.refused(destroy.clone()).await?;
+    assert!(err.message.contains("force"), "{err}");
+    let host = host.restart().await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::Destroying);
+    assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 0);
+    assert!(is_running(&lease) && lease.runtime_dir.join("rootfs.raw").exists());
+
+    let mut forced = destroy;
+    forced["force"] = json!(true);
+    // The decision survives a teardown that fails, and then a restart.
+    host.backend.fail_destroy.store(true, Ordering::Relaxed);
+    host.refused(forced).await?;
+    host.backend.fail_destroy.store(false, Ordering::Relaxed);
+    let host = host.restart().await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::Released);
+    assert!(!is_running(&lease) && !artifacts.exists());
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    Ok(())
+}
+
+/// The first attempt to record the teardown fails, and the next one succeeds.
+#[tokio::test]
+async fn a_teardown_that_is_recorded_late_still_keeps_or_deletes_the_evidence() -> TestResult {
+    let host = Host::start().await?;
+    host.run(spec(
+        json!([sh("exit 1")]),
+        json!({"keep_on_fail_secs": 600}),
+    ))
+    .await?;
+    let kept = host.only_lease()?;
+    assert_eq!(kept.state, LeaseState::KeptForForensics);
+    host.backend.fail_destroy.store(true, Ordering::Relaxed);
+    let before = host.backend.destroys.load(Ordering::Relaxed);
+    // An update of a lease gives up after 5 seconds.
+    lock_ledger(&host.config.state_dir, Duration::from_secs(7))?;
+    host.refused(json!({"type": "destroy_lease", "lease_id": kept.lease_id, "owner": OWNER}))
+        .await?;
+    let pending = host.only_lease()?;
+    assert_eq!(host.backend.destroys.load(Ordering::Relaxed), before);
+    assert_eq!(pending.state, LeaseState::Destroying);
+    assert!(pending.cleanup_artifacts_on_release);
+    host.backend.fail_destroy.store(false, Ordering::Relaxed);
+    let host = host.restart().await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::Released);
+    assert!(!kept.artifact_dir.ok_or("no artifacts")?.exists());
+    assert_eq!(runtime_files(&pending)?, NO_FILES);
+
+    // The guest never answers, so the VM fails 2 seconds after it was booted.
+    let host = Host::start().await?;
+    host.guest.offline.store(true, Ordering::Relaxed);
+    host.backend.fail_destroy.store(true, Ordering::Relaxed);
+    let lock = async {
+        eventually("the VM is recorded", || {
+            let leases = LeaseStore::open(&host.config.state_dir)?.list(None)?;
+            Ok(leases.iter().any(|lease| lease.pid.is_some()))
+        })
+        .await?;
+        TestResult::Ok(lock_ledger(&host.config.state_dir, Duration::from_secs(9))?)
+    };
+    let (created, locked) = tokio::join!(host.create(json!({"keep_on_fail_secs": 600})), lock);
+    locked?;
+    assert!(created.is_err());
+    let failed = host.only_lease()?;
+    assert_eq!(host.backend.destroys.load(Ordering::Relaxed), 0);
+    assert_eq!(failed.state, LeaseState::Destroying);
+    assert!(failed.retain_for_forensics);
+    host.backend.fail_destroy.store(false, Ordering::Relaxed);
+    let host = host.restart().await?;
+    assert_eq!(host.only_lease()?.state, LeaseState::KeptForForensics);
+    assert_eq!(runtime_files(&failed)?, ["kept"]);
     Ok(())
 }
 
@@ -244,10 +331,33 @@ while True:
     conn.close()
 "#;
 
+/// Stands in for Cede, for one job. `cancel` asks `run` to stop the VMM, which it then reports.
+const FAKE_CEDE: &str = r#"#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+signal.alarm(60)  # do not outlive a failed test
+at = lambda name: os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), name)
+if sys.argv[1] == "run" and "--" in sys.argv:
+    vmm = subprocess.Popen(sys.argv[sys.argv.index("--") + 1:])
+    print("cede: receipt JOB", file=sys.stderr, flush=True)
+    while vmm.poll() is None and not os.path.exists(at("cancelled")):
+        time.sleep(0.01)
+    vmm.kill()
+    vmm.wait()
+    open(at("stopped"), "w").close()
+elif sys.argv[1] == "cancel":
+    open(at("cancelled"), "w").close()
+elif sys.argv[1] == "inspect":
+    stopped = os.path.exists(at("stopped"))
+    outcome = {"kind": "exited", "code": 0} if stopped else {"kind": "uncollected"}
+    view = {"stale": False, "state": "completed" if stopped else "running"}
+    print(json.dumps({"schema": 3, "outcome": outcome, "view": view}))
+"#;
+
 /// A manager with the real Cloud Hypervisor driver, which shares no memory with an earlier one.
-async fn open(dir: &Path) -> TestResult<Arc<LeaseManager>> {
+async fn open(dir: &Path, admission: AdmissionMode) -> TestResult<Arc<LeaseManager>> {
     let mut config = DaemonConfig::new(dir.join("state"));
-    config.admission = AdmissionMode::FallbackHost;
+    config.admission = admission;
+    config.cede_bin = dir.join("cede");
     config.politeness = PolitenessConfig {
         max_cpu_some_avg10: f64::MAX,
         max_io_some_avg10: f64::MAX,
@@ -255,7 +365,9 @@ async fn open(dir: &Path) -> TestResult<Arc<LeaseManager>> {
         min_free_memory_mib: 0,
     };
     let backends = Backends {
-        linux_direct: Arc::new(CloudHypervisorBackend::new(dir.join("fake-vmm"))),
+        linux_direct: Arc::new(
+            CloudHypervisorBackend::new(dir.join("fake-vmm")).with_cede_binary(dir.join("cede")),
+        ),
         qemu_uefi: Arc::new(QemuDesktopBackend::default()),
     };
     Ok(LeaseManager::open(config, backends, Arc::new(FakeGuest::default())).await?)
@@ -273,6 +385,82 @@ async fn create(manager: &Arc<LeaseManager>, dir: &Path) -> TestResult<LeaseReco
     }
 }
 
+/// Turns the lease of a running VM into what its daemon had recorded just before the boot.
+fn forget_boot(store: &LeaseStore, lease: &LeaseRecord) -> TestResult {
+    store.save(&LeaseRecord {
+        state: LeaseState::Booting,
+        pid: None,
+        pid_start_ticks: None,
+        cede_job_id: None,
+        ..lease.clone()
+    })?;
+    Ok(())
+}
+
+/// Turns the marker of a running VM into the reservation that its driver made just before the start.
+/// Returns the marker as it was.
+fn forget_vmm(lease: &LeaseRecord, pending: &str) -> TestResult<Value> {
+    let path = lease.runtime_dir.join(".instance.json");
+    let marker: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut reserved = marker.clone();
+    for field in ["pid", "pid_start_ticks", "cede_job_id"] {
+        reserved[field].take();
+    }
+    reserved[pending] = json!(true);
+    fs::write(&path, reserved.to_string())?;
+    Ok(marker)
+}
+
+#[tokio::test]
+async fn a_vm_whose_boot_the_daemon_did_not_survive_is_destroyed_unless_unproven() -> TestResult {
+    for (admission, launch_mode, pending) in [
+        (AdmissionMode::Cede, LaunchMode::Cede, "cede_job_pending"),
+        (
+            AdmissionMode::FallbackHost,
+            LaunchMode::Direct,
+            "spawn_pending",
+        ),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        install(&dir.join("fake-vmm"), FAKE_VMM)?;
+        install(&dir.join("cede"), &FAKE_CEDE.replace("JOB", JOB))?;
+        fs::write(dir.join("base.raw"), "disk")?;
+        let manager = open(dir, admission).await?;
+        let lease = create(&manager, dir).await?;
+        drop(manager);
+        assert_eq!(lease.launch_mode, launch_mode);
+        assert!(lease.boot_id.is_some() && is_running(&lease));
+
+        // The driver had not recorded what it was about to start.
+        let store = LeaseStore::open(dir.join("state"))?;
+        let stored =
+            || -> TestResult<LeaseRecord> { Ok(store.get(&lease.lease_id)?.ok_or("no lease")?) };
+        forget_boot(&store, &lease)?;
+        let marker = forget_vmm(&lease, pending)?;
+        let manager = open(dir, admission).await?;
+        assert_eq!(stored()?.state, LeaseState::Destroying);
+        assert!(is_running(&lease) && lease.runtime_dir.join("rootfs.raw").exists());
+        assert!(!dir.join("cancelled").exists());
+        drop(manager);
+
+        // It had, but the daemon had not.
+        let path = lease.runtime_dir.join(".instance.json");
+        fs::write(path, marker.to_string())?;
+        open(dir, admission).await?;
+        let released = stored()?;
+        assert_eq!(released.state, LeaseState::Released);
+        assert_eq!(released.boot_id, None);
+        assert!(!is_running(&lease));
+        assert_eq!(
+            dir.join("stopped").exists(),
+            admission == AdmissionMode::Cede
+        );
+        assert_eq!(runtime_files(&lease)?, NO_FILES);
+    }
+    Ok(())
+}
+
 /// The real driver refuses to destroy a VM whose handle does not match its own marker.
 #[tokio::test]
 async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResult {
@@ -280,24 +468,23 @@ async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResu
     let dir = temp.path();
     install(&dir.join("fake-vmm"), FAKE_VMM)?;
     fs::write(dir.join("base.raw"), "disk")?;
-    let manager = open(dir).await?;
+    let manager = open(dir, AdmissionMode::FallbackHost).await?;
     let died = create(&manager, dir).await?;
     let booting = create(&manager, dir).await?;
     let ready = create(&manager, dir).await?;
     drop(manager);
 
     kill(&died).await?;
-    // As if the daemon had died before it recorded what it booted.
+    // As if an older daemon, which did not record boot IDs, had died during the boot.
     let store = LeaseStore::open(dir.join("state"))?;
-    store.save(&LeaseRecord {
-        state: LeaseState::Booting,
-        pid: None,
-        pid_start_ticks: None,
+    let unidentified = LeaseRecord {
+        boot_id: None,
         ..booting.clone()
-    })?;
+    };
+    forget_boot(&store, &unidentified)?;
     assert!(is_running(&booting));
 
-    let manager = open(dir).await?;
+    let manager = open(dir, AdmissionMode::FallbackHost).await?;
     let state = |lease: &LeaseRecord| -> TestResult<LeaseState> {
         Ok(store.get(&lease.lease_id)?.ok_or("no lease")?.state)
     };

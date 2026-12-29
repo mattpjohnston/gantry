@@ -120,6 +120,10 @@ pub struct LeaseRecord {
     /// driver's own record of the runtime directory.
     #[serde(default)]
     pub instance_id: Option<String>,
+    /// The `VmHandle::boot_id` of its VM. Record it before boot, with `instance_id` and
+    /// `launch_mode`: if the daemon dies during the boot, teardown finds the VMM by these three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     /// The VM failed and its disk is to be kept. Record it before teardown starts, which then ends
     /// with [`LeaseStore::complete_forensic_retention`] however often it is retried.
     #[serde(default)]
@@ -586,6 +590,7 @@ impl LeaseStore {
             revision: 0,
             superseded: false,
             instance_id: None,
+            boot_id: None,
             retain_for_forensics: false,
             cleanup_artifacts_on_release: false,
             image_digest: None,
@@ -599,14 +604,16 @@ impl LeaseStore {
     /// Loads a lease by ID.
     pub fn get(&self, lease_id: &str) -> Result<Option<LeaseRecord>, VmError> {
         validate_lease_id(lease_id)?;
-        let path = self.lease_path(lease_id);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read(&path).map_err(|source| VmError::Io {
-            op: "read lease record",
-            source,
-        })?;
+        let raw = match fs::read(self.lease_path(lease_id)) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(VmError::Io {
+                    op: "read lease record",
+                    source,
+                });
+            }
+        };
         let parsed = serde_json::from_slice(&raw).map_err(|err| {
             VmError::ControlProtocol(format!("corrupt lease `{lease_id}`: {err}"))
         })?;
@@ -801,6 +808,7 @@ impl LeaseStore {
         lease.cede_job_id = None;
         lease.launch_mode = LaunchMode::Unknown;
         lease.instance_id = None;
+        lease.boot_id = None;
         lease.retain_for_forensics = false;
         if state == LeaseState::Released {
             lease.cleanup_artifacts_on_release = false;
@@ -1118,13 +1126,13 @@ pub fn now_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Removes a directory recursively if it exists.
+/// Removes a directory recursively if it exists. Fails if that cannot be told.
 pub fn remove_dir_if_exists(path: &Path) -> Result<(), VmError> {
-    if path.exists() {
-        fs::remove_dir_all(path).map_err(|source| VmError::Io {
+    match fs::remove_dir_all(path) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(VmError::Io {
             op: "remove_dir_all",
             source,
-        })?;
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }

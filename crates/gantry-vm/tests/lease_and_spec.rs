@@ -5,7 +5,8 @@ use std::path::Path;
 use gantry_vm::{
     CreateLeaseRequest, GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LaunchMode,
     LeaseRecord, LeaseState, LeaseStore, PidCheck, RunSpec, ScreenshotEvidence, ScreenshotSource,
-    VmError, check_owner_permission, check_pid, parse_proc_stat_start_ticks, sanitize_guest_output,
+    VmError, check_owner_permission, check_pid, parse_proc_stat_start_ticks, remove_dir_if_exists,
+    sanitize_guest_output,
 };
 use serde_json::{Value, json};
 
@@ -599,11 +600,12 @@ fn retention_marked_beforehand_can_be_completed_during_teardown() -> TestResult 
     let store = LeaseStore::open(tmp.path())?;
     for state in ["running", "destroying"] {
         let marked = json!({"state": state, "retain_for_forensics": true, "instance_id": "i",
-            "image_digest": "d", "egress_mode": "none", "config_fingerprint": "f"});
+            "boot_id": "b", "image_digest": "d", "egress_mode": "none", "config_fingerprint": "f"});
         let lease = seed(&store, &marked)?;
         let kept = store.complete_forensic_retention(&lease.lease_id, 1_500)?;
         assert_eq!(kept.kept_until_epoch_s(), Some(5_100));
-        assert!(!kept.retain_for_forensics && kept.instance_id.is_none());
+        assert!(!kept.retain_for_forensics);
+        assert_eq!((&kept.instance_id, &kept.boot_id), (&None, &None));
         // What the VM was stays known for receipts.
         assert_eq!(
             (
@@ -692,6 +694,40 @@ fn release_clears_live_pids_and_committed_memory() -> TestResult {
     assert_eq!((released.pid, released.pid_start_ticks), (None, None));
     assert_eq!(released.launch_mode, LaunchMode::Unknown);
     assert_eq!(store.total_committed_memory_mib()?, 0);
+    Ok(())
+}
+
+#[test]
+fn directory_that_cannot_be_reached_is_not_reported_as_removed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let (sealed, file) = (tmp.path().join("sealed"), tmp.path().join("file"));
+    let artifacts = sealed.join("artifacts");
+    fs::create_dir_all(artifacts.join("run"))?;
+    fs::write(&file, "")?;
+    remove_dir_if_exists(&tmp.path().join("missing"))?;
+
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000))?;
+    let unreachable = remove_dir_if_exists(&artifacts);
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700))?;
+    let not_a_dir = remove_dir_if_exists(&file.join("artifacts"));
+    for result in [unreachable, not_a_dir] {
+        assert!(matches!(result, Err(VmError::Io { .. })), "{result:?}");
+    }
+    remove_dir_if_exists(&artifacts)?;
+    assert!(!artifacts.exists());
+    Ok(())
+}
+
+#[test]
+fn lease_that_cannot_be_read_is_not_reported_as_missing() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let lease = seed(&store, &json!({}))?;
+    let leases = tmp.path().join("leases");
+    fs::rename(&leases, tmp.path().join("moved"))?;
+    fs::write(&leases, "")?;
+    assert!(store.get(&lease.lease_id).is_err());
     Ok(())
 }
 

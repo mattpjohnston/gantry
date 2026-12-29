@@ -25,7 +25,8 @@ use crate::protocol::{DaemonError, ExecRequest};
 const AGENT_VSOCK_PORT: u32 = 52000;
 /// How long the agent may take to answer a request that needs no work.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// The host ends an exec itself only if the guest has not done so this long after its timeout.
+/// How long after its timeout the guest may take to end an exec and send the rest of its output,
+/// before the host ends it.
 const GUEST_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 const MAX_PNG_BYTES: usize = 32 << 20;
 /// Leaves room for JSON escapes in a 64 MiB message.
@@ -160,7 +161,7 @@ pub(crate) async fn exec(
         ..Output::default()
     };
     let secrets = args.secret_env.clone();
-    let end = output.collect(client, args, probe).await;
+    let end = Box::pin(output.collect(client, args, probe)).await;
     let clean = |bytes: &[u8]| redact(bytes, &secrets, output.truncated);
     let (stdout, stderr) = (clean(&output.stdout), clean(&output.stderr));
     let (exit_code, detail) = match &end {
@@ -219,6 +220,9 @@ impl Output {
         probe: &PauseProbe,
     ) -> Result<End, DaemonError> {
         let allowed = Duration::from_secs(args.timeout_secs).min(DAY);
+        // Starts before the request is sent, so a guest that is slow to start the command gets no
+        // extra time.
+        let deadline = probe.limit(allowed).await;
         // The guest clock runs on while Cede pauses the VM, so then only the host can time it.
         let (guest_timeout, grace) = if probe.has_job() {
             (DAY, Duration::ZERO)
@@ -234,22 +238,36 @@ impl Output {
             session: args.session,
             max_output_bytes: self.limit as u64,
         };
-        let limit = probe.limit(allowed + grace).await;
-        // Cede can pause the VM before it answers.
-        let reply = call_unpaused(client, request, CALL_TIMEOUT, probe).await;
-        let (_, mut stream) = started(reply)?;
-        // There is no input. Failing to say so also ends the output below.
-        let _ = stream.input.close().await;
-        let timed_out = limit.reached();
-        tokio::pin!(timed_out);
+        let start = async {
+            // Cede can pause the VM before it answers.
+            let reply = call_unpaused(client, request, CALL_TIMEOUT, probe).await;
+            let (_, mut stream) = started(reply)?;
+            // There is no input. Failing to say so also ends the output below.
+            let _ = stream.input.close().await;
+            Ok::<_, DaemonError>(stream)
+        };
+        let started = tokio::select! {
+            biased;
+            () = deadline.reached() => return Ok(End::TimedOut),
+            started = start => started,
+        };
+        // Dropping the call or the stream cancels the command, also if the guest starts it later.
+        if deadline.is_over().await {
+            return Ok(End::TimedOut);
+        }
+        let mut stream = started?;
+        let cut_off = deadline.extended(grace);
+        let cut_off = cut_off.reached();
+        tokio::pin!(cut_off);
         loop {
             let event = tokio::select! {
-                event = stream.output.recv() => event.map_err(|err| lost(&err))?,
-                () = &mut timed_out => {
+                biased;
+                () = &mut cut_off => {
                     let _ = stream.input.cancel(CALL_TIMEOUT).await;
                     self.truncated = true;
                     return Ok(End::TimedOut);
                 }
+                event = stream.output.recv() => event.map_err(|err| lost(&err))?,
             };
             match event {
                 StreamEvent::Data(frame) => {
@@ -270,7 +288,8 @@ impl Output {
                     ..
                 }) => {
                     self.truncated |= truncated;
-                    return Ok(if timed_out {
+                    // However it ended, it was too late if the time was up by then.
+                    return Ok(if timed_out || deadline.is_over().await {
                         End::TimedOut
                     } else {
                         End::Exited(code, signal)

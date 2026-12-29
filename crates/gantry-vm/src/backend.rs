@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::probe::HostReadiness;
 
@@ -221,6 +222,11 @@ pub struct VmHandle {
     /// directory.
     #[serde(default)]
     pub instance_id: Option<String>,
+    /// Unique to each boot. A caller that may die during `boot` can set it and record it beforehand:
+    /// `destroy` then finds the VMM through the driver's own record of the same boot. Otherwise
+    /// `boot` sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub backend: String,
     pub os: GuestOs,
     pub runtime_dir: PathBuf,
@@ -246,8 +252,21 @@ pub struct VmHandle {
 }
 
 impl VmHandle {
-    /// Forgets both processes and the Cede job. Call this only once all of them have stopped.
+    /// The ID for a boot of this handle that is about to start: the one that the caller has set, or
+    /// a new one if there is none or an earlier boot has used it.
+    pub(crate) fn next_boot_id(&self) -> String {
+        let unused = self.pid.is_none()
+            && self.aux_pid.is_none()
+            && self.cede_job_id.is_none()
+            && self.launch_mode == LaunchMode::Unknown;
+        let chosen = self.boot_id.clone().filter(|_| unused);
+        chosen.unwrap_or_else(|| Uuid::new_v4().to_string())
+    }
+
+    /// Forgets the last boot with both processes and the Cede job. Call this only once all of them
+    /// have stopped.
     pub(crate) fn clear_pids(&mut self) {
+        self.boot_id = None;
         self.pid = None;
         self.aux_pid = None;
         self.pid_start_ticks = None;

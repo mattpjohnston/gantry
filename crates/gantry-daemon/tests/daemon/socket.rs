@@ -9,7 +9,9 @@ use gantry_daemon::{
     write_message,
 };
 use gantry_policy::AdmissionMode;
-use gantry_vm::GantryExitCode;
+use gantry_vm::{
+    GantryExitCode, TerminateOutcome, read_linux_pid_start_ticks, terminate_verified_pid,
+};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -138,8 +140,10 @@ async fn the_gantryd_binary_serves_until_it_is_told_to_stop() -> TestResult {
             (SCHEMA_V1, AdmissionMode::FallbackHost)
         );
         if by_signal {
-            let pid = daemon.id().ok_or("gantryd exited")?.to_string();
-            assert!(Command::new("kill").arg(pid).status().await?.success());
+            let pid = daemon.id().ok_or("gantryd exited")?;
+            // `SIGTERM`. If it took a `SIGKILL`, the status below shows that.
+            let outcome = terminate_verified_pid(pid, read_linux_pid_start_ticks(pid)).await;
+            assert_eq!(outcome, TerminateOutcome::Terminated);
         } else {
             client.request(&DaemonRequest::Shutdown).await?;
         }

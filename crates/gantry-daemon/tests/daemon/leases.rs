@@ -35,9 +35,19 @@ async fn an_idempotency_key_returns_the_same_lease() -> TestResult {
         "boot": crate::support::boot(), "vcpus": 2, "memory_mib": 64, "ttl_secs": 600,
         "idle_timeout_secs": 300, "idempotency_key": "k"});
     assert_eq!(
-        host.refused(resized).await?.exit_code,
+        host.refused(resized.clone()).await?.exit_code,
         GantryExitCode::Usage
     );
+    for changed in [
+        json!({"display": {"kind": "virtual-console", "width": 1024, "height": 768}}),
+        json!({"clone_policy": "allow-full-copy"}),
+    ] {
+        let changed = merge(changed, json!({"idempotency_key": "k"}));
+        let request = merge(resized.clone(), json!({"vcpus": 1}));
+        let err = host.refused(merge(request, changed)).await?;
+        assert_eq!(err.exit_code, GantryExitCode::Usage);
+        assert!(err.message.contains("display or clone policy"), "{err}");
+    }
     let other = host
         .create(json!({"idempotency_key": "k", "owner": "run-2"}))
         .await?;
@@ -396,11 +406,15 @@ async fn an_idle_lease_is_reaped_but_a_busy_one_is_not() -> TestResult {
     let (idle, _) = host.create(json!({"idle_timeout_secs": 1})).await?;
     let sweep = async {
         tokio::time::sleep(Duration::from_millis(2100)).await;
-        host.reconcile().await
+        let (released, _) = host.reconcile().await?;
+        TestResult::Ok((released, host.stored(&busy.lease_id)?))
     };
     let (finished, swept) = tokio::join!(host.shell(&busy, "sleep 3; echo done"), sweep);
     assert_eq!(finished?.stdout, "done\n");
-    assert!(!swept?.0.contains(&busy.lease_id));
+    let (released, renewed) = swept?;
+    assert!(!released.contains(&busy.lease_id));
+    // More than the start of the command did.
+    assert!(renewed.last_active_epoch_s >= busy.last_active_epoch_s + 2);
     assert_eq!(host.stored(&idle.lease_id)?.state, LeaseState::Released);
     Ok(())
 }
@@ -559,6 +573,61 @@ async fn a_command_can_start_in_a_vm_that_cede_has_paused() -> TestResult {
         "{}",
         result.detail
     );
+    Ok(())
+}
+
+/// Waiting for admission keeps the lease busy, but must not keep it alive.
+#[tokio::test]
+async fn an_expired_lease_is_not_renewed_while_an_operation_waits_for_admission() -> TestResult {
+    let (host, bin) = cede_host().await?;
+    let (lease, _) = host.create(json!({})).await?;
+    // The next query to Cede waits until `hold` is gone. Later ones do not.
+    let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\n\
+                  if mkdir waiting 2>/dev/null; then while [ -e hold ]; do sleep 0.01; done; fi\n\
+                  cat pause.json\n";
+    fs::write(bin.path().join("hold"), "")?;
+    install(&host.config.cede_bin, script)?;
+    let expired = host.edit(&lease.lease_id, |lease| lease.last_active_epoch_s -= 301)?;
+    let sweep = async {
+        eventually("the command waits for Cede", || {
+            Ok(bin.path().join("waiting").exists())
+        })
+        .await?;
+        host.reconcile().await?;
+        let swept = host.stored(&lease.lease_id)?;
+        fs::remove_file(bin.path().join("hold"))?;
+        TestResult::Ok(swept)
+    };
+    let (refused, swept) = tokio::join!(host.refused(exec(&lease, "true", json!({}))), sweep);
+    let (refused, swept) = (refused?, swept?);
+    assert_eq!(swept.state, LeaseState::Ready);
+    assert_eq!(swept.last_active_epoch_s, expired.last_active_epoch_s);
+    assert_eq!(refused.exit_code, GantryExitCode::Usage);
+    assert!(refused.message.contains("expired"), "{refused}");
+    host.reconcile().await?;
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Released);
+    Ok(())
+}
+
+/// The command would end at once, but the guest gets the request only after its time is up.
+#[tokio::test]
+async fn a_command_that_starts_too_late_has_timed_out() -> TestResult {
+    let direct = Host::start().await?;
+    let (under_cede, _bin) = cede_host().await?;
+    for host in [direct, under_cede] {
+        let (lease, _) = host.create(json!({})).await?;
+        host.guest.stall("exec_start", Duration::from_millis(1500));
+        let request = exec(&lease, "echo done", json!({"timeout_secs": 1}));
+        let DaemonResponse::ExecFinished(result) = host.request(request).await? else {
+            return Err("unexpected response".into());
+        };
+        assert_eq!(result.exit_code, GantryExitCode::TimedOut);
+        assert_eq!((result.guest_exit_code, result.stdout.as_str()), (None, ""));
+        // The connection can still be used.
+        let next = host.shell(&lease, "echo next").await?;
+        assert_eq!(next.stdout, "next\n", "{}", next.detail);
+        assert_eq!(host.guest.connections.load(Ordering::Relaxed), 1);
+    }
     Ok(())
 }
 

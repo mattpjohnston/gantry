@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::guest;
-use crate::manager::{Held, LeaseManager};
+use crate::manager::{Ending, Held, LeaseManager};
 use crate::protocol::{DaemonError, DaemonRequest, DaemonResponse, SCHEMA_V1};
 use crate::run::artifact_dir;
 use crate::templates::is_safe_name;
@@ -215,7 +215,8 @@ impl LeaseManager {
                     self.slot(&lease_id).stop.set();
                 }
                 let mut held = self.hold(&lease_id).await?;
-                self.teardown(&mut held, false).await?;
+                let ending = if force { Ending::Forced } else { Ending::Done };
+                self.teardown(&mut held, ending).await?;
                 DaemonResponse::LeaseDestroyed {
                     lease: Box::new(held.lease),
                 }

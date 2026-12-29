@@ -83,9 +83,10 @@ impl VmBackend for FakeBackend {
             op: "prepare",
             source,
         })?;
-        Ok(VmHandle {
+        let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             instance_id: Some(format!("instance of {}", spec.vm_id)),
+            boot_id: None,
             backend: self.name().to_owned(),
             os: spec.os,
             runtime_dir: spec.runtime_dir.clone(),
@@ -97,7 +98,9 @@ impl VmBackend for FakeBackend {
             aux_pid_start_ticks: None,
             cede_job_id: None,
             launch_mode: LaunchMode::Unknown,
-        })
+        };
+        write_marker(&handle)?;
+        Ok(handle)
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
@@ -124,6 +127,7 @@ impl VmBackend for FakeBackend {
             AdmissionWrapper::Cede { .. } => (LaunchMode::Cede, Some(JOB.to_owned())),
         };
         lock(&self.children).insert(handle.vm_id.clone(), child);
+        write_marker(handle)?;
         let ledger = lock(&self.lose_ledger).take();
         ledger
             .map_or(Ok(()), |state_dir| lose_ledger(&state_dir))
@@ -171,15 +175,42 @@ impl VmBackend for FakeBackend {
             if let Some(mut child) = child {
                 child.kill().await?;
             }
-            match fs::remove_file(&handle.primary_disk_path) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-                _ => Ok(()),
+            remove_if_exists(&handle.primary_disk_path)?;
+            let marker = handle.runtime_dir.join(MARKER);
+            let recorded: Value = fs::read(&marker)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            if recorded["instance_id"].as_str() == handle.instance_id.as_deref() {
+                remove_if_exists(&marker)?;
             }
+            Ok(())
         };
         result.await.map_err(|source| VmError::Io {
             op: "destroy",
             source,
         })
+    }
+}
+
+const MARKER: &str = ".instance.json";
+
+/// Records the VM in its runtime directory, as the real drivers do. The marker has the fields of the
+/// handle that identify it.
+fn write_marker(handle: &VmHandle) -> Result<(), VmError> {
+    serde_json::to_vec(handle)
+        .map_err(io::Error::from)
+        .and_then(|marker| fs::write(handle.runtime_dir.join(MARKER), marker))
+        .map_err(|source| VmError::Io {
+            op: "write marker",
+            source,
+        })
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -525,6 +556,18 @@ pub(crate) fn lose_ledger(state_dir: &Path) -> io::Result<()> {
 
 pub(crate) fn restore_ledger(state_dir: &Path) -> io::Result<()> {
     fs::rename(state_dir.join("leases.away"), state_dir.join("leases"))
+}
+
+/// Makes every write of a lease wait for `time`, or fail if it does not wait that long. The daemon
+/// blocks the runtime of the test meanwhile, so this uses a thread.
+pub(crate) fn lock_ledger(state_dir: &Path, time: Duration) -> io::Result<()> {
+    let lock = fs::File::open(state_dir.join(".leases.lock"))?;
+    lock.lock()?;
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        drop(lock);
+    });
+    Ok(())
 }
 
 pub(crate) const NO_FILES: [&str; 0] = [];
