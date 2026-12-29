@@ -1,0 +1,24 @@
+//! `gantryd`, the unprivileged local daemon that owns Gantry VM leases.
+//!
+//! Callers speak `gantry.daemon/v1` over a private Unix socket. The daemon admits, boots, drives and
+//! tears down VMs. A lease is released only once its backend proves that the VM has stopped.
+
+mod cede_pause;
+mod client;
+mod guest;
+mod manager;
+mod ops;
+mod protocol;
+mod server;
+mod templates;
+
+pub use cede_pause::{CedePauseStatus, PauseProbe, parse_pause_status};
+pub use client::DaemonClient;
+pub use guest::{GuestConnector, SocketConnector};
+pub use manager::{Backends, DaemonConfig, LeaseManager};
+pub use protocol::{
+    DaemonError, DaemonRequest, DaemonResponse, MAX_MESSAGE_BYTES, SCHEMA_V1, read_message,
+    write_message,
+};
+pub use server::DaemonServer;
+pub use templates::{Template, load_template};

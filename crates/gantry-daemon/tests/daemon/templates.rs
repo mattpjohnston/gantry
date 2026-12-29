@@ -1,0 +1,136 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use gantry_daemon::load_template;
+use gantry_vm::{BootSpec, GuestOs};
+use serde_json::{Value, json};
+
+use crate::support::{TestResult, merge};
+
+const OVMF: &str = "/ovmf.fd";
+
+/// A template in the layout of `prepare-linux-template.sh`.
+fn linux(dir: &Path) -> TestResult<Value> {
+    fs::create_dir_all(dir)?;
+    for name in ["rootfs.raw", "vmlinuz", "initrd.img"] {
+        fs::write(dir.join(name), name)?;
+    }
+    let manifest = json!({
+        "schema": "gantry.template/v1",
+        "os": "linux",
+        "boot": {"kind": "linux-direct", "kernel_path": "vmlinuz",
+                 "initramfs_path": "initrd.img", "base_rootfs_path": "rootfs.raw"},
+        "sha256": {"rootfs.raw": "a".repeat(64), "vmlinuz": "b".repeat(64),
+                   "initrd.img": "c".repeat(64)},
+    });
+    fs::write(dir.join("manifest.json"), manifest.to_string())?;
+    Ok(manifest)
+}
+
+#[test]
+fn manifests_of_both_prepare_scripts_load() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    linux(&root.join("ubuntu-26.04"))?;
+    let template = load_template(&root, "ubuntu-26.04", Path::new(OVMF))?;
+    assert_eq!(template.os, GuestOs::Linux);
+    let expected = BootSpec::LinuxDirect {
+        kernel_path: root.join("ubuntu-26.04/vmlinuz"),
+        initramfs_path: Some(root.join("ubuntu-26.04/initrd.img")),
+        base_rootfs_path: root.join("ubuntu-26.04/rootfs.raw"),
+        extra_cmdline: String::new(),
+    };
+    assert_eq!(template.boot, expected);
+    let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    let digest = format!("initrd.img=sha256:{c},rootfs.raw=sha256:{a},vmlinuz=sha256:{b}");
+    assert_eq!(template.image_digest, digest);
+
+    let win = root.join("win11");
+    fs::create_dir_all(win.join("base-tpm/state"))?;
+    for name in [
+        "base.qcow2",
+        "base-nvram.qcow2",
+        "base-tpm/state/tpm2-00.permall",
+    ] {
+        fs::write(win.join(name), name)?;
+    }
+    let manifest = json!({
+        "schema": "gantry.template/v1",
+        "os": "windows",
+        "boot": {"kind": "qemu-uefi", "base_disk_path": "base.qcow2",
+                 "base_nvram_path": "base-nvram.qcow2", "base_tpm_dir": "base-tpm/state",
+                 "secure_boot": true},
+        "installer_path": "windows-install-agent.ps1",
+        "sha256": {"base.qcow2": a, "base-nvram.qcow2": b, "base-tpm/state/tpm2-00.permall": c},
+    });
+    fs::write(win.join("manifest.json"), manifest.to_string())?;
+    let expected = BootSpec::QemuUefi {
+        base_disk_path: win.join("base.qcow2"),
+        ovmf_code_path: OVMF.into(),
+        base_nvram_path: win.join("base-nvram.qcow2"),
+        base_tpm_dir: Some(win.join("base-tpm/state")),
+        secure_boot: true,
+        hyperv_enlightenments: true,
+    };
+    assert_eq!(
+        load_template(&root, "win11", Path::new(OVMF))?.boot,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn templates_cannot_reach_outside_their_directory() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("t");
+    let good = linux(&dir)?;
+    fs::write(root.join("secret"), "host file")?;
+    symlink(root.join("secret"), dir.join("link"))?;
+    symlink("vmlinuz", dir.join("inner"))?;
+    let load = |name: &str| load_template(root, name, Path::new(OVMF));
+    let with_kernel = |kernel: &str| -> TestResult<bool> {
+        let boot = merge(good["boot"].clone(), json!({"kernel_path": kernel}));
+        let mut digests = good["sha256"].clone();
+        digests[kernel] = json!("d".repeat(64));
+        let manifest = merge(good.clone(), json!({"boot": boot, "sha256": digests}));
+        fs::write(dir.join("manifest.json"), manifest.to_string())?;
+        Ok(load("t").is_ok())
+    };
+    assert!(with_kernel("vmlinuz")? && with_kernel("inner")?);
+    let absolute = root.join("secret").display().to_string();
+    for kernel in [
+        "../secret",
+        "link",
+        "x/../../secret",
+        "./vmlinuz",
+        "",
+        ".",
+        "gone",
+        &absolute,
+    ] {
+        assert!(!with_kernel(kernel)?, "accepted {kernel:?}");
+    }
+    for changes in [
+        json!({"schema": "gantry.template/v2"}),
+        json!({"sha256": {}}),
+        json!({"sha256": {"rootfs.raw": "short"}}),
+        json!({"boot": {"kind": "linux-direct"}}),
+    ] {
+        fs::write(
+            dir.join("manifest.json"),
+            merge(good.clone(), changes).to_string(),
+        )?;
+        assert!(load("t").is_err());
+    }
+    fs::write(dir.join("manifest.json"), good.to_string())?;
+    assert!(load("t").is_ok());
+    let long = "t".repeat(65);
+    for name in [
+        "", ".", "..", "../t", "t/", "t/../t", ".t", "a..b", "t\0", "t t", "absent", &long,
+    ] {
+        assert!(load(name).is_err(), "accepted {name:?}");
+    }
+    Ok(())
+}

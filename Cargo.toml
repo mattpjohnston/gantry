@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/gantry-daemon",
     "crates/gantry-guest-agent",
     "crates/gantry-guest-protocol",
     "crates/gantry-scaleset",

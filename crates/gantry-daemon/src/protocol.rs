@@ -1,0 +1,209 @@
+//! `gantry.daemon/v1`: one JSON request and one JSON response per connection, each prefixed with its
+//! length as a big-endian `u32`.
+
+use std::io;
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use gantry_policy::AdmissionMode;
+use gantry_vm::{
+    BootSpec, ClonePolicy, DisplaySpec, GantryExitCode, GantryReceipt, GuestOs, LeaseRecord,
+    NetworkSpec, VmError, VmRuntimeState,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
+
+use crate::cede_pause::CedePauseStatus;
+
+pub const SCHEMA_V1: &str = "gantry.daemon/v1";
+pub const MAX_MESSAGE_BYTES: u32 = 64 << 20;
+/// How long a peer may take to transfer one message.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One request. `Debug` prints only the keys of `secret_env`.
+///
+/// Host paths must be absolute, because the daemon has its own working directory. An operation that
+/// has started runs to its end even if the caller disconnects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DaemonRequest {
+    Ping,
+    CreateLease {
+        owner: String,
+        idempotency_key: Option<String>,
+        os: GuestOs,
+        template: Option<String>,
+        boot: Option<Box<BootSpec>>,
+        vcpus: NonZeroU32,
+        memory_mib: NonZeroU32,
+        #[serde(default)]
+        network: NetworkSpec,
+        #[serde(default)]
+        display: DisplaySpec,
+        #[serde(default)]
+        clone_policy: ClonePolicy,
+        ttl_secs: u64,
+        idle_timeout_secs: u64,
+        keep_on_fail_secs: Option<u64>,
+    },
+    ListLeases {
+        owner: Option<String>,
+    },
+    InspectLease {
+        lease_id: String,
+        owner: Option<String>,
+    },
+    DestroyLease {
+        lease_id: String,
+        owner: String,
+        /// Interrupt the operation in progress instead of waiting for it.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Reaps expired leases now and retries unfinished teardowns.
+    Reconcile,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Pong {
+        schema: String,
+        version: String,
+        admission: AdmissionMode,
+    },
+    LeaseCreated {
+        lease: Box<LeaseRecord>,
+        /// `false` if the idempotency key matched an active lease.
+        created: bool,
+    },
+    Leases {
+        leases: Vec<LeaseRecord>,
+    },
+    Lease {
+        lease: Box<LeaseRecord>,
+        /// `None` if the lease has no VM or its state could not be read.
+        vm_state: Option<VmRuntimeState>,
+        cede_pause: CedePauseStatus,
+    },
+    LeaseDestroyed {
+        lease: Box<LeaseRecord>,
+    },
+    Reconciled {
+        released: Vec<String>,
+        /// Teardown failed. These leases stay `destroying` and are retried.
+        pending: Vec<String>,
+    },
+    ShuttingDown,
+    Error(DaemonError),
+}
+
+/// Why a request failed, with the exit code that a CLI should return.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("{outcome_kind}: {message}")]
+pub struct DaemonError {
+    pub exit_code: GantryExitCode,
+    pub outcome_kind: String,
+    pub message: String,
+    pub retryable: bool,
+    pub receipt: Option<Box<GantryReceipt>>,
+}
+
+impl DaemonError {
+    pub fn new(exit_code: GantryExitCode, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            outcome_kind: exit_code.outcome_kind().to_owned(),
+            message: message.into(),
+            // The same rule as `GantryReceipt::from_lease`.
+            retryable: matches!(
+                exit_code,
+                GantryExitCode::Deferred | GantryExitCode::InfraFailed
+            ),
+            receipt: None,
+        }
+    }
+
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self::new(GantryExitCode::Usage, message)
+    }
+
+    pub(crate) fn infra(message: impl Into<String>) -> Self {
+        Self::new(GantryExitCode::InfraFailed, message)
+    }
+
+    pub(crate) fn undetermined(message: impl Into<String>) -> Self {
+        Self::new(GantryExitCode::Undetermined, message)
+    }
+
+    pub(crate) fn context(mut self, context: &str) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
+    }
+}
+
+impl From<VmError> for DaemonError {
+    fn from(err: VmError) -> Self {
+        let exit_code = match err {
+            VmError::InvalidSpec(_) => GantryExitCode::Usage,
+            VmError::PermissionDenied(_) => GantryExitCode::PolicyDenied,
+            _ => GantryExitCode::InfraFailed,
+        };
+        Self::new(exit_code, err.to_string())
+    }
+}
+
+impl From<io::Error> for DaemonError {
+    fn from(err: io::Error) -> Self {
+        Self::infra(err.to_string())
+    }
+}
+
+/// Fails with `FileTooLarge` before writing anything if the message is over the limit.
+pub async fn write_message(
+    io: &mut (impl AsyncWrite + Unpin),
+    message: &impl Serialize,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(message)?;
+    let len = u32::try_from(body.len())
+        .ok()
+        .filter(|len| *len <= MAX_MESSAGE_BYTES)
+        .ok_or(io::ErrorKind::FileTooLarge)?;
+    timeout(TRANSFER_TIMEOUT, async {
+        io.write_all(&len.to_be_bytes()).await?;
+        io.write_all(&body).await?;
+        io.flush().await
+    })
+    .await?
+}
+
+/// Reads one message and nothing after it. `start` limits the wait for the message to begin.
+pub async fn read_message<T: DeserializeOwned>(
+    io: &mut (impl AsyncRead + Unpin),
+    start: Option<Duration>,
+) -> io::Result<T> {
+    let first = match start {
+        Some(limit) => timeout(limit, io.read_u8()).await??,
+        None => io.read_u8().await?,
+    };
+    let body = timeout(TRANSFER_TIMEOUT, async {
+        let mut header = [first, 0, 0, 0];
+        io.read_exact(&mut header[1..]).await?;
+        let len = u32::from_be_bytes(header);
+        if len > MAX_MESSAGE_BYTES {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        // Grow with the data that arrives, not with the length that the peer claims.
+        let mut body = Vec::new();
+        io.take(u64::from(len)).read_to_end(&mut body).await?;
+        if body.len() != len as usize {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(body)
+    })
+    .await??;
+    Ok(serde_json::from_slice(&body)?)
+}
