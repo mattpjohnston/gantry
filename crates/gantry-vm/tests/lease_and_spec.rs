@@ -216,7 +216,7 @@ fn expired_lease_is_neither_reacquired_nor_renewed() -> TestResult {
         for now in touches {
             store.touch(&first.lease_id, *now)?;
         }
-        let (same, created) = store.create_or_get(&request(Some("key"), expiry - 1))?;
+        let (mut same, created) = store.create_or_get(&request(Some("key"), expiry - 1))?;
         assert!(!created);
         assert_eq!(same.lease_id, first.lease_id);
 
@@ -224,7 +224,9 @@ fn expired_lease_is_neither_reacquired_nor_renewed() -> TestResult {
         let (fresh, created) = store.create_or_get(&request(Some("key"), expiry))?;
         assert!(created);
         assert_ne!(fresh.lease_id, first.lease_id);
-        // The expired lease is unchanged, and is still there to be reclaimed.
+        // The expired lease is only marked, and is still there to be reclaimed.
+        same.superseded = true;
+        same.revision += 1;
         assert_eq!(store.get(&first.lease_id)?, Some(same));
         let reclaimed = store.mark_expired_for_reconciliation(expiry)?;
         assert_eq!(reclaimed.len(), 1);
@@ -234,6 +236,60 @@ fn expired_lease_is_neither_reacquired_nor_renewed() -> TestResult {
         assert!(!created);
         assert_eq!(again, fresh);
     }
+    Ok(())
+}
+
+#[test]
+fn delayed_renewal_cannot_revive_a_superseded_lease() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    // The first lease goes idle at 1600, with its hard TTL at 2800.
+    let (first, _) = store.create_or_get(&request(Some("key"), 1_000))?;
+    let (second, created) = store.create_or_get(&request(Some("key"), 1_600))?;
+    assert!(created);
+
+    // Both callers read the clock before the replacement, and got the store lock after it.
+    let renewal = store.touch(&first.lease_id, 1_599);
+    assert!(renewal.is_err(), "{renewal:?}");
+    let (current, created) = store.create_or_get(&request(Some("key"), 1_599))?;
+    assert!(!created);
+    assert_eq!(current, second);
+
+    // Only the mark was saved. The first lease still holds memory until it is reclaimed.
+    let expected = LeaseRecord {
+        superseded: true,
+        revision: first.revision + 1,
+        ..first.clone()
+    };
+    assert_eq!(store.get(&first.lease_id)?, Some(expected));
+    assert_eq!(store.total_committed_memory_mib()?, 2 * 2048);
+    let reclaimed = store.mark_expired_for_reconciliation(1_600)?;
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].lease_id, first.lease_id);
+    store.mark_released(&first.lease_id, 1_600)?;
+    assert_eq!(store.total_committed_memory_mib()?, 2048);
+    Ok(())
+}
+
+#[test]
+fn superseded_lease_without_a_replacement_is_reclaimed_at_startup() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let (first, _) = store.create_or_get(&request(Some("key"), 1_000))?;
+    // What is left if the daemon dies between marking a lease and saving its replacement.
+    let marked = store.save(&LeaseRecord {
+        superseded: true,
+        ..first
+    })?;
+    assert!(store.touch(&marked.lease_id, NOW).is_err());
+    let (second, created) = store.create_or_get(&request(Some("key"), NOW))?;
+    assert!(created);
+    store.mark_released(&second.lease_id, NOW)?;
+
+    let reclaimed = store.reconcile_on_startup(NOW)?;
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].lease_id, marked.lease_id);
+    assert_eq!(reclaimed[0].state, LeaseState::Destroying);
     Ok(())
 }
 
@@ -272,6 +328,23 @@ fn stale_save_cannot_overwrite_a_newer_record() -> TestResult {
 }
 
 #[test]
+fn lease_with_no_revisions_left_is_not_saved() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let mut last = seed(&store, &json!({}))?;
+    last.revision = u64::MAX;
+    let path = tmp.path().join("leases");
+    let path = path.join(format!("{}.json", last.lease_id));
+    fs::write(path, serde_json::to_vec(&last)?)?;
+
+    // A revision that stopped counting could not tell a stale copy from the stored record.
+    assert!(store.save(&last).is_err());
+    assert!(store.touch(&last.lease_id, NOW).is_err());
+    assert_eq!(store.get(&last.lease_id)?, Some(last));
+    Ok(())
+}
+
+#[test]
 fn lease_written_before_revisions_existed_is_guarded_from_its_first_save() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let store = LeaseStore::open(tmp.path())?;
@@ -280,10 +353,12 @@ fn lease_written_before_revisions_existed_is_guarded_from_its_first_save() -> Te
     let mut value: Value = serde_json::from_slice(&fs::read(&path)?)?;
     let fields = value.as_object_mut().ok_or("not an object")?;
     assert!(fields.remove("revision").is_some());
+    assert!(fields.remove("superseded").is_some());
     fs::write(&path, value.to_string())?;
 
     let legacy = store.get(&id)?.ok_or("lease missing")?;
     assert_eq!(legacy.revision, 0);
+    assert!(!legacy.superseded);
     assert_eq!(store.save(&legacy)?.revision, 1);
     assert!(store.save(&legacy).is_err());
     Ok(())

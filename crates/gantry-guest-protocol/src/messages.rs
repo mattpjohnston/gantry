@@ -5,6 +5,12 @@ use std::{collections::BTreeMap, fmt, num::NonZeroU16};
 #[serde(transparent)]
 pub struct SecretEnv(pub BTreeMap<String, String>);
 
+impl SecretEnv {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl fmt::Debug for SecretEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(self.0.keys()).finish()
@@ -83,7 +89,8 @@ pub enum AgentRequest {
         argv: Vec<String>,
         cwd: Option<String>,
         env: BTreeMap<String, String>,
-        #[serde(default)]
+        /// Left out when empty. Version 1 agents built before this field reject it.
+        #[serde(default, skip_serializing_if = "SecretEnv::is_empty")]
         secret_env: SecretEnv,
         wait_ms: u64,
     },

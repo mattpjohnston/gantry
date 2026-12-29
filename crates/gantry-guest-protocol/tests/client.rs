@@ -3,9 +3,17 @@ use gantry_guest_protocol::{
     Frame, FrameKind, GuestClient, ProtocolError, ProtocolErrorCode, RECEIVE_WINDOW, RpcRequest,
     RpcResponse, ScreenshotFormat, SecretEnv, StreamEvent, read_frame, write_frame,
 };
-use std::{collections::BTreeMap, error::Error, time::Duration};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    pin::pin,
+    sync::{Arc, Mutex, mpsc},
+    task::{Context, Wake, Waker},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    runtime::Handle,
     time::timeout,
 };
 
@@ -663,6 +671,17 @@ async fn assert_only_ping_follows(client: &GuestClient, peer: &mut DuplexStream)
     Ok(())
 }
 
+/// Checks that writes fail, including an empty one that needs no credit.
+async fn assert_input_closed(handle: &mut ExecHandle) {
+    for bytes in [&b"x"[..], b""] {
+        let result = handle.input.send(bytes).await;
+        assert!(
+            matches!(result, Err(ProtocolError::StreamClosed)),
+            "{result:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn error_reply_ends_every_stream_type_without_a_cancel() -> Result {
     let error = Response::ErrorReply {
@@ -694,10 +713,7 @@ async fn error_reply_ends_every_stream_type_without_a_cancel() -> Result {
             timeout(LIMIT, handle.output.recv()).await??,
             StreamEvent::Finished(body) if body == error
         ));
-        assert!(matches!(
-            handle.input.send(b"x").await,
-            Err(ProtocolError::StreamClosed)
-        ));
+        assert_input_closed(&mut handle).await;
         drop(handle);
         assert_only_ping_follows(&client, &mut peer).await?;
     }
@@ -782,12 +798,7 @@ async fn writing_after_a_normal_close_reports_stream_closed() -> Result {
     let [(exec, exec_started), _, _, (forward, forward_started)] = starts()?;
     let (client, mut peer, _, mut handle) = open(exec.clone(), exec_started.clone()).await?;
     handle.input.close().await?;
-    for bytes in [&b"x"[..], b""] {
-        assert!(matches!(
-            handle.input.send(bytes).await,
-            Err(ProtocolError::StreamClosed)
-        ));
-    }
+    assert_input_closed(&mut handle).await;
     assert_eq!(timeout(LIMIT, read_frame(&mut peer)).await??, COPY_CLOSE);
     assert_only_ping_follows(&client, &mut peer).await?;
 
@@ -805,10 +816,7 @@ async fn writing_after_a_normal_close_reports_stream_closed() -> Result {
         timeout(LIMIT, handle.output.recv()).await??,
         StreamEvent::Finished(_)
     ));
-    assert!(matches!(
-        handle.input.send(b"x").await,
-        Err(ProtocolError::StreamClosed)
-    ));
+    assert_input_closed(&mut handle).await;
     assert!(matches!(
         handle.input.close().await,
         Err(ProtocolError::StreamClosed)
@@ -821,19 +829,84 @@ async fn writing_after_a_normal_close_reports_stream_closed() -> Result {
         timeout(LIMIT, handle.output.recv()).await??,
         StreamEvent::Closed
     ));
-    assert!(matches!(
-        handle.input.send(b"x").await,
-        Err(ProtocolError::StreamClosed)
-    ));
+    assert_input_closed(&mut handle).await;
     assert_only_ping_follows(&client, &mut peer).await?;
 
     // A lost connection is still reported as one.
     let (_client, peer, _, mut handle) = open(copy_out(), accepted()).await?;
     drop(peer);
-    assert!(matches!(
-        timeout(LIMIT, handle.input.send(b"x")).await?,
-        Err(ProtocolError::Disconnected)
-    ));
+    for bytes in [&b"x"[..], b""] {
+        assert!(matches!(
+            timeout(LIMIT, handle.input.send(bytes)).await?,
+            Err(ProtocolError::Disconnected)
+        ));
+    }
+    Ok(())
+}
+
+/// Holds up the host's reader at the moment it publishes an event, until `written` or for 100 ms.
+struct HoldReader {
+    published: mpsc::Sender<()>,
+    written: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Wake for HoldReader {
+    fn wake(self: Arc<Self>) {
+        let _ = self.published.send(());
+        if let Ok(written) = self.written.lock() {
+            let _ = written.recv_timeout(Duration::from_millis(100));
+        }
+    }
+}
+
+#[tokio::test]
+async fn send_window_closes_before_the_terminal_event_is_visible() -> Result {
+    let [(exec, exec_started), _, _, (forward, forward_started)] = starts()?;
+    for (start, started) in [(exec, exec_started), (forward, forward_started)] {
+        let is_exec = matches!(start, Request::ExecStart { .. });
+        // The guest grants 64 bytes of credit, and none of it is used.
+        let (_client, mut peer, id, handle) = open(start, started).await?;
+        let ExecHandle {
+            mut input,
+            mut output,
+        } = handle;
+        let (published, seen) = mpsc::channel();
+        let (wrote, written) = mpsc::channel();
+        let waker = Waker::from(Arc::new(HoldReader {
+            published,
+            written: Mutex::new(written),
+        }));
+        let runtime = Handle::current();
+        let writer = tokio::task::spawn_blocking(move || {
+            seen.recv_timeout(LIMIT).ok()?;
+            let result = runtime.block_on(input.send(b"x"));
+            let _ = wrote.send(());
+            Some(result)
+        });
+
+        let mut event = pin!(output.recv());
+        let first = event.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(first.is_pending());
+        if is_exec {
+            let error = Response::ErrorReply {
+                code: ProtocolErrorCode::Internal,
+                message: "failed".into(),
+            };
+            reply(&mut peer, id, error).await?;
+        } else {
+            write_frame(&mut peer, &COPY_CLOSE).await?;
+        }
+        // Waiting for the writer runs the reader, which wakes `event` through `HoldReader`.
+        let result = writer.await?.ok_or("no event was published")?;
+        assert!(
+            matches!(result, Err(ProtocolError::StreamClosed)),
+            "{result:?}"
+        );
+        assert!(matches!(
+            timeout(LIMIT, event).await??,
+            StreamEvent::Finished(Response::ErrorReply { .. }) | StreamEvent::Closed
+        ));
+    }
     Ok(())
 }
 

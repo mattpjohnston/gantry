@@ -368,6 +368,19 @@ async fn exec_streams_binary_stdin_and_both_outputs_until_eof() -> Result<()> {
 }
 
 #[tokio::test]
+async fn dropping_exec_input_early_ends_stdin_and_keeps_the_output() -> Result<()> {
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let (_, mut handle) = open(&client, shell("cat; printf eof; exit 7", 30_000)).await?;
+    send_all(&mut handle.input, b"data ").await?;
+    drop(handle.input);
+    let (stdout, _, status) = timeout(LIMIT, drain_exec(&mut handle.output)).await??;
+    assert_eq!(stdout, b"data eof");
+    assert!(matches!(status, Response::ExecExit { code: Some(7), .. }));
+    Ok(())
+}
+
+#[tokio::test]
 async fn exec_truncates_combined_output_and_drains_child_pipes() -> Result<()> {
     let agent = Agent::start()?;
     let client = agent.connect().await?;

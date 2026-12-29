@@ -9,7 +9,7 @@ use gantry_guest_protocol::transport::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixSocket, UnixStream},
+    net::{UnixListener, UnixStream},
     sync::oneshot,
 };
 
@@ -132,11 +132,14 @@ async fn virtio_serial_retries_and_reconnects() -> Result<(), ProtocolError> {
     Ok(())
 }
 
+// Linux only: macOS refuses the connection when the backlog is full, which looks the same as having
+// no listener.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn connect_retries_while_the_listener_backlog_is_full() -> Result<(), ProtocolError> {
     let dir = tempfile::tempdir()?;
     let socket_path = dir.path().join("agent.sock");
-    let socket = UnixSocket::new_stream()?;
+    let socket = tokio::net::UnixSocket::new_stream()?;
     socket.bind(&socket_path)?;
     let listener = socket.listen(1)?;
     let mut waiting = Vec::new();

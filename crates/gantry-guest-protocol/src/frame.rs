@@ -225,6 +225,10 @@ impl WindowTracker {
         credit.ok_or(ProtocolError::Disconnected)
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+
     pub(crate) async fn closed(&self) {
         let mut rx = self.0.subscribe();
         let _ = rx.wait_for(Option::is_none).await;

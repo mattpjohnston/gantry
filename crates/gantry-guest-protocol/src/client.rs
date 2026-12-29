@@ -147,6 +147,9 @@ impl StreamInput {
             return Err(ProtocolError::StreamClosed);
         }
         let kind = self.kind.ok_or(Invalid)?;
+        if self.stream.send.is_closed() {
+            return Err(self.stream.failure());
+        }
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -242,6 +245,15 @@ struct Route {
     receive: WindowTracker,
     kind: FrameKind,
     accepts_close: bool,
+}
+
+impl Route {
+    /// Ends the stream. Closes the send window first, so that whoever sees `event` can no longer
+    /// write with leftover credit.
+    fn finish(self, event: StreamEvent) {
+        self.send.close();
+        let _ = self.events.try_send(event);
+    }
 }
 
 impl Drop for Route {
@@ -404,8 +416,9 @@ impl GuestClient {
                     return route.send.update(u32::from_be_bytes(increment));
                 }
                 FrameKind::StreamClose if route.accepts_close && frame.payload.is_empty() => {
-                    let _ = route.events.try_send(StreamEvent::Closed);
-                    routes.remove(&id);
+                    if let Some(route) = routes.remove(&id) {
+                        route.finish(StreamEvent::Closed);
+                    }
                 }
                 kind if kind == route.kind
                     || (kind == FrameKind::ExecStderr && route.kind == FrameKind::ExecStdout) =>
@@ -442,7 +455,7 @@ impl GuestClient {
             && routes.get(&stream_id).is_some_and(|r| r.request == id)
             && let Some(route) = routes.remove(&stream_id)
         {
-            let _ = route.events.try_send(StreamEvent::Finished(body));
+            route.finish(StreamEvent::Finished(body));
         }
         Ok(())
     }

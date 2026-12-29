@@ -104,6 +104,10 @@ pub struct LeaseRecord {
     /// revision is not the stored one.
     #[serde(default)]
     pub revision: u64,
+    /// A newer lease has taken over this one's idempotency key. It can no longer be renewed or
+    /// reacquired, but it counts toward committed memory until it is torn down.
+    #[serde(default)]
+    pub superseded: bool,
 }
 
 impl LeaseRecord {
@@ -479,7 +483,8 @@ impl LeaseStore {
     /// Creates a new lease or returns the existing one matching `(owner, idempotency_key)`.
     ///
     /// Never returns a lease that is terminal, being destroyed, or expired at `now_epoch_s`. The
-    /// caller gets a new lease instead, and an expired one is left for reconciliation.
+    /// caller gets a new lease instead. An expired one is marked superseded, so that a delayed
+    /// renewal cannot revive it, and is left for reconciliation.
     pub fn create_or_get(&self, req: &CreateLeaseRequest) -> Result<(LeaseRecord, bool), VmError> {
         if req.owner.trim().is_empty() {
             return Err(VmError::InvalidSpec(
@@ -495,14 +500,21 @@ impl LeaseStore {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
 
         if let Some(key) = req.idempotency_key.as_deref() {
-            for existing in self.list_unlocked(Some(&req.owner))? {
-                if !existing.state.is_terminal()
-                    && existing.state != LeaseState::Destroying
-                    && !existing.is_expired_at(req.now_epoch_s)
-                    && existing.idempotency_key.as_deref() == Some(key)
+            for mut existing in self.list_unlocked(Some(&req.owner))? {
+                if existing.state.is_terminal()
+                    || existing.state == LeaseState::Destroying
+                    || existing.superseded
+                    || existing.idempotency_key.as_deref() != Some(key)
                 {
+                    continue;
+                }
+                if !existing.is_expired_at(req.now_epoch_s) {
                     return Ok((existing, false));
                 }
+                // Save this before the replacement. If saving that fails, the key has no usable
+                // lease and a retry creates one. The other order could leave it with two.
+                existing.superseded = true;
+                self.save_unlocked(existing)?;
             }
         }
 
@@ -529,6 +541,7 @@ impl LeaseStore {
             aux_pid_start_ticks: None,
             artifact_dir: None,
             revision: 0,
+            superseded: false,
         };
         Ok((self.save_unlocked(record)?, true))
     }
@@ -574,7 +587,12 @@ impl LeaseStore {
                 record.lease_id, stored.revision, stored.state, record.revision
             )));
         }
-        record.revision = record.revision.saturating_add(1);
+        record.revision = record.revision.checked_add(1).ok_or_else(|| {
+            VmError::InvalidSpec(format!(
+                "lease `{}` has no revisions left and cannot be saved",
+                record.lease_id
+            ))
+        })?;
         let path = self.lease_path(&record.lease_id);
         let tmp = self.root_dir.join("leases").join(format!(
             ".{}.{}.tmp",
@@ -642,12 +660,17 @@ impl LeaseStore {
 
     /// Renews a lease's idle timer without extending past its hard TTL.
     ///
-    /// Rejects leases that are terminal, already transitioning through `Destroying`, or expired at
-    /// `now_epoch_s`.
+    /// Rejects leases that are terminal, already transitioning through `Destroying`, superseded, or
+    /// expired at `now_epoch_s`.
     pub fn touch(&self, lease_id: &str, now_epoch_s: u64) -> Result<LeaseRecord, VmError> {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let mut lease = self.require(lease_id)?;
         lease.ensure_active("renewed")?;
+        if lease.superseded {
+            return Err(VmError::InvalidSpec(format!(
+                "lease `{lease_id}` was replaced by a newer lease and cannot be renewed"
+            )));
+        }
         if lease.is_expired_at(now_epoch_s) {
             return Err(VmError::InvalidSpec(format!(
                 "lease `{lease_id}` has expired and cannot be renewed"

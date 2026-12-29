@@ -112,7 +112,7 @@ fn secret_values_travel_only_on_the_wire() -> Result {
 }
 
 #[test]
-fn gui_launch_redacts_secrets_and_accepts_requests_without_them() -> Result {
+fn gui_launch_redacts_secrets_and_omits_them_when_empty() -> Result {
     let request = AgentRequest::GuiLaunch {
         argv: vec!["app".into()],
         cwd: None,
@@ -130,12 +130,18 @@ fn gui_launch_redacts_secrets_and_accepts_requests_without_them() -> Result {
         request
     );
 
+    // Without secrets, this is the request that agents built before the field accept.
     let fields = body.as_object_mut().ok_or("not an object")?;
     fields.remove("secret_env");
-    let AgentRequest::GuiLaunch { secret_env, .. } = serde_json::from_value(body)? else {
-        return Err("not a GUI launch".into());
+    let plain = AgentRequest::GuiLaunch {
+        argv: vec!["app".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        secret_env: SecretEnv::default(),
+        wait_ms: 0,
     };
-    assert_eq!(secret_env, SecretEnv::default());
+    assert_eq!(serde_json::to_value(&plain)?, body);
+    assert_eq!(serde_json::from_value::<AgentRequest>(body)?, plain);
     Ok(())
 }
 
