@@ -486,7 +486,10 @@ fn format_scaleset_error(err: ScaleSetError) -> String {
     match err {
         ScaleSetError::HttpStatus {
             endpoint, status, ..
-        } => format!("HTTP {status} from {endpoint} (response body omitted)"),
+        } => format!(
+            "HTTP {status} from {} (response body omitted)",
+            redact_endpoint(&endpoint)
+        ),
         ScaleSetError::Decode { endpoint, source } => {
             let kind = match source.classify() {
                 serde_json::error::Category::Io => "I/O error",
@@ -495,17 +498,24 @@ fn format_scaleset_error(err: ScaleSetError) -> String {
                 serde_json::error::Category::Eof => "unexpected end of JSON input",
             };
             format!(
-                "failed to decode JSON from {endpoint}: {kind} at line {}, column {} (response body omitted)",
+                "failed to decode JSON from {}: {kind} at line {}, column {} (response body omitted)",
+                redact_endpoint(&endpoint),
                 source.line(),
                 source.column(),
             )
         }
         ScaleSetError::Transport { endpoint, source } => {
             let chain = anyhow::Error::new(source);
-            format!("HTTP request to {endpoint} failed: {chain:#}")
+            format!(
+                "HTTP request to {} failed: {chain:#}",
+                redact_endpoint(&endpoint)
+            )
         }
         ScaleSetError::InvalidResponse { endpoint, reason } => {
-            format!("incomplete response from {endpoint}: {reason}")
+            format!(
+                "incomplete response from {}: {reason}",
+                redact_endpoint(&endpoint)
+            )
         }
         ScaleSetError::InvalidConfigUrl { reason, .. } => {
             format!("invalid GitHub config URL: {reason}")
@@ -514,6 +524,29 @@ fn format_scaleset_error(err: ScaleSetError) -> String {
             format!("invalid authentication configuration: {reason}")
         }
     }
+}
+
+/// Reduces a URL endpoint to `scheme://host[:port]` (omitting userinfo, path, query, and
+/// fragment) so server-supplied Actions service URLs cannot smuggle credentials or tokens in
+/// their path.
+fn redact_endpoint(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return if !endpoint.is_empty()
+            && endpoint
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            endpoint.to_owned()
+        } else {
+            "<redacted-endpoint>".to_owned()
+        };
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if scheme.is_empty() || host_port.is_empty() {
+        return "<redacted-endpoint>".to_owned();
+    }
+    format!("{scheme}://{host_port}")
 }
 
 const fn yes_no(value: bool) -> &'static str {

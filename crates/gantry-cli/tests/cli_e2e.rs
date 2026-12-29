@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::thread;
@@ -294,7 +294,12 @@ fn probe_scaleset_omits_untrusted_http_error_bodies() -> TestResult {
     for body in [
         "HTTP://user:PASS_CANARY@127.0.0.1/bad?key=val)QUERY_CANARY#FRAG_CANARY".to_owned(),
         r#"{"url":"http:\/\/user:PASS_CANARY@host\/p?k=QUERY_CANARY"}"#.to_owned(),
-        format!("{}http://user:PASS_CANARY@host/p?k=Q", "a".repeat(495)),
+        // "a" * 485 (485) + "http://user:" (12) = 497; "CANARY" sits at 497..503 (< 512), while
+        // "@host" sits at byte 520 (> 512) and gets truncated off by gantry-scaleset.
+        format!(
+            "{}http://user:CANARY_TRUNCATED_SECRET@host/p?k=Q",
+            "a".repeat(485)
+        ),
         "http://c.example/https://user:CANARY@CANARY@d.example/@scope/z done".to_owned(),
     ] {
         let server = TcpListener::bind("127.0.0.1:0")?;
@@ -323,6 +328,93 @@ fn probe_scaleset_omits_raw_decode_payloads() -> TestResult {
         assert!(stderr.contains("127.0.0.1"), "{stderr}");
         assert!(stderr.contains("line 1"), "{stderr}");
         assert!(stderr.contains("response body omitted"), "{stderr}");
+    }
+    Ok(())
+}
+
+/// Runs the `probe_connectivity` handshake on loopback, returning a nested Actions service URL
+/// whose path embeds credentials, and applying `final_reply` to `_apis/runtime/runnergroups`.
+fn serve_nested_service(
+    server: TcpListener,
+    addr: String,
+    final_reply: Option<(&'static str, &'static str)>,
+) {
+    thread::spawn(move || -> io::Result<()> {
+        loop {
+            let (mut stream, _) = server.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line)? == 0 {
+                continue;
+            }
+            let mut content_length = 0usize;
+            let mut header = String::new();
+            while reader.read_line(&mut header)? > 0 {
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+                header.clear();
+            }
+            if content_length > 0 {
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body)?;
+            }
+
+            let (status, body) = if request_line.contains("/actions/runners/registration-token") {
+                ("200 OK", r#"{"token":"reg-tok"}"#.to_owned())
+            } else if request_line.contains("/actions/runner-registration") {
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"url":"http://{addr}/https://user:PASS_CANARY@d.example/actions","token":"admin-tok"}}"#
+                    ),
+                )
+            } else if let Some((status, body)) = final_reply {
+                (status, body.to_owned())
+            } else {
+                drop(reader);
+                drop(stream);
+                continue;
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+    });
+}
+
+#[test]
+fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
+    for (reply, expected_phrase) in [
+        (Some(("400 Bad Request", "BODY_CANARY")), "HTTP 400"),
+        (
+            Some(("200 OK", r#""DECODE_CANARY""#)),
+            "failed to decode JSON",
+        ),
+        (None, "HTTP request to"),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let addr = server.local_addr()?.to_string();
+        let target = format!("http://{addr}/owner/repo");
+        serve_nested_service(server, addr.clone(), reply);
+        let stderr = failed_probe(&target, 70)?;
+        assert!(stderr.contains(expected_phrase), "{stderr}");
+        assert!(stderr.contains(&addr), "{stderr}");
+        assert!(!stderr.contains("d.example"), "{stderr}");
+        if matches!(reply, Some(("400 Bad Request" | "200 OK", _))) {
+            assert!(stderr.contains("response body omitted"), "{stderr}");
+        }
+        if matches!(reply, Some(("200 OK", _))) {
+            assert!(stderr.contains("line 1"), "{stderr}");
+        }
     }
     Ok(())
 }
