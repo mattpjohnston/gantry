@@ -1,0 +1,373 @@
+//! The command line.
+
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use gantry_guest_protocol::ExecSession;
+use gantry_vm::{ClonePolicy, DisplaySpec, GuestOs, ScreenshotCaptureMode};
+use serde::de::value::{Error as ValueError, StrDeserializer};
+use serde::de::{DeserializeOwned, IntoDeserializer};
+
+use crate::legacy::HostCommand;
+
+const EXIT_CODES: &str = "\
+Exit codes:
+  0    ok
+  1    the guest command failed
+  2    invalid command line, spec or configuration
+  3    undetermined: what happened is not known
+  70   gantryd, the hypervisor or I/O failed
+  75   deferred: the host has no room for the VM now
+  77   denied by policy
+  124  timed out";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "gantry",
+    version,
+    about = "Agent-native multi-OS ephemeral VM platform (Linux, Windows 11, macOS) with Cede admission and GitHub Actions Scale Set CI",
+    after_help = EXIT_CODES
+)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub(crate) command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Commands {
+    /// Run gantryd, the daemon that owns VM leases, or control the one that is running.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    #[command(flatten)]
+    Lease(LeaseCommand),
+    #[command(flatten)]
+    Host(HostCommand),
+}
+
+/// Where gantryd is.
+#[derive(Debug, Args)]
+pub(crate) struct DaemonTarget {
+    /// Directory where gantryd keeps leases, VM disks and artifacts.
+    #[arg(long, env = "GANTRY_STATE_DIR", default_value = "/var/tmp/gantry")]
+    pub(crate) state_dir: PathBuf,
+    /// Socket of gantryd. Defaults to `gantryd.sock` in the state directory.
+    #[arg(long, env = "GANTRY_SOCKET")]
+    pub(crate) socket: Option<PathBuf>,
+}
+
+impl DaemonTarget {
+    pub(crate) fn socket(&self) -> PathBuf {
+        let default = || self.state_dir.join("gantryd.sock");
+        self.socket.clone().unwrap_or_else(default)
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Connection {
+    #[command(flatten)]
+    pub(crate) target: DaemonTarget,
+    /// Print one JSON document to stdout, also for errors.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonAction {
+    /// Serve leases in the foreground until SIGINT, SIGTERM or `gantry daemon stop`.
+    Serve(ServeArgs),
+    /// Check that gantryd answers.
+    Ping(Connection),
+    /// Tear down expired leases now and retry unfinished teardowns.
+    Reconcile(Connection),
+    /// Shut gantryd down. Leases that are not in use keep their VMs.
+    Stop(Connection),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ServeArgs {
+    #[command(flatten)]
+    pub(crate) target: DaemonTarget,
+    /// Directory of VM templates. Defaults to `templates` in the state directory.
+    #[arg(long)]
+    pub(crate) templates_dir: Option<PathBuf>,
+    /// `gantry.toml` to take the admission mode, slot limit and pressure limits from.
+    #[arg(long)]
+    pub(crate) config: Option<PathBuf>,
+    /// Who decides whether the host can afford a VM. Defaults to the config file, or else to Cede if
+    /// it is installed.
+    #[arg(long, value_enum)]
+    pub(crate) admission: Option<Admission>,
+    /// Name or path of the `cede` program.
+    #[arg(long, default_value = "cede")]
+    pub(crate) cede_bin: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum Admission {
+    Cede,
+    /// Start VMs directly, if Gantry finds enough free memory and low pressure. Also `direct`.
+    #[value(alias = "direct")]
+    FallbackHost,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliGuestOs {
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl From<CliGuestOs> for GuestOs {
+    fn from(value: CliGuestOs) -> Self {
+        match value {
+            CliGuestOs::Linux => Self::Linux,
+            CliGuestOs::Windows => Self::Windows,
+            CliGuestOs::Macos => Self::MacOs,
+        }
+    }
+}
+
+/// Commands that gantryd carries out.
+#[derive(Debug, Subcommand)]
+pub(crate) enum LeaseCommand {
+    /// Run a `gantry.run/v1` spec in a disposable VM and report a `gantry.receipt/v1`.
+    Run(RunArgs),
+    /// Boot a VM and keep it for further commands.
+    Create(CreateArgs),
+    /// Show a lease, its VM and whether Cede has paused it.
+    Inspect(InspectArgs),
+    /// Copy a directory into or out of the guest.
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+    /// Run a command in the guest and wait for it.
+    Exec(ExecArgs),
+    /// Start a program on the guest desktop and leave it running.
+    GuiLaunch(GuiLaunchArgs),
+    /// Save a picture of the guest desktop.
+    Screenshot(ScreenshotArgs),
+    /// Compare a guest directory with a host directory.
+    Diff(DiffArgs),
+    /// Stop the VM of a lease and delete its disk.
+    Destroy(DestroyArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct OnLease {
+    /// Lease ID.
+    #[arg(long)]
+    pub(crate) lease: String,
+    /// Owner that the lease was created for.
+    #[arg(long)]
+    pub(crate) owner: String,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    /// JSON file with the run spec, or `-` for stdin. Relative host paths in it start from the
+    /// current directory.
+    #[arg(long)]
+    pub(crate) spec: PathBuf,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CreateArgs {
+    /// Logical run ID that owns the lease.
+    #[arg(long)]
+    pub(crate) owner: String,
+    #[arg(long, value_enum)]
+    pub(crate) os: CliGuestOs,
+    /// Name of a VM template.
+    #[arg(
+        long,
+        required_unless_present = "boot_json",
+        conflicts_with = "boot_json"
+    )]
+    pub(crate) template: Option<String>,
+    /// JSON file with the boot images, as in `boot` of a run spec, or `-` for stdin.
+    #[arg(long)]
+    pub(crate) boot_json: Option<PathBuf>,
+    /// Idempotency key: returns the active lease with the same key instead of a new one.
+    #[arg(long)]
+    pub(crate) key: Option<String>,
+    #[arg(long, default_value = "4")]
+    pub(crate) vcpus: NonZeroU32,
+    #[arg(long, default_value = "4096")]
+    pub(crate) memory_mib: NonZeroU32,
+    #[arg(long, value_enum, default_value_t = Network::None)]
+    pub(crate) network: Network,
+    /// Vsock address of the guest, at least 3. Required by `--network mediated`.
+    #[arg(long)]
+    pub(crate) vsock_cid: Option<u32>,
+    /// `none`, or the size of the virtual display, such as `1920x1080`.
+    #[arg(long, default_value = "none", value_parser = parse_display, value_name = "none|WIDTHxHEIGHT")]
+    pub(crate) display: DisplaySpec,
+    /// Whether to copy the whole disk image if the file system cannot clone it.
+    #[arg(long, default_value = "reflink-only", value_parser = parse_name::<ClonePolicy>, value_name = "reflink-only|allow-full-copy")]
+    pub(crate) clone_policy: ClonePolicy,
+    /// Destroy the VM after this time, whatever it is doing.
+    #[arg(long, default_value_t = 1800)]
+    pub(crate) ttl_secs: u64,
+    /// Destroy the VM after this time without a command. Defaults to 600, or the TTL if shorter.
+    #[arg(long)]
+    pub(crate) idle_secs: Option<u64>,
+    /// Keep the disk of a failed VM for this time.
+    #[arg(long)]
+    pub(crate) keep_on_fail_secs: Option<u64>,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum Network {
+    /// No guest NIC.
+    None,
+    /// No guest NIC. The guest reaches host brokers over vsock.
+    Mediated,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct InspectArgs {
+    /// Lease ID.
+    #[arg(long)]
+    pub(crate) lease: String,
+    /// Fail unless the lease has this owner.
+    #[arg(long)]
+    pub(crate) owner: Option<String>,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SyncAction {
+    /// Copy a host directory into the guest.
+    In(SyncArgs),
+    /// Copy a guest directory to a host directory, which must be empty or missing.
+    Out(SyncArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SyncArgs {
+    #[command(flatten)]
+    pub(crate) on: OnLease,
+    /// Directory to copy.
+    #[arg(long)]
+    pub(crate) from: String,
+    /// Directory that receives its contents.
+    #[arg(long)]
+    pub(crate) to: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct GuestCommand {
+    /// Working directory in the guest.
+    #[arg(long)]
+    pub(crate) cwd: Option<String>,
+    /// Environment variable for the command. Not for secrets: other processes can read it here.
+    #[arg(long, value_parser = parse_env, value_name = "K=V")]
+    pub(crate) env: Vec<(String, String)>,
+    /// Pass on this variable of the current environment and redact its value from the output.
+    #[arg(long, value_name = "VAR")]
+    pub(crate) secret_env_from_env: Vec<String>,
+    /// Program and arguments.
+    #[arg(last = true, required = true)]
+    pub(crate) argv: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ExecArgs {
+    #[command(flatten)]
+    pub(crate) on: OnLease,
+    #[command(flatten)]
+    pub(crate) command: GuestCommand,
+    /// Stop the command after this time.
+    #[arg(long, default_value = "600")]
+    pub(crate) timeout_secs: NonZeroU64,
+    #[arg(long, default_value = "headless", value_parser = parse_name::<ExecSession>, value_name = "headless|interactive")]
+    pub(crate) session: ExecSession,
+    /// Drop output beyond this size.
+    #[arg(long, default_value_t = 1 << 20)]
+    pub(crate) max_output_bytes: usize,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct GuiLaunchArgs {
+    #[command(flatten)]
+    pub(crate) on: OnLease,
+    #[command(flatten)]
+    pub(crate) command: GuestCommand,
+    /// Milliseconds to wait after the launch, to see whether the program fails.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) wait_ms: u64,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ScreenshotArgs {
+    #[command(flatten)]
+    pub(crate) on: OnLease,
+    /// File name without extension.
+    #[arg(long)]
+    pub(crate) name: String,
+    /// Who captures it. `auto` asks the guest first.
+    #[arg(long, default_value = "auto", value_parser = parse_name::<ScreenshotCaptureMode>, value_name = "auto|guest|host")]
+    pub(crate) source: ScreenshotCaptureMode,
+    /// Host file to write. Defaults to the artifact directory of the lease.
+    #[arg(long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DiffArgs {
+    #[command(flatten)]
+    pub(crate) on: OnLease,
+    /// Host directory to compare with.
+    #[arg(long)]
+    pub(crate) baseline: PathBuf,
+    /// Guest directory.
+    #[arg(long)]
+    pub(crate) guest_dir: String,
+    /// Host file to write. Defaults to the artifact directory of the lease.
+    #[arg(long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DestroyArgs {
+    #[command(flatten)]
+    pub(crate) on: OnLease,
+    /// Interrupt the command in progress, and delete a disk that was to be kept.
+    #[arg(long)]
+    pub(crate) force: bool,
+}
+
+/// Parses a value by the name it has in `gantry.daemon/v1`.
+fn parse_name<T: DeserializeOwned>(raw: &str) -> Result<T, ValueError> {
+    let name: StrDeserializer<'_, ValueError> = raw.into_deserializer();
+    T::deserialize(name)
+}
+
+fn parse_display(raw: &str) -> Result<DisplaySpec, String> {
+    if raw == "none" {
+        return Ok(DisplaySpec::None);
+    }
+    let side = |text: &str| text.parse::<NonZeroU32>().ok().map(NonZeroU32::get);
+    raw.split_once('x')
+        .and_then(|(width, height)| Some((side(width)?, side(height)?)))
+        .map(|(width, height)| DisplaySpec::VirtualConsole { width, height })
+        .ok_or_else(|| "expected `none` or a size such as `1920x1080`".to_owned())
+}
+
+fn parse_env(raw: &str) -> Result<(String, String), String> {
+    raw.split_once('=')
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .ok_or_else(|| "expected K=V".to_owned())
+}
