@@ -336,16 +336,19 @@ fn verify_and_load_reject_bad_non_boot_keys_missing_and_special_files() -> TestR
         Ok(())
     };
 
-    for bad_key in ["../secret", "./vmlinuz", "/etc/passwd"] {
+    for bad_key in ["../secret", "./vmlinuz", "/etc/passwd", "bad\0key"] {
         write_with_extra(bad_key)?;
-        assert!(matches!(
-            load_template(root, "t", Path::new(OVMF)),
-            Err(VmError::InvalidSpec(_))
-        ));
-        assert!(matches!(
-            verify_template(root, "t"),
-            Err(VmError::InvalidSpec(_))
-        ));
+        assert!(
+            matches!(
+                load_template(root, "t", Path::new(OVMF)),
+                Err(VmError::InvalidSpec(_))
+            ),
+            "load_template accepted {bad_key:?}"
+        );
+        assert!(
+            matches!(verify_template(root, "t"), Err(VmError::InvalidSpec(_))),
+            "verify_template accepted {bad_key:?}"
+        );
     }
 
     for bad_target in ["missing.bin", "escape", "subdir"] {
@@ -360,13 +363,12 @@ fn verify_and_load_reject_bad_non_boot_keys_missing_and_special_files() -> TestR
     {
         let fifo = dir.join("pipe");
         let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
-        if status.success() {
-            write_with_extra("pipe")?;
-            assert!(matches!(
-                verify_template(root, "t"),
-                Err(VmError::InvalidSpec(_))
-            ));
-        }
+        assert!(status.success(), "mkfifo failed: {status}");
+        write_with_extra("pipe")?;
+        assert!(matches!(
+            verify_template(root, "t"),
+            Err(VmError::InvalidSpec(_))
+        ));
 
         let is_root = std::process::Command::new("id")
             .arg("-u")
@@ -376,11 +378,96 @@ fn verify_and_load_reject_bad_non_boot_keys_missing_and_special_files() -> TestR
             use std::os::unix::fs::PermissionsExt;
             fs::write(dir.join("manifest.json"), good.to_string())?;
             let kernel = dir.join("vmlinuz");
+            let orig_mode = fs::metadata(&kernel)?.permissions().mode();
             fs::set_permissions(&kernel, fs::Permissions::from_mode(0o000))?;
             let result = verify_template(root, "t");
-            let _ = fs::set_permissions(&kernel, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&kernel, fs::Permissions::from_mode(orig_mode))?;
             assert!(matches!(result, Err(VmError::Io { .. })), "{result:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn verify_template_streams_files_larger_than_chunk_size() -> TestResult {
+    const LARGE_SHA: &str = "febb198e5676ab1fb6d1c9f61f946e69bf2a9c0b8ae9fb22d052786df383858f";
+    const LARGE_BYTES: usize = 150 * 1024;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("large");
+    let mut manifest = linux_with_real_hashes(&dir, false)?;
+    fs::write(dir.join("rootfs.raw"), vec![b'A'; LARGE_BYTES])?;
+    manifest["sha256"]["rootfs.raw"] = json!(LARGE_SHA);
+    fs::write(dir.join("manifest.json"), manifest.to_string())?;
+
+    let report = verify_template(root, "large")?;
+    assert!(report.ok);
+    assert_eq!(report.total_bytes, LARGE_BYTES as u64 + 17);
+    assert_eq!(report.files[1].path, "rootfs.raw");
+    assert_eq!(report.files[1].bytes, LARGE_BYTES as u64);
+    assert_eq!(report.files[1].actual_sha256, LARGE_SHA);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_manifest_and_tpm_dir_report_io_errors() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"0");
+    if is_root {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("t");
+    linux_with_real_hashes(&dir, false)?;
+    let manifest_path = dir.join("manifest.json");
+    let orig_mode = fs::metadata(&manifest_path)?.permissions().mode();
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o000))?;
+    let load_res = load_template(root, "t", Path::new(OVMF));
+    let verify_res = verify_template(root, "t");
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(orig_mode))?;
+    assert!(matches!(load_res, Err(VmError::Io { .. })), "{load_res:?}");
+    assert!(
+        matches!(verify_res, Err(VmError::Io { .. })),
+        "{verify_res:?}"
+    );
+
+    let win = root.join("win");
+    let tpm = win.join("base-tpm/state");
+    fs::create_dir_all(&tpm)?;
+    for name in [
+        "base.qcow2",
+        "base-nvram.qcow2",
+        "base-tpm/state/tpm2-00.permall",
+    ] {
+        fs::write(win.join(name), name)?;
+    }
+    let win_manifest = json!({
+        "schema": "gantry.template/v1",
+        "os": "windows",
+        "boot": {"kind": "qemu-uefi", "base_disk_path": "base.qcow2",
+                 "base_nvram_path": "base-nvram.qcow2", "base_tpm_dir": "base-tpm/state",
+                 "secure_boot": true},
+        "sha256": {
+            "base.qcow2": WIN_DISK_SHA,
+            "base-nvram.qcow2": WIN_NVRAM_SHA,
+            "base-tpm/state/tpm2-00.permall": WIN_TPM_SHA,
+        },
+    });
+    fs::write(win.join("manifest.json"), win_manifest.to_string())?;
+    let orig_tpm_mode = fs::metadata(&tpm)?.permissions().mode();
+    fs::set_permissions(&tpm, fs::Permissions::from_mode(0o000))?;
+    let tpm_load = load_template(root, "win", Path::new(OVMF));
+    let tpm_verify = verify_template(root, "win");
+    fs::set_permissions(&tpm, fs::Permissions::from_mode(orig_tpm_mode))?;
+    assert!(matches!(tpm_load, Err(VmError::Io { .. })), "{tpm_load:?}");
+    assert!(
+        matches!(tpm_verify, Err(VmError::Io { .. })),
+        "{tpm_verify:?}"
+    );
     Ok(())
 }

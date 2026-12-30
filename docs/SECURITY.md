@@ -8,6 +8,7 @@
 - **Explicit raw disk typing:** Cloud Hypervisor disks declare `"image_type": "Raw"` explicitly and disable untrusted backing chains, preventing `qcow2` header host-file-read vulnerabilities.
 - **Host-observed evidence separation:** Receipts (`gantry.receipt/v1`) distinguish host-observed facts (limits, timing, QMP screenshots, host-computed workspace diffs extracted via confined roots) from untrusted guest-reported claims (guest exit codes, stdout/stderr).
 - **Safe teardown & secret handling:** Process termination uses verified `pidfd` / Cede job handles (never blind numeric PID kills). Runner JIT payloads, queue access tokens, and workload `secret_env` values are redacted in `Debug` output, and transport errors strip query strings and URLs (`reqwest::Error::without_url()`).
+- **Content-addressed template verification:** `gantry template verify` rehashes every file listed in a template's `manifest.json` against its SHA-256 digests through descriptor-relative confined nonblocking opens (closing the manifest-assertion gap in `#18`).
 
 ## Planned Hardening & Defense-in-Depth Controls (Post-M1 / M2–M4)
 
@@ -15,7 +16,6 @@ These controls are approved on the roadmap ([gantry#19](https://github.com/mattp
 
 - **Host extraction, integrity & crash containment (Post-M1, `#19`):**
   - Audit `workspace.rs` against `openat2(RESOLVE_BENEATH)`, stripping setuid/setgid bits on extraction, and capping decoded/decompressed bytes against gzip/archive bombs.
-  - Explicit SHA-256 content verification via `gantry template verify` (closing the manifest-assertion gap in `#18`).
   - Out-of-workspace `cargo-fuzz` targets over `gantry-guest-protocol`, `workspace.rs`, VMM JSON parsers, and `gantry-scaleset`, plus per-lease `panic = "unwind"` containment in `gantryd` so one bad guest frame cannot abort sibling leases.
 - **SSH & TCP-forwarder defense in depth (Post-M1, `#19`):**
   - Set `ForwardAgent no` and `ClearAllForwardings yes` on client SSH configs alongside `IdentitiesOnly yes` / `IdentityAgent none`, lock guest `sshd` to `127.0.0.1:22` with forwarding disabled, and enforce guest-side loopback-only targets inside `gantry-guest-agent`'s TCP forwarder.

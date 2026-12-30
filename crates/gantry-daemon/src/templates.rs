@@ -2,16 +2,34 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, File, OpenOptions};
 use gantry_vm::{BootSpec, GuestOs, VmError};
 use ring::digest::{Context, SHA256};
+#[cfg(unix)]
+use rustix::fs::Mode;
+#[cfg(unix)]
+use rustix::fs::OFlags;
+#[cfg(target_os = "linux")]
+use rustix::fs::ResolveFlags;
+#[cfg(target_os = "linux")]
+use rustix::fs::openat2;
+#[cfg(unix)]
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_V1: &str = "gantry.template/v1";
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const MANIFEST_RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+#[cfg(target_os = "linux")]
+const ENTRY_RESOLVE: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
@@ -50,6 +68,7 @@ struct Manifest {
 }
 
 struct ValidatedManifest {
+    root_dir: Dir,
     root: PathBuf,
     manifest: Manifest,
     image_digest: String,
@@ -87,12 +106,36 @@ fn invalid(name: &str, problem: impl std::fmt::Display) -> VmError {
     VmError::InvalidSpec(format!("template `{name}`: {problem}"))
 }
 
-/// The `sha256` key of a path in the template, or `None` if it could lead out of it.
+fn classify_io_error(name: &str, subject: &str, op: &'static str, err: io::Error) -> VmError {
+    let structural = matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::InvalidInput
+    );
+    #[cfg(unix)]
+    let structural = structural
+        || matches!(
+            err.raw_os_error(),
+            Some(code)
+                if code == Errno::LOOP.raw_os_error()
+                    || code == Errno::XDEV.raw_os_error()
+                    || code == Errno::NAMETOOLONG.raw_os_error()
+        );
+    if structural {
+        invalid(name, format!("{subject}: {err}"))
+    } else {
+        VmError::Io { op, source: err }
+    }
+}
+
+/// The `sha256` key of a path in the template, or `None` if it could lead out of it or contains NUL.
 fn digest_key(relative: &Path) -> Option<String> {
     let parts: Option<Vec<&str>> = relative
         .components()
         .map(|part| match part {
-            Component::Normal(name) => name.to_str(),
+            Component::Normal(name) => name.to_str().filter(|s| !s.contains('\0')),
             _ => None,
         })
         .collect();
@@ -101,18 +144,185 @@ fn digest_key(relative: &Path) -> Option<String> {
         .map(|parts| parts.join("/"))
 }
 
+fn open_template_root(dir: &Path, name: &str) -> Result<(Dir, PathBuf), VmError> {
+    // A trailing slash or "/." would make the kernel follow a final symlink.
+    let clean: PathBuf = dir.components().collect();
+    let root_dir = {
+        #[cfg(unix)]
+        {
+            let flags = OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK;
+            let fd = rustix::fs::open(&clean, flags, Mode::empty()).map_err(|err| {
+                classify_io_error(name, "directory", "open template directory", err.into())
+            })?;
+            Dir::from_std_file(fd.into())
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(&clean).map_err(|err| {
+                classify_io_error(name, "directory", "stat template directory", err)
+            })?;
+            if !meta.is_dir() {
+                return Err(invalid(name, "it is not a directory"));
+            }
+            Dir::open_ambient_dir(&clean, cap_std::ambient_authority()).map_err(|err| {
+                classify_io_error(name, "directory", "open template directory", err)
+            })?
+        }
+    };
+    let root = fs::canonicalize(&clean).map_err(|err| {
+        classify_io_error(name, "directory", "canonicalize template directory", err)
+    })?;
+    Ok((root_dir, root))
+}
+
+fn nonblock_read_options(follow: FollowSymlinks) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(follow);
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        match follow {
+            FollowSymlinks::No => (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed(),
+            FollowSymlinks::Yes => OFlags::NONBLOCK.bits().cast_signed(),
+        },
+    );
+    options
+}
+
+fn open_manifest_file(root_dir: &Dir, name: &str) -> Result<File, VmError> {
+    let file = {
+        #[cfg(target_os = "linux")]
+        {
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            match openat2(
+                root_dir,
+                "manifest.json",
+                flags,
+                Mode::empty(),
+                MANIFEST_RESOLVE,
+            ) {
+                Ok(fd) => File::from_std(fd.into()),
+                Err(Errno::NOSYS) => root_dir
+                    .open_with("manifest.json", &nonblock_read_options(FollowSymlinks::No))
+                    .map_err(|err| {
+                        classify_io_error(name, "manifest.json", "open template manifest", err)
+                    })?,
+                Err(err) => {
+                    return Err(classify_io_error(
+                        name,
+                        "manifest.json",
+                        "open template manifest",
+                        err.into(),
+                    ));
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            root_dir
+                .open_with("manifest.json", &nonblock_read_options(FollowSymlinks::No))
+                .map_err(|err| {
+                    classify_io_error(name, "manifest.json", "open template manifest", err)
+                })?
+        }
+    };
+    let meta = file.metadata().map_err(|source| VmError::Io {
+        op: "stat template manifest",
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(invalid(name, "manifest.json: it is not a regular file"));
+    }
+    Ok(file)
+}
+
+fn open_confined_regular_file(root_dir: &Dir, name: &str, key: &str) -> Result<File, VmError> {
+    // Allow internal symlinks (`inner -> vmlinuz`, `installer-link.ps1 -> ...`) while confining
+    // resolution strictly beneath `root_dir` and never blocking on FIFOs.
+    let file = {
+        #[cfg(target_os = "linux")]
+        {
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            match openat2(root_dir, key, flags, Mode::empty(), ENTRY_RESOLVE) {
+                Ok(fd) => File::from_std(fd.into()),
+                Err(Errno::NOSYS) => root_dir
+                    .open_with(key, &nonblock_read_options(FollowSymlinks::Yes))
+                    .map_err(|err| classify_io_error(name, key, "open template file", err))?,
+                Err(err) => {
+                    return Err(classify_io_error(
+                        name,
+                        key,
+                        "open template file",
+                        err.into(),
+                    ));
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            root_dir
+                .open_with(key, &nonblock_read_options(FollowSymlinks::Yes))
+                .map_err(|err| classify_io_error(name, key, "open template file", err))?
+        }
+    };
+    let meta = file.metadata().map_err(|source| VmError::Io {
+        op: "stat template file",
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(invalid(name, format!("{key} is not a regular file")));
+    }
+    Ok(file)
+}
+
+fn open_confined_dir(root_dir: &Dir, name: &str, key: &str) -> Result<Dir, VmError> {
+    #[cfg(target_os = "linux")]
+    {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        match openat2(root_dir, key, flags, Mode::empty(), ENTRY_RESOLVE) {
+            Ok(fd) => return Ok(Dir::from_std_file(fd.into())),
+            Err(Errno::NOSYS) => {}
+            Err(err) => {
+                return Err(classify_io_error(
+                    name,
+                    key,
+                    "open template subdirectory",
+                    err.into(),
+                ));
+            }
+        }
+    }
+    root_dir
+        .open_dir(key)
+        .map_err(|err| classify_io_error(name, key, "open template subdirectory", err))
+}
+
 /// Lists the files below `dir`, whose own key is `key`. Fails if there is anything else.
-fn files_below(dir: &Path, key: &str, files: &mut Vec<String>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let (entry, name) = entry.map(|entry| (entry.path(), entry.file_name()))?;
-        let key = format!("{key}/{}", name.to_string_lossy());
-        let kind = fs::symlink_metadata(&entry)?.file_type();
+fn files_below(dir: &Dir, name: &str, key: &str, files: &mut Vec<String>) -> Result<(), VmError> {
+    let entries = dir
+        .entries()
+        .map_err(|err| classify_io_error(name, key, "read template subdirectory", err))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| classify_io_error(name, key, "read template subdirectory entry", err))?;
+        let file_name = entry.file_name();
+        let child_key = format!("{key}/{}", file_name.to_string_lossy());
+        let kind = entry
+            .file_type()
+            .map_err(|err| classify_io_error(name, &child_key, "stat template entry", err))?;
         if kind.is_dir() {
-            files_below(&entry, &key, files)?;
+            let sub = dir.open_dir_nofollow(file_name).map_err(|err| {
+                classify_io_error(name, &child_key, "open template subdirectory", err)
+            })?;
+            files_below(&sub, name, &child_key, files)?;
         } else if kind.is_file() {
-            files.push(key);
+            files.push(child_key);
         } else {
-            return Err(io::Error::other(format!("{key} is not a regular file")));
+            return Err(invalid(name, format!("{child_key} is not a regular file")));
         }
     }
     Ok(())
@@ -121,30 +331,36 @@ fn files_below(dir: &Path, key: &str, files: &mut Vec<String>) -> io::Result<()>
 /// Resolves a path of the manifest: a file with a digest, or if `is_dir` a directory in which every
 /// file has one.
 fn resolve(
+    root_dir: &Dir,
     root: &Path,
+    name: &str,
     digests: &BTreeMap<String, String>,
     relative: &Path,
     is_dir: bool,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, VmError> {
     let shown = relative.display();
-    let key = digest_key(relative).ok_or_else(|| format!("{shown} is outside the template"))?;
-    let path = fs::canonicalize(root.join(&key)).map_err(|err| format!("{shown}: {err}"))?;
-    if path == root || !path.starts_with(root) {
-        return Err(format!("{shown} is outside the template"));
-    }
+    let key = digest_key(relative)
+        .ok_or_else(|| invalid(name, format!("{shown} is outside the template")))?;
     let mut files = Vec::new();
     if is_dir {
-        files_below(&path, &key, &mut files).map_err(|err| format!("{shown}: {err}"))?;
-    } else if path.is_file() {
-        files.push(key);
+        let sub = open_confined_dir(root_dir, name, &key)?;
+        files_below(&sub, name, &key, &mut files)?;
+    } else {
+        let _file = open_confined_regular_file(root_dir, name, &key)?;
+        files.push(key.clone());
     }
     if files.is_empty() {
-        return Err(format!("{shown} has no files"));
+        return Err(invalid(name, format!("{shown} has no files")));
     }
-    match files.iter().find(|file| !digests.contains_key(*file)) {
-        Some(file) => Err(format!("{file} has no SHA-256 digest")),
-        None => Ok(path),
+    if let Some(file) = files.iter().find(|file| !digests.contains_key(*file)) {
+        return Err(invalid(name, format!("{file} has no SHA-256 digest")));
     }
+    let path = fs::canonicalize(root.join(&key))
+        .map_err(|err| classify_io_error(name, &key, "canonicalize template path", err))?;
+    if path == root || !path.starts_with(root) {
+        return Err(invalid(name, format!("{shown} is outside the template")));
+    }
+    Ok(path)
 }
 
 fn load_validated_manifest(templates_dir: &Path, name: &str) -> Result<ValidatedManifest, VmError> {
@@ -153,20 +369,17 @@ fn load_validated_manifest(templates_dir: &Path, name: &str) -> Result<Validated
             "invalid template name {name:?}"
         )));
     }
-    let dir = templates_dir.join(name);
-    let meta = fs::symlink_metadata(&dir).map_err(|err| invalid(name, err))?;
-    if !meta.is_dir() {
-        return Err(invalid(name, "it is not a directory"));
-    }
-    let root = fs::canonicalize(dir).map_err(|err| invalid(name, err))?;
-    let manifest_path = root.join("manifest.json");
-    let in_manifest = |err: &dyn std::fmt::Display| invalid(name, format!("manifest.json: {err}"));
-    let meta = fs::symlink_metadata(&manifest_path).map_err(|err| in_manifest(&err))?;
-    if !meta.is_file() {
-        return Err(in_manifest(&"it is not a regular file"));
-    }
-    let raw = fs::read(manifest_path).map_err(|err| in_manifest(&err))?;
-    let manifest: Manifest = serde_json::from_slice(&raw).map_err(|err| in_manifest(&err))?;
+    let (root_dir, root) = open_template_root(&templates_dir.join(name), name)?;
+    let mut manifest_file = open_manifest_file(&root_dir, name)?;
+    let mut raw = Vec::new();
+    manifest_file
+        .read_to_end(&mut raw)
+        .map_err(|source| VmError::Io {
+            op: "read template manifest",
+            source,
+        })?;
+    let manifest: Manifest = serde_json::from_slice(&raw)
+        .map_err(|err| invalid(name, format!("manifest.json: {err}")))?;
     if manifest.schema != SCHEMA_V1 {
         return Err(invalid(name, format!("schema must be `{SCHEMA_V1}`")));
     }
@@ -187,6 +400,7 @@ fn load_validated_manifest(templates_dir: &Path, name: &str) -> Result<Validated
         .map(|(path, hex)| format!("{path}=sha256:{}", hex.to_ascii_lowercase()))
         .collect();
     Ok(ValidatedManifest {
+        root_dir,
         root,
         manifest,
         image_digest: entries.join(","),
@@ -195,18 +409,15 @@ fn load_validated_manifest(templates_dir: &Path, name: &str) -> Result<Validated
 
 fn resolve_boot(
     name: &str,
+    root_dir: &Dir,
     root: &Path,
     digests: &BTreeMap<String, String>,
     manifest_os: GuestOs,
     manifest_boot: ManifestBoot,
     ovmf_code_path: &Path,
 ) -> Result<BootSpec, VmError> {
-    let file = |relative: PathBuf| {
-        resolve(root, digests, &relative, false).map_err(|problem| invalid(name, problem))
-    };
-    let dir = |relative: PathBuf| {
-        resolve(root, digests, &relative, true).map_err(|problem| invalid(name, problem))
-    };
+    let file = |relative: PathBuf| resolve(root_dir, root, name, digests, &relative, false);
+    let dir = |relative: PathBuf| resolve(root_dir, root, name, digests, &relative, true);
     Ok(match manifest_boot {
         ManifestBoot::LinuxDirect {
             kernel_path,
@@ -244,12 +455,14 @@ pub fn load_template(
     ovmf_code_path: &Path,
 ) -> Result<Template, VmError> {
     let ValidatedManifest {
+        root_dir,
         root,
         manifest,
         image_digest,
     } = load_validated_manifest(templates_dir, name)?;
     let boot = resolve_boot(
         name,
+        &root_dir,
         &root,
         &manifest.sha256,
         manifest.os,
@@ -289,12 +502,14 @@ fn sha256_file(mut file: File) -> io::Result<(String, u64)> {
 /// against its declared digest.
 pub fn verify_template(templates_dir: &Path, name: &str) -> Result<TemplateVerification, VmError> {
     let ValidatedManifest {
+        root_dir,
         root,
         manifest,
         image_digest,
     } = load_validated_manifest(templates_dir, name)?;
     let _boot = resolve_boot(
         name,
+        &root_dir,
         &root,
         &manifest.sha256,
         manifest.os,
@@ -306,39 +521,7 @@ pub fn verify_template(templates_dir: &Path, name: &str) -> Result<TemplateVerif
     let mut total_bytes = 0u64;
     let mut all_ok = true;
     for (key, expected_hex) in &manifest.sha256 {
-        let path = match fs::canonicalize(root.join(key)) {
-            Ok(path) => path,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(invalid(name, format!("{key}: {err}")));
-            }
-            Err(source) => {
-                return Err(VmError::Io {
-                    op: "canonicalize template file",
-                    source,
-                });
-            }
-        };
-        if path == root || !path.starts_with(&root) {
-            return Err(invalid(name, format!("{key} is outside the template")));
-        }
-        let meta = fs::metadata(&path).map_err(|source| VmError::Io {
-            op: "stat template file",
-            source,
-        })?;
-        if !meta.is_file() {
-            return Err(invalid(name, format!("{key} is not a regular file")));
-        }
-        let file = File::open(&path).map_err(|source| VmError::Io {
-            op: "open template file",
-            source,
-        })?;
-        let file_meta = file.metadata().map_err(|source| VmError::Io {
-            op: "stat template file",
-            source,
-        })?;
-        if !file_meta.is_file() {
-            return Err(invalid(name, format!("{key} is not a regular file")));
-        }
+        let file = open_confined_regular_file(&root_dir, name, key)?;
         let (actual_sha256, bytes) = sha256_file(file).map_err(|source| VmError::Io {
             op: "read template file",
             source,

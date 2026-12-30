@@ -532,6 +532,8 @@ name = "gantry-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "cap-fs-ext",
+ "cap-std",
  "clap",
  "gantry-guest-agent",
  "gantry-guest-protocol",

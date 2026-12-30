@@ -786,31 +786,62 @@ fn template_verify_reports_mismatch_usage_and_io_errors() -> TestResult {
         77,
     )?;
 
+    let manifest_path = tpl.join("manifest.json");
+    let valid_manifest = std::fs::read_to_string(&manifest_path)?;
+    let mut nul_manifest: serde_json::Value = serde_json::from_str(&valid_manifest)?;
+    nul_manifest["sha256"]["bad\0key"] = serde_json::json!("d".repeat(64));
+    std::fs::write(&manifest_path, nul_manifest.to_string())?;
+    let nul_err = failure(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--templates-dir",
+            &bad_dir,
+            "--json",
+        ],
+        tmp.path(),
+        2,
+    )?;
+    assert_eq!(nul_err["outcome_kind"], "usage", "{nul_err}");
+    std::fs::write(&manifest_path, valid_manifest)?;
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let is_root = Command::new("id")
             .arg("-u")
             .output()
             .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"0");
         if !is_root {
-            let kernel = tpl.join("vmlinuz");
-            std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o000))?;
-            let result = failure(
-                &[
-                    "template",
-                    "verify",
-                    "linux-vm",
-                    "--templates-dir",
-                    &bad_dir,
-                    "--json",
-                ],
-                tmp.path(),
-                70,
-            );
-            let _ = std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o600));
-            assert_eq!(result?["outcome_kind"], "infra_failed");
+            assert_template_unreadable_exit_70(tmp.path(), &bad_dir, &tpl.join("vmlinuz"))?;
+            assert_template_unreadable_exit_70(tmp.path(), &bad_dir, &manifest_path)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_template_unreadable_exit_70(
+    cwd: &std::path::Path,
+    templates_dir: &str,
+    path: &std::path::Path,
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let orig_mode = std::fs::metadata(path)?.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
+    let result = failure(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--templates-dir",
+            templates_dir,
+            "--json",
+        ],
+        cwd,
+        70,
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(orig_mode))?;
+    assert_eq!(result?["outcome_kind"], "infra_failed");
     Ok(())
 }
