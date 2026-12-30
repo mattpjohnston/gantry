@@ -9,7 +9,7 @@ cargo deny check
 cargo machete
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/check scripts/images/*.sh
+  shellcheck scripts/check scripts/test-fast scripts/images/*.sh
 fi
 
 if command -v lint-test-layout >/dev/null 2>&1; then

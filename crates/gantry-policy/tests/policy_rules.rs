@@ -120,6 +120,32 @@ fn capacity_evaluation_yields_under_pressure_pause_and_low_memory() {
 }
 
 #[test]
+fn capacity_admits_whole_slots_up_to_the_configured_limit() {
+    let policy = PolitenessConfig::default();
+    let per_slot = 1024;
+    let max_slots = 3;
+    for committed in [0, 1536] {
+        // Check each exact fit and one MiB short, including a slot beyond the cap.
+        for slots in 1..=max_slots + 1 {
+            let threshold = policy.min_free_memory_mib + committed + u64::from(slots) * per_slot;
+            for (available, expected) in [(threshold - 1, slots - 1), (threshold, slots)] {
+                let sample = HostPressureSample {
+                    available_memory_mib: available,
+                    ..HostPressureSample::default()
+                };
+                let decision =
+                    evaluate_capacity(&policy, &sample, false, max_slots, per_slot, committed);
+                assert_eq!(
+                    decision.target_slots,
+                    expected.min(max_slots),
+                    "{available} MiB available, {committed} MiB committed"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn peer_trust_tier_blocks_release_and_deploy_workflows_before_acquisition() {
     let empty_pool = RepoPoolConfig {
         repo: "mattpjohnston/recordsin".to_owned(),
