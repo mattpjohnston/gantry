@@ -1,0 +1,739 @@
+use std::fs;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use gantry_daemon::{CedePauseStatus, DaemonRequest, DaemonResponse, read_message, write_message};
+use gantry_vm::{GuestOs, LaunchMode, LeaseRecord, LeaseState, now_epoch_secs};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener};
+use tokio::time::timeout;
+
+use crate::support::{Host, TestResult, finish, gantry};
+
+fn install_templates(host: &Host) -> TestResult {
+    let linux = host.path("state/templates/linux");
+    fs::create_dir_all(&linux)?;
+    for name in ["rootfs.raw", "vmlinuz", "initrd.img"] {
+        fs::write(linux.join(name), name)?;
+    }
+    let linux_manifest = json!({
+        "schema": "gantry.template/v1",
+        "os": "linux",
+        "boot": {
+            "kind": "linux-direct",
+            "kernel_path": "vmlinuz",
+            "initramfs_path": "initrd.img",
+            "base_rootfs_path": "rootfs.raw"
+        },
+        "sha256": {
+            "rootfs.raw": "a".repeat(64),
+            "vmlinuz": "b".repeat(64),
+            "initrd.img": "c".repeat(64)
+        }
+    });
+    fs::write(linux.join("manifest.json"), linux_manifest.to_string())?;
+
+    let win = host.path("state/templates/windows");
+    fs::create_dir_all(win.join("base-tpm/state"))?;
+    for name in [
+        "base.qcow2",
+        "base-nvram.qcow2",
+        "base-tpm/state/tpm2-00.permall",
+    ] {
+        fs::write(win.join(name), name)?;
+    }
+    let win_manifest = json!({
+        "schema": "gantry.template/v1",
+        "os": "windows",
+        "boot": {
+            "kind": "qemu-uefi",
+            "base_disk_path": "base.qcow2",
+            "base_nvram_path": "base-nvram.qcow2",
+            "base_tpm_dir": "base-tpm/state",
+            "secure_boot": true
+        },
+        "installer_path": "windows-install-agent.ps1",
+        "sha256": {
+            "base.qcow2": "a".repeat(64),
+            "base-nvram.qcow2": "b".repeat(64),
+            "base-tpm/state/tpm2-00.permall": "c".repeat(64)
+        }
+    });
+    fs::write(win.join("manifest.json"), win_manifest.to_string())?;
+    Ok(())
+}
+
+/// Starts a local TCP listener that sends an SSH banner and echoes bytes back. When
+/// `drop_first` is true, the first accepted connection closes immediately with zero bytes.
+async fn fake_ssh(drop_first: bool) -> TestResult<(u16, Arc<AtomicUsize>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let n = seen.fetch_add(1, Ordering::Relaxed);
+            if drop_first && n == 0 {
+                drop(stream);
+                continue;
+            }
+            tokio::spawn(async move {
+                if stream.write_all(b"SSH-2.0-Fake\r\n").await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if stream.write_all(&buf[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok((port, accepts))
+}
+
+#[tokio::test]
+async fn vm_list_shows_both_vms_off_and_ready() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let (port, _) = fake_ssh(false).await?;
+
+    let off: Value = host.run("vm list --json").await?.exits(0).json()?;
+    assert_eq!(off["vms"][0]["vm"], "linux-vm");
+    assert_eq!(off["vms"][0]["state"], "off");
+    assert_eq!(off["vms"][1]["vm"], "windows-vm");
+    assert_eq!(off["vms"][1]["state"], "off");
+
+    let human_off = host.run("vm list").await?.exits(0);
+    assert!(human_off.stdout.contains("linux-vm"), "{human_off:?}");
+    assert!(human_off.stdout.contains("windows-vm"), "{human_off:?}");
+
+    host.run(&format!(
+        "vm start linux --port {port} --vcpus 2 --memory-mib 512"
+    ))
+    .await?
+    .exits(0);
+
+    let on: Value = host.run("vm list --json").await?.exits(0).json()?;
+    assert_eq!(on["vms"][0]["vm"], "linux-vm");
+    assert_eq!(on["vms"][0]["state"], "ready");
+    assert_eq!(on["vms"][0]["vcpus"], 2);
+    assert_eq!(on["vms"][0]["memory_mib"], 512);
+    assert_eq!(on["vms"][1]["vm"], "windows-vm");
+    assert_eq!(on["vms"][1]["state"], "off");
+    host.run("vm stop linux").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+#[tokio::test]
+async fn vm_start_boots_retries_until_ssh_banner_and_reuses_active_lease() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let (port, accepts) = fake_ssh(true).await?;
+
+    let first: Value = host
+        .run(&format!(
+            "vm start linux-vm --port {port} --ssh-timeout-secs 15 --json"
+        ))
+        .await?
+        .exits(0)
+        .json()?;
+    assert_eq!(first["vm"], "linux-vm");
+    assert_eq!(first["created"], true);
+    assert_eq!(first["ssh_ready"], true);
+    assert!(
+        accepts.load(Ordering::Relaxed) >= 2,
+        "expected retry after empty first connection"
+    );
+
+    let second: Value = host
+        .run(&format!(
+            "vm start linux --port {port} --ssh-timeout-secs 15 --json"
+        ))
+        .await?
+        .exits(0)
+        .json()?;
+    assert_eq!(second["created"], false);
+    assert_eq!(second["lease_id"], first["lease_id"]);
+
+    let human = host
+        .run(&format!("vm start linux --port {port}"))
+        .await?
+        .exits(0);
+    assert_eq!(human.stdout, "linux-vm is ready: ssh linux-vm\n");
+    host.run("vm stop linux").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+#[tokio::test]
+async fn vm_proxy_auto_starts_when_off_and_tunnels_bytes_both_ways() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let (port, _) = fake_ssh(false).await?;
+
+    let mut proxy = host.gantry([
+        "vm",
+        "proxy",
+        "linux-vm",
+        "--port",
+        &port.to_string(),
+        "--ssh-timeout-secs",
+        "15",
+    ]);
+    let out = finish(&mut proxy, "ping-through-proxy\n").await?.exits(0);
+    assert_eq!(out.stdout, "SSH-2.0-Fake\r\nping-through-proxy\n");
+
+    let listed: Value = host.run("vm list --json").await?.exits(0).json()?;
+    assert_eq!(listed["vms"][0]["state"], "ready");
+    let first_lease = listed["vms"][0]["lease_id"].clone();
+
+    // Reuse a custom-sized running VM via proxy without specifying size flags.
+    host.run("vm reset linux").await?.exits(0);
+    let custom: Value = host
+        .run(&format!(
+            "vm start linux --port {port} --vcpus 2 --memory-mib 256 --json"
+        ))
+        .await?
+        .exits(0)
+        .json()?;
+    assert_ne!(custom["lease_id"], first_lease);
+    let mut proxy2 = host.gantry(["vm", "proxy", "linux", "--port", &port.to_string()]);
+    let out2 = finish(&mut proxy2, "custom-size-ok\n").await?.exits(0);
+    assert_eq!(out2.stdout, "SSH-2.0-Fake\r\ncustom-size-ok\n");
+
+    let listed2: Value = host.run("vm list --json").await?.exits(0).json()?;
+    assert_eq!(listed2["vms"][0]["lease_id"], custom["lease_id"]);
+    assert_eq!(listed2["vms"][0]["memory_mib"], 256);
+
+    host.run("vm stop linux").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+#[tokio::test]
+async fn vm_stop_and_reset_are_idempotent_and_destroy_leases() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let (port, _) = fake_ssh(false).await?;
+
+    let stopped_off: Value = host.run("vm stop linux --json").await?.exits(0).json()?;
+    assert_eq!(stopped_off["was_running"], false);
+    assert_eq!(stopped_off["destroyed_leases"], json!([]));
+
+    let reset_off: Value = host.run("vm reset windows --json").await?.exits(0).json()?;
+    assert_eq!(reset_off["action"], "reset");
+    assert_eq!(reset_off["destroyed_leases"], json!([]));
+
+    let started: Value = host
+        .run(&format!("vm start windows --port {port} --json"))
+        .await?
+        .exits(0)
+        .json()?;
+    let lease_id = started["lease_id"].clone();
+
+    let stopped: Value = host
+        .run("vm stop windows-vm --json")
+        .await?
+        .exits(0)
+        .json()?;
+    assert_eq!(stopped["was_running"], true);
+    assert_eq!(stopped["destroyed_leases"], json!([lease_id]));
+
+    let started2: Value = host
+        .run(&format!("vm start windows --port {port} --json"))
+        .await?
+        .exits(0)
+        .json()?;
+    let lease_id2 = started2["lease_id"].clone();
+    let reset: Value = host.run("vm reset windows --json").await?.exits(0).json()?;
+    assert_eq!(reset["destroyed_leases"], json!([lease_id2]));
+
+    let human = host.run("vm reset windows").await?.exits(0);
+    assert_eq!(human.stdout, "windows-vm is back to its clean base.\n");
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+#[tokio::test]
+async fn vm_screenshot_saves_png_and_errors_when_off() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let (port, _) = fake_ssh(false).await?;
+    let out_path = host.path("win.png");
+
+    let off = host
+        .run(&format!("vm screenshot windows {}", out_path.display()))
+        .await?
+        .exits(70);
+    assert!(off.stderr.contains("is not running"), "{off:?}");
+
+    host.run(&format!("vm start windows --port {port}"))
+        .await?
+        .exits(0);
+    host.run(&format!(
+        "vm screenshot windows {} --source guest",
+        out_path.display()
+    ))
+    .await?
+    .exits(0);
+    assert_eq!(fs::read(&out_path)?, b"\x89PNG\r\n\x1a\nguest frame");
+
+    host.run("vm stop windows").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+#[tokio::test]
+async fn vm_invalid_name_exits_2() -> TestResult {
+    let host = Host::start().await?;
+    host.run("vm start macos").await?.exits(2);
+    host.run("vm stop unknown --json").await?.exits(2);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+fn spawn_stand_in(
+    socket: &std::path::Path,
+    handler: impl Fn(DaemonRequest, tokio::net::UnixStream) + Send + Sync + 'static,
+) -> TestResult {
+    let listener = UnixListener::bind(socket)?;
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                if let Ok(req) = read_message(&mut stream, None).await {
+                    handler(req, stream);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+fn sample_lease(id: &str, key: &str, state: LeaseState, now: u64) -> LeaseRecord {
+    LeaseRecord {
+        lease_id: id.to_owned(),
+        owner: "gantry-vm".to_owned(),
+        idempotency_key: Some(key.to_owned()),
+        os: GuestOs::Linux,
+        backend: "cloud-hypervisor".to_owned(),
+        state,
+        memory_mib: 4096,
+        vcpus: 4,
+        created_at_epoch_s: now,
+        last_active_epoch_s: now,
+        hard_deadline_epoch_s: now + 3600,
+        idle_timeout_secs: 1800,
+        keep_on_fail_secs: None,
+        runtime_dir: format!("/var/tmp/fake/{id}").into(),
+        pid: Some(1234),
+        aux_pid: None,
+        pid_start_ticks: Some(1),
+        aux_pid_start_ticks: None,
+        cede_job_id: None,
+        launch_mode: LaunchMode::Direct,
+        artifact_dir: None,
+        revision: 1,
+        superseded: false,
+        instance_id: None,
+        boot_id: None,
+        retain_for_forensics: false,
+        cleanup_artifacts_on_release: false,
+        image_digest: None,
+        egress_mode: Some("none".to_owned()),
+        config_fingerprint: None,
+        pause_total_ms_baseline: 0,
+    }
+}
+
+#[tokio::test]
+async fn vm_proxy_exits_promptly_on_guest_eof_with_open_stdin() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.write_all(b"SSH-2.0-Fake\r\nbye\n").await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let mut child = host
+        .gantry(["vm", "proxy", "linux", "--port", &port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Keep stdin open across exit to verify the proxy never blocks runtime shutdown on stdin.
+    let open_stdin = child.stdin.take();
+    let output = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+    drop(open_stdin);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, b"");
+    assert_eq!(output.stdout, b"SSH-2.0-Fake\r\nbye\n");
+
+    // Also verify guest EOF exits promptly when stdin is flooded past the reader queue and kept open.
+    let bp_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let bp_port = bp_listener.local_addr()?.port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = bp_listener.accept().await {
+            let _ = stream
+                .write_all(b"SSH-2.0-Fake\r\nbackpressure-bye\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let mut bp_child = host
+        .gantry(["vm", "proxy", "linux", "--port", &bp_port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let writer = bp_child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            let payload = vec![b'x'; 700 * 1024];
+            let _ = stdin.write_all(&payload).await;
+            // Keep stdin open until the test finishes after the child exits.
+            stdin
+        })
+    });
+    let bp_output = timeout(Duration::from_secs(3), bp_child.wait_with_output()).await??;
+    drop(writer);
+    assert_eq!(bp_output.status.code(), Some(0));
+    assert_eq!(bp_output.stderr, b"");
+    assert_eq!(bp_output.stdout, b"SSH-2.0-Fake\r\nbackpressure-bye\n");
+
+    host.run("vm stop linux").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+#[tokio::test]
+async fn vm_proxy_reusing_lease_retries_until_ssh_banner_is_ready() -> TestResult {
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let (ready_port, _) = fake_ssh(false).await?;
+    let (flaky_port, accepts) = fake_ssh(true).await?;
+
+    host.run(&format!("vm start linux --port {ready_port}"))
+        .await?
+        .exits(0);
+    let mut proxy = host.gantry([
+        "vm",
+        "proxy",
+        "linux",
+        "--port",
+        &flaky_port.to_string(),
+        "--ssh-timeout-secs",
+        "10",
+    ]);
+    let out = finish(&mut proxy, "reused-ok\n").await?.exits(0);
+    assert_eq!(out.stdout, "SSH-2.0-Fake\r\nreused-ok\n");
+    assert!(accepts.load(Ordering::Relaxed) >= 2);
+
+    host.run("vm stop linux").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}
+
+fn spawn_deadline_stand_in(sock: &std::path::Path) -> TestResult {
+    let lease = sample_lease("l_slow", "vm:linux-vm", LeaseState::Ready, now_epoch_secs());
+    spawn_stand_in(sock, move |req, mut stream| {
+        let lease = lease.clone();
+        tokio::spawn(async move {
+            match req {
+                DaemonRequest::ListLeases { .. } => {
+                    let _ = write_message(&mut stream, &DaemonResponse::Leases { leases: vec![] })
+                        .await;
+                }
+                DaemonRequest::CreateLease { .. } => {
+                    let _ = write_message(
+                        &mut stream,
+                        &DaemonResponse::LeaseCreated {
+                            lease: Box::new(lease),
+                            created: true,
+                        },
+                    )
+                    .await;
+                }
+                DaemonRequest::TcpForward { guest_port, .. } if guest_port.get() == 2222 => {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    let _ = write_message(&mut stream, &DaemonResponse::TcpForwardReady).await;
+                }
+                DaemonRequest::TcpForward { .. } => {
+                    let _ = write_message(&mut stream, &DaemonResponse::ShuttingDown).await;
+                }
+                _ => {}
+            }
+        });
+    })
+}
+
+#[tokio::test]
+async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("gantryd.sock");
+    spawn_deadline_stand_in(&sock)?;
+
+    let mut overflow_start = gantry(dir.path());
+    overflow_start.args([
+        "vm",
+        "start",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--ssh-timeout-secs",
+        "18446744073709551615",
+    ]);
+    finish(&mut overflow_start, "").await?.exits(2);
+
+    let mut overflow_proxy = gantry(dir.path());
+    overflow_proxy.args([
+        "vm",
+        "proxy",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--ssh-timeout-secs",
+        "18446744073709551615",
+    ]);
+    finish(&mut overflow_proxy, "").await?.exits(2);
+
+    let began = Instant::now();
+    let mut timed = gantry(dir.path());
+    timed.args([
+        "vm",
+        "start",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--port",
+        "2222",
+        "--ssh-timeout-secs",
+        "1",
+    ]);
+    let timed_out = finish(&mut timed, "").await?.exits(124);
+    assert!(
+        began.elapsed() < Duration::from_millis(2000),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        timed_out.stderr.contains("gantry inspect") && !timed_out.stderr.contains("screenshot"),
+        "{timed_out:?}"
+    );
+
+    let mut bad_proto = gantry(dir.path());
+    bad_proto.args([
+        "vm",
+        "start",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--port",
+        "2223",
+        "--ssh-timeout-secs",
+        "5",
+    ]);
+    finish(&mut bad_proto, "").await?.exits(3);
+
+    let began_proxy = Instant::now();
+    let mut timed_proxy = gantry(dir.path());
+    timed_proxy.args([
+        "vm",
+        "proxy",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--port",
+        "2222",
+        "--ssh-timeout-secs",
+        "1",
+    ]);
+    finish(&mut timed_proxy, "").await?.exits(124);
+    assert!(
+        began_proxy.elapsed() < Duration::from_millis(2000),
+        "{:?}",
+        began_proxy.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn vm_start_keeps_full_ssh_budget_after_slow_create() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("gantryd.sock");
+    let now = now_epoch_secs();
+    let lease = sample_lease("l_slow_create", "vm:linux-vm", LeaseState::Ready, now);
+    spawn_stand_in(&sock, move |req, mut stream| {
+        let lease = lease.clone();
+        tokio::spawn(async move {
+            match req {
+                DaemonRequest::ListLeases { .. } => {
+                    let _ = write_message(&mut stream, &DaemonResponse::Leases { leases: vec![] })
+                        .await;
+                }
+                DaemonRequest::CreateLease { .. } => {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = write_message(
+                        &mut stream,
+                        &DaemonResponse::LeaseCreated {
+                            lease: Box::new(lease),
+                            created: true,
+                        },
+                    )
+                    .await;
+                }
+                DaemonRequest::TcpForward { .. } => {
+                    if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = stream.write_all(b"SSH-2.0-Fake\r\n").await;
+                    }
+                }
+                _ => {}
+            }
+        });
+    })?;
+
+    let mut slow_start = gantry(dir.path());
+    slow_start.args([
+        "vm",
+        "start",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--ssh-timeout-secs",
+        "1",
+    ]);
+    finish(&mut slow_start, "").await?.exits(0);
+    Ok(())
+}
+
+fn selection_leases(phase: usize, now: u64) -> Vec<LeaseRecord> {
+    match phase {
+        0 => {
+            let mut old = sample_lease("l_old", "vm:linux-vm", LeaseState::Ready, now - 100);
+            old.superseded = true;
+            old.last_active_epoch_s = now - 2000;
+            let new = sample_lease("l_new", "vm:linux-vm", LeaseState::Booting, now);
+            vec![old, new]
+        }
+        1 => {
+            let mut d = sample_lease("l_dest", "vm:linux-vm", LeaseState::Destroying, now);
+            d.vcpus = 2;
+            d.memory_mib = 256;
+            vec![d]
+        }
+        _ => {
+            let mut paused = sample_lease("l_paused", "vm:linux-vm", LeaseState::Ready, now);
+            paused.last_active_epoch_s = now - 2000;
+            paused.cede_job_id = Some("job-1".to_owned());
+            vec![paused]
+        }
+    }
+}
+
+#[tokio::test]
+async fn vm_selection_ignores_superseded_destroying_and_respects_cede_pause() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("gantryd.sock");
+    let now = now_epoch_secs();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let seen_create = Arc::new(tokio::sync::Mutex::new(None::<(u32, u32)>));
+    let phase_h = Arc::clone(&phase);
+    let seen_create_h = Arc::clone(&seen_create);
+
+    spawn_stand_in(&sock, move |req, mut stream| {
+        let phase_h = Arc::clone(&phase_h);
+        let seen_create_h = Arc::clone(&seen_create_h);
+        tokio::spawn(async move {
+            match req {
+                DaemonRequest::ListLeases { .. } => {
+                    let leases = selection_leases(phase_h.load(Ordering::Relaxed), now);
+                    let _ = write_message(&mut stream, &DaemonResponse::Leases { leases }).await;
+                }
+                DaemonRequest::InspectLease { lease_id, .. } => {
+                    let mut paused = sample_lease(&lease_id, "vm:linux-vm", LeaseState::Ready, now);
+                    paused.last_active_epoch_s = now - 2000;
+                    paused.cede_job_id = Some("job-1".to_owned());
+                    let _ = write_message(
+                        &mut stream,
+                        &DaemonResponse::Lease {
+                            lease: Box::new(paused),
+                            vm_state: None,
+                            cede_pause: CedePauseStatus {
+                                paused: true,
+                                pause_count: 1,
+                                pause_total_ms: 5000,
+                            },
+                        },
+                    )
+                    .await;
+                }
+                DaemonRequest::CreateLease {
+                    vcpus, memory_mib, ..
+                } => {
+                    *seen_create_h.lock().await = Some((vcpus.get(), memory_mib.get()));
+                    let _ = write_message(
+                        &mut stream,
+                        &DaemonResponse::LeaseCreated {
+                            lease: Box::new(sample_lease(
+                                "l_fresh",
+                                "vm:linux-vm",
+                                LeaseState::Ready,
+                                now,
+                            )),
+                            created: true,
+                        },
+                    )
+                    .await;
+                }
+                DaemonRequest::TcpForward { .. } => {
+                    let _ = write_message(&mut stream, &DaemonResponse::ShuttingDown).await;
+                }
+                _ => {}
+            }
+        });
+    })?;
+
+    let mut list0 = gantry(dir.path());
+    list0.args(["vm", "list", "--socket", &sock.to_string_lossy(), "--json"]);
+    let out0: Value = finish(&mut list0, "").await?.exits(0).json()?;
+    assert_eq!(out0["vms"][0]["state"], "booting");
+    assert_eq!(out0["vms"][0]["lease_id"], "l_new");
+
+    phase.store(1, Ordering::Relaxed);
+    let mut list1 = gantry(dir.path());
+    list1.args(["vm", "list", "--socket", &sock.to_string_lossy(), "--json"]);
+    let out1: Value = finish(&mut list1, "").await?.exits(0).json()?;
+    assert_eq!(out1["vms"][0]["state"], "off");
+
+    let mut start1 = gantry(dir.path());
+    start1.args(["vm", "start", "linux", "--socket", &sock.to_string_lossy()]);
+    finish(&mut start1, "").await?.exits(3);
+    assert_eq!(*seen_create.lock().await, Some((4, 4096)));
+
+    phase.store(2, Ordering::Relaxed);
+    let mut list2 = gantry(dir.path());
+    list2.args(["vm", "list", "--socket", &sock.to_string_lossy(), "--json"]);
+    let out2: Value = finish(&mut list2, "").await?.exits(0).json()?;
+    assert_eq!(out2["vms"][0]["state"], "ready");
+    assert_eq!(out2["vms"][0]["lease_id"], "l_paused");
+    Ok(())
+}

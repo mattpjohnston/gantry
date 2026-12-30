@@ -7,6 +7,7 @@ mod daemon;
 mod format;
 mod legacy;
 mod request;
+mod vm;
 
 use std::env;
 use std::ffi::OsString;
@@ -42,6 +43,7 @@ fn wants_json(args: impl Iterator<Item = OsString>) -> bool {
 async fn run(command: Commands) -> Result<u8, DaemonError> {
     let (connection, request) = match command {
         Commands::Host(command) => return legacy::run(command).await.map(|()| 0),
+        Commands::Vm { action } => return vm::run(action).await,
         Commands::Daemon { action } => match action {
             DaemonAction::Serve(args) => return daemon::serve(args).await.map(|()| 0),
             DaemonAction::Ping(connection) => (connection, DaemonRequest::Ping),

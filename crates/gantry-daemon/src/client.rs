@@ -40,7 +40,9 @@ impl DaemonClient {
         };
         match self.exchange(&request).await? {
             (DaemonResponse::TcpForwardReady, stream) => Ok(stream),
-            _ => Err(DaemonError::infra("unexpected response from gantryd")),
+            _ => Err(DaemonError::undetermined(
+                "unexpected response from gantryd",
+            )),
         }
     }
 

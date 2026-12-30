@@ -520,6 +520,7 @@ dependencies = [
  "gantry-policy",
  "gantry-scaleset",
  "gantry-vm",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
