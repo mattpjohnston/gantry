@@ -14,10 +14,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(mut session) = serde_json::from_slice::<RunnerScaleSetSession>(data) {
         let dbg = format!("{session:?}");
         assert!(dbg.contains("[REDACTED]"));
-        if !data
-            .windows(SENTINEL.len())
-            .any(|w| w == SENTINEL.as_bytes())
-        {
+        if !dbg.contains(SENTINEL) {
             session.message_queue_url = format!("https://{SENTINEL}.invalid/{SENTINEL}");
             session.message_queue_access_token = SENTINEL.to_owned();
             assert!(!format!("{session:?}").contains(SENTINEL));
@@ -27,10 +24,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(mut jit) = serde_json::from_slice::<JitRunnerConfig>(data) {
         let dbg = format!("{jit:?}");
         assert!(dbg.contains("[REDACTED]"));
-        if !data
-            .windows(SENTINEL.len())
-            .any(|w| w == SENTINEL.as_bytes())
-        {
+        if !dbg.contains(SENTINEL) {
             jit.encoded_jit_config = SENTINEL.to_owned();
             assert!(!format!("{jit:?}").contains(SENTINEL));
         }

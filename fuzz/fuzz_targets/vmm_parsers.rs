@@ -54,10 +54,7 @@ fuzz_target!(|data: &[u8]| {
         const SENTINEL: &str = "gantry-fuzz-secret-canary-9f8e7d";
         let dbg = format!("{spec:?}");
         assert!(dbg.contains("secret_env_keys"));
-        if !data
-            .windows(SENTINEL.len())
-            .any(|w| w == SENTINEL.as_bytes())
-        {
+        if !dbg.contains(SENTINEL) {
             spec.secret_env
                 .insert("FUZZ_SECRET".to_owned(), SENTINEL.to_owned());
             let sentinel_dbg = format!("{spec:?}");
