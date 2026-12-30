@@ -152,7 +152,7 @@ async fn planned(host: &Host, request: &Value) -> TestResult<Box<RunPlan>> {
         LeaseStore::open_read_only(&host.config.state_dir).list(None)?,
         Vec::new()
     );
-    assert!(!host.config.state_dir.join("leases/planned-vm").exists());
+    assert!(!host.config.state_dir.join("runtime/planned-vm").exists());
     assert!(!host.config.state_dir.join("artifacts").exists());
     Ok(plan)
 }
@@ -218,7 +218,7 @@ async fn linux_plans_match_the_lease_record_without_consuming_an_idempotency_key
     assert_eq!(payload["disks"][0]["image_type"], "Raw");
     assert_eq!(
         payload["disks"][0]["path"],
-        json!(host.path("state/leases/planned-vm/runtime/rootfs.raw"))
+        json!(host.path("state/runtime/planned-vm/rootfs.raw"))
     );
     assert!(payload.get("net").is_none());
     assert!(!host.path("out").exists());
@@ -246,6 +246,10 @@ async fn linux_plans_match_the_lease_record_without_consuming_an_idempotency_key
         Some(&plan.config_fingerprint)
     );
     assert_eq!(lease.image_digest, plan.image_digest);
+    assert_eq!(
+        lease.runtime_dir.parent(),
+        Some(host.path("state/runtime").as_path())
+    );
     host.request(json!({"type":"destroy_lease", "owner":OWNER, "lease_id":lease.lease_id}))
         .await?;
     host.stop().await
@@ -286,7 +290,7 @@ async fn windows_steps_and_qemu_devices_follow_the_boot_spec() -> TestResult {
         assert_eq!(args.iter().any(|s| s.ends_with("/swtpm.sock")), tpm);
         assert!(
             args.iter()
-                .any(|s| s.contains("/planned-vm/runtime/disk.qcow2"))
+                .any(|s| s.contains("/runtime/planned-vm/disk.qcow2"))
         );
     }
     host.stop().await

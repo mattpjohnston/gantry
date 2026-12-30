@@ -20,9 +20,8 @@ pub use guest::{ExecResult, GuestConnector, SocketConnector};
 pub use manager::{Backends, DaemonConfig, LeaseManager};
 pub use plan::{
     AdmissionSource, DAEMON_PLAN_SCHEMA_V1, DaemonPlan, DaemonServeInputs, LeasePlanInput,
-    PlanKind, PlannedRunStep, PlannedVmmLaunch, RUN_PLAN_SCHEMA_V1, RunPlan, plan_lease,
-    plan_lease_with_backends, plan_run, plan_run_with_backends, resolve_daemon_plan,
-    resolve_daemon_target,
+    PlanKind, PlannedRunStep, PlannedVmmLaunch, RUN_PLAN_SCHEMA_V1, RunPlan, plan_lease, plan_run,
+    resolve_daemon_plan, resolve_daemon_target,
 };
 pub use protocol::{
     DaemonError, DaemonRequest, DaemonResponse, ExecRequest, MAX_MESSAGE_BYTES, SCHEMA_V1,

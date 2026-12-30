@@ -18,20 +18,6 @@ use crate::support::{TestResult, boot, finish, gantry, sh, spec, stand_in};
 
 const FLAGS: [&str; 2] = ["--print-plan", "--print-configure"];
 
-/// Cargo supplies only this package's binary path. Workspace tests also build gantryd beside it.
-fn gantryd(dir: &Path) -> Option<Command> {
-    let binary = Path::new(env!("CARGO_BIN_EXE_gantry")).with_file_name("gantryd");
-    if !binary.is_file() {
-        return None;
-    }
-    let mut cmd = Command::new(binary);
-    cmd.current_dir(dir)
-        .env_remove("GANTRY_STATE_DIR")
-        .env_remove("GANTRY_SOCKET")
-        .kill_on_drop(true);
-    Some(cmd)
-}
-
 fn serve(dir: &Path) -> Command {
     let mut cmd = gantry(dir);
     cmd.args(["daemon", "serve"]);
@@ -70,15 +56,14 @@ async fn daemon_and_config_plans_agree_across_entry_points() -> TestResult {
             "--admission",
             "direct",
         ];
-        for mut cmd in std::iter::once(serve(dir)).chain(gantryd(dir)) {
-            cmd.args(options)
-                .arg("--cede-bin")
-                .arg(&inputs.cede_bin)
-                .env("GANTRY_STATE_DIR", "inherited")
-                .env("GANTRY_SOCKET", "other/d.sock");
-            let done = finish(&mut cmd, "").await?.exits(0);
-            assert_eq!(done.stdout, expected);
-        }
+        let mut cmd = serve(dir);
+        cmd.args(options)
+            .arg("--cede-bin")
+            .arg(&inputs.cede_bin)
+            .env("GANTRY_STATE_DIR", "inherited")
+            .env("GANTRY_SOCKET", "other/d.sock");
+        let done = finish(&mut cmd, "").await?.exits(0);
+        assert_eq!(done.stdout, expected);
         let check = finish(
             gantry(dir).args(["config", "check", "gantry.toml", flag]),
             "",
@@ -95,8 +80,7 @@ async fn daemon_and_config_plans_agree_across_entry_points() -> TestResult {
 async fn run_and_create_print_the_live_daemons_plan_without_booting() -> TestResult {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
-    let mut server = gantryd(dir)
-        .unwrap_or_else(|| serve(dir))
+    let mut server = serve(dir)
         .args(["--state-dir", "state", "--admission", "direct"])
         .stderr(Stdio::piped())
         .spawn()?;

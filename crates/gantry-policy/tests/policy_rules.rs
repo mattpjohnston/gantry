@@ -62,7 +62,13 @@ fn policy_plan_rejects_invalid_or_overflowing_capacity() -> TestResult {
     assert!(cfg.to_plan().is_err());
     cfg.host.max_slots = 2;
     cfg.host.memory_mib_per_slot = u64::MAX;
+    assert!(cfg.validate().is_err());
     assert!(cfg.to_plan().is_err());
+    let mut tied =
+        GantryConfig::starter("worker", TrustTier::Trusted, &["a/b".into(), "A/b".into()])?;
+    let tied_plan = tied.to_plan()?;
+    tied.repositories.reverse();
+    assert_eq!(tied.to_plan()?, tied_plan);
     Ok(())
 }
 

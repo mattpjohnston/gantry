@@ -224,16 +224,22 @@ impl GantryConfig {
         self.validate()?;
         let host = &self.host;
         let slots = u64::from(host.max_slots);
-        let total_memory_mib = slots.checked_mul(host.memory_mib_per_slot).ok_or_else(|| {
-            ConfigError::Validation("total host memory exceeds u64 MiB".to_owned())
-        })?;
+        let total_memory_mib = checked_total_memory_mib(host)?;
         let mut repositories: Vec<_> = self
             .repositories
             .iter()
             .map(NormalizedRepoPool::from)
             .collect();
-        repositories
-            .sort_by_cached_key(|pool| (pool.repo.to_ascii_lowercase(), pool.label.clone()));
+        repositories.sort_by_cached_key(|pool| {
+            (
+                pool.repo.to_ascii_lowercase(),
+                pool.label.clone(),
+                pool.repo.clone(),
+                pool.allow_workflows.clone(),
+                pool.deny_workflows.clone(),
+                pool.deny_events.clone(),
+            )
+        });
         let peer_guard_active = host.trust_tier == TrustTier::UnprivilegedPeer;
         let peer_rules = |rules: &[&str]| {
             if peer_guard_active {
@@ -286,6 +292,7 @@ impl GantryConfig {
                 "host.memory_mib_per_slot must be at least 512 MiB".to_owned(),
             ));
         }
+        let _ = checked_total_memory_mib(&self.host)?;
         if self.host.cache_port == 0 {
             return Err(ConfigError::Validation(
                 "host.cache_port must be non-zero".to_owned(),
@@ -321,6 +328,12 @@ impl GantryConfig {
 
         Ok(())
     }
+}
+
+fn checked_total_memory_mib(host: &HostConfig) -> Result<u64, ConfigError> {
+    u64::from(host.max_slots)
+        .checked_mul(host.memory_mib_per_slot)
+        .ok_or_else(|| ConfigError::Validation("total host memory exceeds u64 MiB".to_owned()))
 }
 
 fn validate_repo_slug(slug: &str) -> Result<(), ConfigError> {

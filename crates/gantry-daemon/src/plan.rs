@@ -463,7 +463,7 @@ pub fn plan_run(config: &DaemonConfig, spec: &RunSpec) -> Result<RunPlan, Daemon
     )
 }
 
-pub fn plan_run_with_backends(
+pub(crate) fn plan_run_with_backends(
     config: &DaemonConfig,
     linux_backend: &str,
     qemu_backend: &str,
@@ -482,7 +482,7 @@ pub fn plan_lease(config: &DaemonConfig, input: &LeasePlanInput) -> Result<RunPl
     )
 }
 
-pub fn plan_lease_with_backends(
+pub(crate) fn plan_lease_with_backends(
     config: &DaemonConfig,
     linux_backend: &str,
     qemu_backend: &str,
@@ -501,7 +501,7 @@ fn launch_plan(
 ) -> Result<RunPlan, DaemonError> {
     const VM_ID: &str = "planned-vm";
     let (boot, resolved) = resolve_spec_plan(config, linux_backend, qemu_backend, spec)?;
-    let runtime_dir = config.state_dir.join("leases").join(VM_ID).join("runtime");
+    let runtime_dir = config.state_dir.join("runtime").join(VM_ID);
     let vm = vm_spec(config, spec, boot, VM_ID.to_owned(), runtime_dir);
     let vmm_launch = vmm_launch(config, &vm)?;
     let guest_workspace = guest_workspace(config, spec.os);
