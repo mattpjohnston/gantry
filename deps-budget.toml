@@ -1,0 +1,42 @@
+# Enforced ceilings for third-party normal (runtime) dependencies.
+#
+# Checked by `./scripts/deps-budget` (part of `./scripts/check`).
+# Counts distinct third-party `(name, version)` packages from:
+#   cargo tree --locked <scope> -e normal --target <target> --format "{p}" --prefix none
+#
+# Excludes workspace members, dev-dependencies, and build-dependencies.
+# Each crate is resolved individually via `-p <crate>` so workspace feature
+# unification cannot hide accidental feature or dependency creep.
+#
+# Do not raise ceilings casually: prefer trimming features or removing unused
+# crates first, and justify any intentional increase in the PR description.
+
+[targets."x86_64-unknown-linux-gnu"]
+workspace = 149
+gantry-cli = 138
+gantry-daemon = 66
+gantry-guest-agent = 73
+gantry-guest-protocol = 21
+gantry-policy = 18
+gantry-scaleset = 99
+gantry-vm = 43
+
+[targets."x86_64-pc-windows-msvc"]
+workspace = 181
+gantry-cli = 140
+gantry-daemon = 66
+gantry-guest-agent = 100
+gantry-guest-protocol = 18
+gantry-policy = 18
+gantry-scaleset = 102
+gantry-vm = 41
+
+[targets."aarch64-apple-darwin"]
+workspace = 139
+gantry-cli = 136
+gantry-daemon = 63
+gantry-guest-agent = 57
+gantry-guest-protocol = 21
+gantry-policy = 18
+gantry-scaleset = 99
+gantry-vm = 40

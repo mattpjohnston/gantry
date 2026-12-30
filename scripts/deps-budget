@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Enforce per-target, per-crate third-party runtime dependency budgets."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+
+def load_toml(path: Path) -> dict:
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except OSError as err:
+        raise ValueError(f"cannot read {path}: {err}") from err
+    except tomllib.TOMLDecodeError as err:
+        raise ValueError(f"invalid TOML in {path}: {err}") from err
+    if not isinstance(data, dict):
+        raise TypeError(f"expected TOML table at root of {path}")
+    return data
+
+
+def check_workspace_tokio(repo_root: Path) -> list[str]:
+    manifest_path = repo_root / "Cargo.toml"
+    manifest = load_toml(manifest_path)
+    ws_deps = manifest.get("workspace", {}).get("dependencies", {})
+    if not isinstance(ws_deps, dict):
+        return [f"{manifest_path}: [workspace.dependencies] must be a table"]
+    tokio = ws_deps.get("tokio")
+    if not isinstance(tokio, dict):
+        return [
+            f"{manifest_path}: [workspace.dependencies].tokio must be a table with default-features = false"
+        ]
+    errors: list[str] = []
+    if tokio.get("default-features") is not False:
+        errors.append(
+            f"{manifest_path}: [workspace.dependencies].tokio must set default-features = false"
+        )
+    features = tokio.get("features")
+    if features is not None and (not isinstance(features, list) or len(features) > 0):
+        errors.append(
+            f"{manifest_path}: [workspace.dependencies].tokio must not enable workspace-wide features (found {features!r})"
+        )
+    return errors
+
+
+def load_workspace_members(repo_root: Path) -> tuple[set[str], dict[tuple[str, str], set[str]]]:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit status {proc.returncode}"
+        raise RuntimeError(f"cargo metadata failed: {detail}")
+    metadata = json.loads(proc.stdout)
+    member_ids = set(metadata["workspace_members"])
+    names: set[str] = set()
+    paths: dict[tuple[str, str], set[str]] = {}
+    for pkg in metadata["packages"]:
+        if pkg["id"] not in member_ids:
+            continue
+        name = pkg["name"]
+        version = pkg["version"]
+        names.add(name)
+        manifest_dir = os.path.dirname(pkg["manifest_path"])
+        paths.setdefault((name, version), set()).update(
+            {manifest_dir, os.path.realpath(manifest_dir)}
+        )
+    return names, paths
+
+
+def parse_tree_line(
+    line: str, workspace_paths: dict[tuple[str, str], set[str]]
+) -> tuple[str, str] | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.endswith(" (*)"):
+        stripped = stripped[:-4].rstrip()
+    parts = stripped.split(None, 2)
+    if len(parts) < 2 or not parts[1].startswith("v"):
+        raise ValueError(f"unexpected cargo tree line: {line!r}")
+    name = parts[0]
+    version = parts[1][1:]
+    key = (name, version)
+    if len(parts) == 3 and key in workspace_paths:
+        rest = parts[2].strip()
+        if rest.endswith(" (proc-macro)"):
+            rest = rest[: -len(" (proc-macro)")].strip()
+        if rest.startswith("(") and rest.endswith(")"):
+            candidate = rest[1:-1]
+            known = workspace_paths[key]
+            if candidate in known or os.path.realpath(candidate) in known:
+                return None
+    return key
+
+
+def count_normal_deps(
+    repo_root: Path,
+    target: str,
+    scope: str,
+    workspace_paths: dict[tuple[str, str], set[str]],
+) -> int:
+    scope_args = ["--workspace"] if scope == "workspace" else ["-p", scope]
+    cmd = [
+        "cargo",
+        "tree",
+        "--locked",
+        "--quiet",
+        *scope_args,
+        "-e",
+        "normal",
+        "--target",
+        target,
+        "--format",
+        "{p}",
+        "--prefix",
+        "none",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit status {proc.returncode}"
+        raise RuntimeError(f"{' '.join(cmd)} failed: {detail}")
+    seen: set[tuple[str, str]] = set()
+    for line in proc.stdout.splitlines():
+        entry = parse_tree_line(line, workspace_paths)
+        if entry is not None:
+            seen.add(entry)
+    return len(seen)
+
+
+def validate_budget(
+    budget: dict, member_names: set[str], budget_path: Path
+) -> tuple[dict[str, dict[str, int]], list[str]]:
+    errors: list[str] = []
+    targets = budget.get("targets")
+    if not isinstance(targets, dict) or not targets:
+        return {}, [f"{budget_path}: [targets] must be a non-empty table"]
+    expected_keys = {"workspace"} | member_names
+    validated: dict[str, dict[str, int]] = {}
+    for target, table in targets.items():
+        if not isinstance(table, dict):
+            errors.append(f"{budget_path}: [targets.{target}] must be a table")
+            continue
+        actual_keys = set(table.keys())
+        missing = sorted(expected_keys - actual_keys)
+        unknown = sorted(actual_keys - expected_keys)
+        if missing:
+            errors.append(
+                f"{budget_path}: [targets.{target}] missing scopes: {', '.join(missing)}"
+            )
+        if unknown:
+            errors.append(
+                f"{budget_path}: [targets.{target}] unknown scopes: {', '.join(unknown)}"
+            )
+        parsed_table: dict[str, int] = {}
+        for scope, ceiling in table.items():
+            if type(ceiling) is not int or ceiling < 0:
+                errors.append(
+                    f"{budget_path}: [targets.{target}].{scope} must be a non-negative integer (got {ceiling!r})"
+                )
+            else:
+                parsed_table[scope] = ceiling
+        validated[target] = parsed_table
+    return validated, errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    repo_root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Check per-target, per-crate third-party runtime dependency budgets."
+    )
+    parser.add_argument(
+        "--budget",
+        type=Path,
+        default=repo_root / "deps-budget.toml",
+        help="Path to deps-budget.toml (default: <repo>/deps-budget.toml)",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print actual and ceiling counts for every target and scope.",
+    )
+    args = parser.parse_args(argv)
+
+    errors: list[str] = []
+    try:
+        errors.extend(check_workspace_tokio(repo_root))
+        member_names, workspace_paths = load_workspace_members(repo_root)
+        budget = load_toml(args.budget)
+        targets, schema_errors = validate_budget(budget, member_names, args.budget)
+        errors.extend(schema_errors)
+    except (TypeError, ValueError, RuntimeError, json.JSONDecodeError) as err:
+        print(f"deps-budget: {err}", file=sys.stderr)
+        return 1
+
+    if errors:
+        for err in errors:
+            print(f"deps-budget: {err}", file=sys.stderr)
+        return 1
+
+    checked = 0
+    rows: list[tuple[str, str, int, int]] = []
+    violations: list[str] = []
+    for target, scopes in targets.items():
+        for scope in ["workspace", *sorted(member_names)]:
+            ceiling = scopes[scope]
+            try:
+                actual = count_normal_deps(repo_root, target, scope, workspace_paths)
+            except (ValueError, RuntimeError) as err:
+                print(f"deps-budget: {err}", file=sys.stderr)
+                return 1
+            checked += 1
+            rows.append((target, scope, actual, ceiling))
+            if actual > ceiling:
+                scope_flag = "--workspace" if scope == "workspace" else f"-p {scope}"
+                violations.append(
+                    f"{target} {scope}: {actual} > budget {ceiling} "
+                    f"(inspect: cargo tree --locked {scope_flag} -e normal --target {target})"
+                )
+
+    if args.verbose:
+        for target, scope, actual, ceiling in rows:
+            status = "FAIL" if actual > ceiling else "OK"
+            print(f"[{status:4s}] {target:26s} {scope:24s} {actual:3d}/{ceiling}")
+
+    if violations:
+        for msg in violations:
+            print(f"deps-budget: {msg}", file=sys.stderr)
+        return 1
+
+    print(
+        f"deps-budget: ok ({checked} scope checks across {len(targets)} target(s); workspace tokio trimmed)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

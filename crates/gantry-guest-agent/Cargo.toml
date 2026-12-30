@@ -24,7 +24,7 @@ serde_json.workspace = true
 subtle = "2.6.1"
 tar = { version = "=0.4.47", default-features = false }
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
@@ -34,6 +34,7 @@ tokio-vsock = "=0.7.3"
 
 [target.'cfg(windows)'.dependencies]
 png = "0.18.1"
+tokio = { workspace = true, features = ["signal"] }
 win-custody = "=0.1.7"
 windows-acl = "0.3.0"
 windows-capture = "=2.0.1"
