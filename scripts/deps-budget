@@ -11,6 +11,14 @@ import sys
 import tomllib
 from pathlib import Path
 
+REQUIRED_TARGETS = frozenset(
+    {
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+    }
+)
+
 
 def load_toml(path: Path) -> dict:
     try:
@@ -31,25 +39,40 @@ def check_workspace_tokio(repo_root: Path) -> list[str]:
     ws_deps = manifest.get("workspace", {}).get("dependencies", {})
     if not isinstance(ws_deps, dict):
         return [f"{manifest_path}: [workspace.dependencies] must be a table"]
-    tokio = ws_deps.get("tokio")
-    if not isinstance(tokio, dict):
+    tokio_entries = [
+        (name, spec)
+        for name, spec in ws_deps.items()
+        if name == "tokio"
+        or (isinstance(spec, dict) and spec.get("package") == "tokio")
+    ]
+    if not tokio_entries:
         return [
             f"{manifest_path}: [workspace.dependencies].tokio must be a table with default-features = false"
         ]
     errors: list[str] = []
-    if tokio.get("default-features") is not False:
-        errors.append(
-            f"{manifest_path}: [workspace.dependencies].tokio must set default-features = false"
-        )
-    features = tokio.get("features")
-    if features is not None and (not isinstance(features, list) or len(features) > 0):
-        errors.append(
-            f"{manifest_path}: [workspace.dependencies].tokio must not enable workspace-wide features (found {features!r})"
-        )
+    for name, tokio in tokio_entries:
+        if not isinstance(tokio, dict):
+            errors.append(
+                f"{manifest_path}: [workspace.dependencies].{name} must be a table with default-features = false"
+            )
+            continue
+        if tokio.get("default-features") is not False:
+            errors.append(
+                f"{manifest_path}: [workspace.dependencies].{name} must set default-features = false"
+            )
+        features = tokio.get("features")
+        if features is not None and (
+            not isinstance(features, list) or len(features) > 0
+        ):
+            errors.append(
+                f"{manifest_path}: [workspace.dependencies].{name} must not enable workspace-wide features (found {features!r})"
+            )
     return errors
 
 
-def load_workspace_members(repo_root: Path) -> tuple[set[str], dict[tuple[str, str], set[str]]]:
+def load_workspace_members(
+    repo_root: Path,
+) -> tuple[set[str], dict[tuple[str, str], set[str]]]:
     proc = subprocess.run(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=repo_root,
@@ -93,8 +116,8 @@ def parse_tree_line(
     key = (name, version)
     if len(parts) == 3 and key in workspace_paths:
         rest = parts[2].strip()
-        if rest.endswith(" (proc-macro)"):
-            rest = rest[: -len(" (proc-macro)")].strip()
+        if rest.startswith("(proc-macro) "):
+            rest = rest[len("(proc-macro) ") :].strip()
         if rest.startswith("(") and rest.endswith(")"):
             candidate = rest[1:-1]
             known = workspace_paths[key]
@@ -115,6 +138,8 @@ def count_normal_deps(
         "tree",
         "--locked",
         "--quiet",
+        "--color",
+        "never",
         *scope_args,
         "-e",
         "normal",
@@ -150,6 +175,11 @@ def validate_budget(
     targets = budget.get("targets")
     if not isinstance(targets, dict) or not targets:
         return {}, [f"{budget_path}: [targets] must be a non-empty table"]
+    missing_targets = sorted(REQUIRED_TARGETS - set(targets.keys()))
+    if missing_targets:
+        errors.append(
+            f"{budget_path}: [targets] missing required targets: {', '.join(missing_targets)}"
+        )
     expected_keys = {"workspace"} | member_names
     validated: dict[str, dict[str, int]] = {}
     for target, table in targets.items():
