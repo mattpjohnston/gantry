@@ -27,6 +27,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["event"] }
+
 [dev-dependencies]
 gantry-guest-agent = { version = "0.1.0", path = "../gantry-guest-agent" }
 tempfile.workspace = true

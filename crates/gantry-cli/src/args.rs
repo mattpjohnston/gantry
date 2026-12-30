@@ -68,7 +68,7 @@ pub(crate) enum VmAction {
     List(Connection),
     /// Start a named VM and wait until SSH answers.
     Start(VmStartArgs),
-    /// Stop a named VM cleanly.
+    /// Stop a named VM and discard its disposable disk (the next start boots the clean template).
     Stop(VmStopArgs),
     /// Discard every change on a named VM and return to its clean template.
     Reset(VmTargetArgs),
