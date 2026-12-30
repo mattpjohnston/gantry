@@ -168,10 +168,7 @@ pub(crate) struct DaemonTarget {
 // win over `GANTRY_SOCKET`.
 impl DaemonTarget {
     pub(crate) fn state_dir(&self) -> PathBuf {
-        self.state_dir
-            .clone()
-            .or_else(|| inherited("GANTRY_STATE_DIR"))
-            .unwrap_or_else(|| PathBuf::from("/var/tmp/gantry"))
+        default_state_dir(self.state_dir.clone())
     }
 
     pub(crate) fn socket(&self) -> PathBuf {
@@ -185,6 +182,12 @@ impl DaemonTarget {
         };
         from_env.unwrap_or_else(|| self.state_dir().join("gantryd.sock"))
     }
+}
+
+pub(crate) fn default_state_dir(explicit: Option<PathBuf>) -> PathBuf {
+    explicit
+        .or_else(|| inherited("GANTRY_STATE_DIR"))
+        .unwrap_or_else(|| PathBuf::from("/var/tmp/gantry"))
 }
 
 /// A path from the environment. An empty variable counts as unset.

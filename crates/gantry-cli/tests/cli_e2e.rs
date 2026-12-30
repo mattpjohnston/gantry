@@ -845,3 +845,91 @@ fn assert_template_unreadable_exit_70(
     assert_eq!(result?["outcome_kind"], "infra_failed");
     Ok(())
 }
+
+#[test]
+fn template_verify_resolves_state_dir_and_templates_dir_precedence() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let absent = tmp.path().join("absent-state");
+    let env_state = tmp.path().join("env-state");
+    let flag_state = tmp.path().join("flag-state");
+    let override_templates = tmp.path().join("override-templates");
+    write_test_template(&env_state.join("templates"))?;
+    write_test_template(&flag_state.join("templates"))?;
+    write_test_template(&override_templates)?;
+
+    for name in ["windows", "linux-vm"] {
+        let missing = Command::new(gantry_bin())
+            .args(["template", "verify", name, "--json"])
+            .env("GANTRY_STATE_DIR", &absent)
+            .output()?;
+        assert_eq!(
+            missing.status.code(),
+            Some(2),
+            "name={name} stderr={}",
+            String::from_utf8_lossy(&missing.stderr)
+        );
+        let err: serde_json::Value = serde_json::from_slice(&missing.stdout)?;
+        assert_eq!(err["outcome_kind"], "usage", "{err}");
+    }
+
+    let env_out = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--json"])
+        .env("GANTRY_STATE_DIR", &env_state)
+        .output()?;
+    assert!(
+        env_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout)?;
+    assert_eq!(env_json["ok"], true);
+    assert_eq!(
+        env_json["dir"],
+        std::fs::canonicalize(env_state.join("templates/linux-vm"))?
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let flag_out = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--state-dir"])
+        .arg(&flag_state)
+        .arg("--json")
+        .env("GANTRY_STATE_DIR", &absent)
+        .output()?;
+    assert!(
+        flag_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&flag_out.stderr)
+    );
+    let flag_json: serde_json::Value = serde_json::from_slice(&flag_out.stdout)?;
+    assert_eq!(flag_json["ok"], true);
+    assert_eq!(
+        flag_json["dir"],
+        std::fs::canonicalize(flag_state.join("templates/linux-vm"))?
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let override_out = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--state-dir"])
+        .arg(&absent)
+        .arg("--templates-dir")
+        .arg(&override_templates)
+        .arg("--json")
+        .env("GANTRY_STATE_DIR", &absent)
+        .output()?;
+    assert!(
+        override_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    let override_json: serde_json::Value = serde_json::from_slice(&override_out.stdout)?;
+    assert_eq!(override_json["ok"], true);
+    assert_eq!(
+        override_json["dir"],
+        std::fs::canonicalize(override_templates.join("linux-vm"))?
+            .to_string_lossy()
+            .as_ref()
+    );
+    Ok(())
+}
