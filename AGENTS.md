@@ -27,7 +27,7 @@ Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/VISION.md](docs/VISION.md), [docs
 
 - Focus on one integration target with `cargo test --locked -p gantry-policy --test policy_rules`. Append `<test_name> -- --exact` for one case.
 - Run `./scripts/test-fast` while editing for policy, guest frames and workspace export.
-- Before committing or opening a PR, run `./scripts/check` for formatting, Clippy, locked workspace tests, cargo-deny and cargo-machete. It also runs ShellCheck and `lint-test-layout .` when installed. CI separately runs `gitleaks dir . --no-banner --redact`.
+- Before committing or opening a PR, run `./scripts/check` for formatting, Clippy, locked workspace tests, cargo-deny, cargo-machete and deps-budget. It also runs ShellCheck and `lint-test-layout .` when installed. CI separately runs `gitleaks dir . --no-banner --redact`.
 - For real CLI QA, follow [verify-gantry](.agents/skills/verify-gantry/SKILL.md) to check lease failure and retry in private state without a VM.
 
 All tests live in external `tests/` directories compiled against each crate's public API (no inline `#[cfg(test)]` modules in `src/`).

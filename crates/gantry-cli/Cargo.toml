@@ -25,7 +25,7 @@ gantry-scaleset = { version = "0.1.0", path = "../gantry-scaleset" }
 gantry-vm = { version = "0.1.0", path = "../gantry-vm" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-std"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["event"] }
@@ -33,3 +33,4 @@ rustix = { version = "1.1", features = ["event"] }
 [dev-dependencies]
 gantry-guest-agent = { version = "0.1.0", path = "../gantry-guest-agent" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }

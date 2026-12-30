@@ -24,7 +24,7 @@ gantry-vm = { version = "0.1.0", path = "../gantry-vm" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
