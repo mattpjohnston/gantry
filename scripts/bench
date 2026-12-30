@@ -1,0 +1,2400 @@
+#!/usr/bin/env python3
+"""Interleaved benchmark harness for Gantry boot, exec, and diff workflows."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import resource
+import secrets
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA_V1 = "gantry.bench/v1"
+VALID_OPS = ("boot", "exec", "diff")
+VALID_ADMISSIONS = ("fallback-host", "cede")
+VALID_CLONE_POLICIES = ("reflink-only", "allow-full-copy")
+VALID_GUEST_OS = ("linux", "windows", "macos")
+MIB_BYTES = 1024 * 1024
+SAMPLER_INTERVAL_SECS = 0.025
+DAEMON_READY_TIMEOUT_SECS = 15.0
+DAEMON_STOP_TIMEOUT_SECS = 10.0
+GUEST_WORKSPACE_DIR = "/tmp/gantry-bench-ws"
+GUEST_MUTATE_CMD = (
+    f'printf "\\nbench-edit\\n" >> {GUEST_WORKSPACE_DIR}/file_00.txt '
+    f'&& printf "new\\n" > {GUEST_WORKSPACE_DIR}/added.txt '
+    f"&& chmod 0755 {GUEST_WORKSPACE_DIR}/script.sh"
+)
+
+
+def interleave_schedule(
+    candidates: Sequence[str],
+    iterations: int,
+    warmup: int,
+) -> list[tuple[str, int, str]]:
+    """Return an alternating round-robin schedule of (phase, round_idx, candidate)."""
+    if not candidates:
+        raise ValueError("candidates must be non-empty")
+    if iterations < 1:
+        raise ValueError("iterations must be >= 1")
+    if warmup < 0:
+        raise ValueError("warmup must be >= 0")
+    schedule: list[tuple[str, int, str]] = []
+    for round_idx in range(warmup):
+        for name in candidates:
+            schedule.append(("warmup", round_idx, name))
+    for round_idx in range(iterations):
+        for name in candidates:
+            schedule.append(("measured", round_idx, name))
+    return schedule
+
+
+def parse_cgroup_cpu_stat(text: str) -> dict[str, int]:
+    """Parse Linux cgroup v2 cpu.stat text into usage/user/system microseconds."""
+    result = {"usage_usec": 0, "user_usec": 0, "system_usec": 0}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key, raw_val = parts[0], parts[1]
+        if key in result:
+            try:
+                result[key] = int(raw_val)
+            except ValueError as err:
+                raise ValueError(f"invalid integer for {key}: {raw_val!r}") from err
+    return result
+
+
+def parse_proc_status_kb(text: str) -> tuple[int, int]:
+    """Parse VmRSS and VmHWM (in KiB) from /proc/<pid>/status text."""
+    vm_rss_kb = 0
+    vm_hwm_kb = 0
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                vm_rss_kb = int(parts[1])
+        elif line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                vm_hwm_kb = int(parts[1])
+    return (vm_rss_kb, vm_hwm_kb)
+
+
+def parse_proc_stat_ticks(text: str) -> tuple[int, int, int, int, int]:
+    """Parse (ppid, utime, stime, cutime, cstime) from /proc/<pid>/stat text."""
+    if ")" not in text:
+        raise ValueError(f"missing closing comm delimiter in /proc stat: {text!r}")
+    _, rest = text.rsplit(")", 1)
+    fields = rest.split()
+    if len(fields) < 15:
+        raise ValueError(f"unexpected /proc stat field count ({len(fields)}): {text!r}")
+    return (
+        int(fields[1]),
+        int(fields[11]),
+        int(fields[12]),
+        int(fields[13]),
+        int(fields[14]),
+    )
+
+
+def parse_proc_cgroup_v2(text: str) -> str | None:
+    """Extract the unified cgroup v2 relative path from /proc/<pid>/cgroup text."""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            path = line.split("::", 1)[1].strip()
+            if path:
+                return path
+    return None
+
+
+def resolve_cgroup_dir(
+    cgroup_path: str,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path:
+    """Resolve a cgroup path to a filesystem directory under cgroup_root."""
+    candidate = Path(cgroup_path)
+    if candidate.is_dir() and (
+        (candidate / "memory.peak").exists()
+        or (candidate / "memory.current").exists()
+        or (candidate / "cpu.stat").exists()
+    ):
+        return candidate
+    return cgroup_root / cgroup_path.lstrip("/")
+
+
+def parse_cede_inspect(data: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """Extract (boundary.cgroup, process/view pid) from `cede inspect --json` output."""
+    cgroup: str | None = None
+    boundary = data.get("boundary")
+    if isinstance(boundary, Mapping) and isinstance(boundary.get("cgroup"), str):
+        cgroup = boundary["cgroup"]
+    if cgroup is None:
+        view = data.get("view")
+        if isinstance(view, Mapping):
+            view_boundary = view.get("boundary")
+            if isinstance(view_boundary, Mapping) and isinstance(
+                view_boundary.get("cgroup"), str
+            ):
+                cgroup = view_boundary["cgroup"]
+
+    pid: int | None = None
+    for container_key in ("process", "view"):
+        container = data.get(container_key)
+        if isinstance(container, Mapping):
+            raw_pid = container.get("pid")
+            if (
+                isinstance(raw_pid, int)
+                and not isinstance(raw_pid, bool)
+                and raw_pid > 0
+            ):
+                pid = raw_pid
+                break
+    if pid is None:
+        raw_pid = data.get("pid")
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+            pid = raw_pid
+    return (cgroup, pid)
+
+
+def summarize_series(values: Sequence[float]) -> dict[str, float | int | None]:
+    """Summarize numeric samples with n, min, median, p95, max, and spread."""
+    ordered = sorted(float(v) for v in values)
+    count = len(ordered)
+    if count == 0:
+        return {
+            "n": 0,
+            "min": None,
+            "median": None,
+            "p95": None,
+            "max": None,
+            "spread": None,
+        }
+    pos = 0.95 * (count - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    p95 = ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+    min_val = ordered[0]
+    max_val = ordered[-1]
+    return {
+        "n": count,
+        "min": round(min_val, 3),
+        "median": round(statistics.median(ordered), 3),
+        "p95": round(p95, 3),
+        "max": round(max_val, 3),
+        "spread": round(max_val - min_val, 3),
+    }
+
+
+def compare_series(
+    prev_stats: Mapping[str, Any],
+    curr_stats: Mapping[str, Any],
+    lower_is_better: bool = True,
+    prev_errors: int = 0,
+    curr_errors: int = 0,
+    verified: bool = True,
+    kind: str = "latency",
+) -> dict[str, Any]:
+    """Compare two summarized series using a spread-based noise floor."""
+    prev_med = prev_stats.get("median")
+    curr_med = curr_stats.get("median")
+    prev_spread = prev_stats.get("spread")
+    curr_spread = curr_stats.get("spread")
+
+    delta: float | None = None
+    pct_change: float | None = None
+    if isinstance(prev_med, (int, float)) and isinstance(curr_med, (int, float)):
+        delta = round(float(curr_med) - float(prev_med), 3)
+        if prev_med != 0:
+            pct_change = round((delta / float(prev_med)) * 100.0, 2)
+
+    noise_floor: float | None = None
+    if isinstance(prev_spread, (int, float)) and isinstance(curr_spread, (int, float)):
+        noise_floor = round(max(float(prev_spread), float(curr_spread)), 3)
+
+    if (
+        prev_errors > 0
+        or curr_errors > 0
+        or not verified
+        or prev_stats.get("n", 0) == 0
+        or curr_stats.get("n", 0) == 0
+        or delta is None
+        or noise_floor is None
+    ):
+        verdict = "inconclusive"
+    elif abs(delta) <= noise_floor:
+        verdict = "no_measurable_difference"
+    elif lower_is_better and kind == "latency":
+        verdict = "faster" if delta < 0 else "slower"
+    else:
+        verdict = "lower" if delta < 0 else "higher"
+
+    return {
+        "prev_median": prev_med,
+        "curr_median": curr_med,
+        "delta": delta,
+        "pct_change": pct_change,
+        "noise_floor": noise_floor,
+        "verdict": verdict,
+    }
+
+
+def compute_cede_sizing(
+    guest_memory_mib: float,
+    current_overhead_mib: float,
+    observed_vmm_peak_mib: float,
+    observed_total_peak_mib: float,
+    safety_margin_pct: float,
+) -> dict[str, Any]:
+    """Compute Cede admission sizing feedback from observed VMM and total peaks."""
+    guest_mib = int(guest_memory_mib)
+    overhead_mib = int(current_overhead_mib)
+    current_need_mib = guest_mib + overhead_mib
+    current_limit_mib = guest_mib + overhead_mib
+
+    obs_vmm = max(0.0, float(observed_vmm_peak_mib))
+    obs_total = max(0.0, float(observed_total_peak_mib))
+    obs_overhead = max(0.0, obs_vmm - float(guest_mib))
+
+    margin_factor = 1.0 + (float(safety_margin_pct) / 100.0)
+    recommended_need_mib = math.ceil(round(obs_total * margin_factor, 9))
+    limit_from_overhead = float(guest_mib) + (
+        max(float(overhead_mib), obs_overhead) * margin_factor
+    )
+    recommended_limit_mib = math.ceil(
+        round(max(limit_from_overhead, float(recommended_need_mib)), 9)
+    )
+    exceeds_current_limit = max(obs_vmm, obs_total) > float(current_limit_mib)
+    cede_run_flags = (
+        f"--need-mib {recommended_need_mib} --limit-mib {recommended_limit_mib}"
+    )
+
+    if exceeds_current_limit:
+        note = (
+            f"Observed peak memory ({obs_total:.1f} MiB total, {obs_vmm:.1f} MiB VMM) "
+            f"exceeded the current limit of {current_limit_mib} MiB "
+            f"({guest_mib} MiB guest + {overhead_mib} MiB VMM overhead). "
+            f"Raise limit_mib to at least {recommended_limit_mib} MiB so a workload "
+            f"touching full guest RAM does not hit the cgroup cap."
+        )
+    elif obs_vmm < float(guest_mib):
+        note = (
+            f"Guest RAM is lazily allocated by KVM/Linux, so observed peak "
+            f"({obs_vmm:.1f} MiB VMM, {obs_total:.1f} MiB total) stayed below "
+            f"configured guest memory ({guest_mib} MiB). "
+            f"--need-mib {recommended_need_mib} reflects the observed working set plus "
+            f"{safety_margin_pct:g}% margin, while --limit-mib {recommended_limit_mib} "
+            f"retains the full {guest_mib} MiB guest ceiling plus VMM overhead if a "
+            f"workload later touches all guest pages."
+        )
+    else:
+        note = (
+            f"Guest touched configured RAM with {obs_overhead:.1f} MiB observed VMM "
+            f"overhead over {guest_mib} MiB guest memory (within the current "
+            f"{overhead_mib} MiB overhead budget). Use --need-mib {recommended_need_mib} "
+            f"and --limit-mib {recommended_limit_mib} to preserve a "
+            f"{safety_margin_pct:g}% safety margin."
+        )
+
+    return {
+        "guest_memory_mib": guest_mib,
+        "current_vmm_overhead_mib": overhead_mib,
+        "current_need_mib": current_need_mib,
+        "current_limit_mib": current_limit_mib,
+        "observed_vmm_peak_max_mib": round(obs_vmm, 2),
+        "observed_total_peak_max_mib": round(obs_total, 2),
+        "observed_overhead_over_guest_mib": round(obs_overhead, 2),
+        "recommended_need_mib": recommended_need_mib,
+        "recommended_limit_mib": recommended_limit_mib,
+        "exceeds_current_limit": exceeds_current_limit,
+        "cede_run_flags": cede_run_flags,
+        "note": note,
+    }
+
+
+def resolve_default_work_dir(
+    explicit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    var_tmp: Path = Path("/var/tmp"),
+) -> Path:
+    """Choose the base work directory, avoiding /tmp when /var/tmp is available."""
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    env_map = os.environ if env is None else env
+    var_tmp_ok = var_tmp.is_dir() and os.access(var_tmp, os.W_OK | os.X_OK)
+    tmpdir_raw = env_map.get("TMPDIR", "").strip()
+    if tmpdir_raw:
+        tmpdir_path = Path(tmpdir_raw).expanduser()
+        if os.path.realpath(tmpdir_path) == "/tmp" and var_tmp_ok:
+            return var_tmp.resolve()
+        return tmpdir_path.resolve()
+    if var_tmp_ok:
+        return var_tmp.resolve()
+    return Path(tempfile.gettempdir()).resolve()
+
+
+def parse_ops(ops_spec: str) -> list[str]:
+    """Validate and normalize a comma-separated --ops value."""
+    raw_items = [item.strip() for item in ops_spec.split(",") if item.strip()]
+    if not raw_items:
+        raise ValueError("--ops must specify at least one operation")
+    seen: list[str] = []
+    for item in raw_items:
+        if item not in VALID_OPS:
+            raise ValueError(
+                f"unknown op {item!r} in --ops (expected subset of {', '.join(VALID_OPS)})"
+            )
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def parse_candidates_and_interleave(
+    candidate_specs: Sequence[str],
+    interleave_spec: str | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Parse --candidate NAME=PATH entries and --interleave order."""
+    defined: dict[str, str] = {}
+    defined_order: list[str] = []
+
+    def add_pair(spec: str, flag_name: str) -> tuple[str, str]:
+        if "=" not in spec:
+            raise ValueError(f"{flag_name} expects NAME=PATH, got {spec!r}")
+        name, path = spec.split("=", 1)
+        name = name.strip()
+        path = path.strip()
+        if not name or any(ch.isspace() or ch == "," for ch in name):
+            raise ValueError(f"invalid candidate name {name!r} in {flag_name}")
+        if not path:
+            raise ValueError(f"empty binary path for candidate {name!r} in {flag_name}")
+        return name, path
+
+    for spec in candidate_specs:
+        name, path = add_pair(spec, "--candidate")
+        if name in defined:
+            raise ValueError(f"duplicate --candidate name {name!r}")
+        defined[name] = path
+        defined_order.append(name)
+
+    if interleave_spec is None:
+        if not defined_order:
+            raise ValueError("specify at least one --candidate or --interleave entry")
+        return defined, defined_order
+
+    order: list[str] = []
+    for raw_token in interleave_spec.split(","):
+        token = raw_token.strip()
+        if not token:
+            continue
+        if "=" in token:
+            name, path = add_pair(token, "--interleave")
+            if name in defined and defined[name] != path:
+                raise ValueError(
+                    f"conflicting path for candidate {name!r} between --candidate and --interleave"
+                )
+            defined[name] = path
+        else:
+            name = token
+            if name not in defined:
+                raise ValueError(
+                    f"unknown candidate {name!r} in --interleave (define via --candidate or NAME=PATH)"
+                )
+        if name in order:
+            raise ValueError(f"duplicate candidate {name!r} in --interleave")
+        order.append(name)
+
+    if not order:
+        raise ValueError("--interleave must name at least one candidate")
+
+    active = {name: defined[name] for name in order}
+    return active, order
+
+
+def parse_candidate_admissions(
+    specs: Sequence[str],
+    valid_candidates: Sequence[str],
+) -> dict[str, str]:
+    """Parse repeatable --candidate-admission NAME=MODE overrides."""
+    valid_set = set(valid_candidates)
+    overrides: dict[str, str] = {}
+    for spec in specs:
+        if "=" not in spec:
+            raise ValueError(f"--candidate-admission expects NAME=MODE, got {spec!r}")
+        name, mode = spec.split("=", 1)
+        name = name.strip()
+        mode = mode.strip()
+        if name not in valid_set:
+            raise ValueError(f"unknown candidate {name!r} in --candidate-admission")
+        if mode not in VALID_ADMISSIONS:
+            raise ValueError(
+                f"invalid admission mode {mode!r} for {name!r} "
+                f"(expected one of {', '.join(VALID_ADMISSIONS)})"
+            )
+        overrides[name] = mode
+    return overrides
+
+
+def resolve_executable(raw_path: str, label: str) -> str:
+    """Resolve an executable path or command name, raising ValueError if unavailable."""
+    if os.sep in raw_path or (os.altsep and os.altsep in raw_path):
+        resolved = Path(raw_path).expanduser().resolve()
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"{label} is not an executable file: {resolved}")
+        return str(resolved)
+    found = shutil.which(raw_path)
+    if found is None:
+        raise ValueError(f"{label} not found on PATH: {raw_path}")
+    return str(Path(found).resolve())
+
+
+def make_private_dir(path: Path) -> Path:
+    """Create a directory (if needed) and enforce 0700 permissions."""
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def populate_baseline_workspace(baseline_dir: Path) -> None:
+    """Create a deterministic baseline workspace with 20 small files and script.sh."""
+    make_private_dir(baseline_dir)
+    for idx in range(20):
+        content = (
+            f"gantry benchmark fixture file {idx:02d}\n"
+            f"line 2: deterministic baseline payload\n"
+            f"line 3: index={idx}\n"
+        )
+        (baseline_dir / f"file_{idx:02d}.txt").write_text(content, encoding="utf-8")
+    script_path = baseline_dir / "script.sh"
+    script_path.write_text(
+        "#!/bin/sh\nprintf 'gantry-bench-script\\n'\n", encoding="utf-8"
+    )
+    os.chmod(script_path, 0o755)
+
+
+def probe_systemd_run() -> tuple[bool, bool]:
+    """Probe whether `systemd-run --user --scope` works and whether --collect is accepted."""
+    if sys.platform != "linux" or shutil.which("systemd-run") is None:
+        return (False, False)
+    try:
+        probe = subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--", "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (False, False)
+    if probe.returncode != 0:
+        return (False, False)
+    try:
+        collect_probe = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--",
+                "true",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        supports_collect = collect_probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        supports_collect = False
+    return (True, supports_collect)
+
+
+def clean_child_env() -> dict[str, str]:
+    """Return a child environment without inherited GANTRY_STATE_DIR/GANTRY_SOCKET."""
+    env = dict(os.environ)
+    env.pop("GANTRY_STATE_DIR", None)
+    env.pop("GANTRY_SOCKET", None)
+    return env
+
+
+def read_loadavg_1m() -> float | None:
+    """Read the host 1-minute load average if supported by the OS."""
+    if not hasattr(os, "getloadavg"):
+        return None
+    try:
+        return round(float(os.getloadavg()[0]), 3)
+    except OSError:
+        return None
+
+
+def read_cgroup_snapshot(cgroup_dir: Path) -> tuple[int | None, dict[str, int] | None]:
+    """Read memory.peak (or memory.current) and cpu.stat from a cgroup v2 directory."""
+    mem_bytes: int | None = None
+    for filename in ("memory.peak", "memory.current"):
+        target = cgroup_dir / filename
+        try:
+            raw = target.read_text(encoding="utf-8").strip()
+            if raw:
+                mem_bytes = int(raw)
+                break
+        except (OSError, ValueError):
+            continue
+
+    cpu_stat: dict[str, int] | None = None
+    cpu_file = cgroup_dir / "cpu.stat"
+    try:
+        raw_cpu = cpu_file.read_text(encoding="utf-8")
+        cpu_stat = parse_cgroup_cpu_stat(raw_cpu)
+    except (OSError, ValueError):
+        cpu_stat = None
+
+    return (mem_bytes, cpu_stat)
+
+
+class TelemetrySampler:
+    """Background 25 ms sampler for /proc process trees and cgroup v2 scopes."""
+
+    def __init__(
+        self,
+        daemon_pid: int,
+        daemon_cgroup_dir: Path | None = None,
+        interval_secs: float = SAMPLER_INTERVAL_SECS,
+    ) -> None:
+        self.daemon_pid = daemon_pid
+        self.interval_secs = interval_secs
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._extra_pids: set[int] = set()
+        self._daemon_cgroup_dir: Path | None = daemon_cgroup_dir
+        self._cede_vmm_cgroup_dir: Path | None = None
+        self._sample_count = 0
+
+        self._daemon_cgroup_mem_peak: int | None = None
+        self._daemon_cgroup_cpu: dict[str, int] = {
+            "usage_usec": 0,
+            "user_usec": 0,
+            "system_usec": 0,
+        }
+        self._daemon_cgroup_cpu_seen = False
+
+        self._cede_cgroup_mem_peak: int | None = None
+        self._cede_cgroup_cpu: dict[str, int] = {
+            "usage_usec": 0,
+            "user_usec": 0,
+            "system_usec": 0,
+        }
+        self._cede_cgroup_cpu_seen = False
+
+        self._proc_tree_peak_rss_kb = 0
+        self._proc_daemon_peak_rss_kb = 0
+        self._proc_vmm_peak_rss_kb = 0
+        self._proc_external_vmm_peak_rss_kb = 0
+        self._proc_daemon_peak_hwm_kb = 0
+        self._proc_vmm_peak_hwm_kb = 0
+        self._pid_max_hwm_kb: dict[int, int] = {}
+        self._pid_max_user_ticks: dict[int, int] = {}
+        self._pid_max_sys_ticks: dict[int, int] = {}
+        self._daemon_tree_seen_pids: set[int] = {daemon_pid}
+        self._vmm_seen_pids: set[int] = set()
+        self._daemon_cutime_max = 0
+        self._daemon_cstime_max = 0
+
+    def register_pid(self, pid: int) -> None:
+        if pid <= 0:
+            return
+        with self._lock:
+            self._extra_pids.add(pid)
+
+    def register_cede_cgroup(self, cgroup_dir: Path) -> None:
+        with self._lock:
+            self._cede_vmm_cgroup_dir = cgroup_dir
+
+    def start(self) -> None:
+        self.sample_now()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"gantry-bench-sampler-{self.daemon_pid}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self.interval_secs):
+            self.sample_now()
+
+    def sample_now(self) -> None:
+        with self._lock:
+            extra_pids = set(self._extra_pids)
+            daemon_cg = self._daemon_cgroup_dir
+            cede_cg = self._cede_vmm_cgroup_dir
+
+        daemon_cg_snap = (
+            read_cgroup_snapshot(daemon_cg) if daemon_cg is not None else (None, None)
+        )
+        cede_cg_snap = (
+            read_cgroup_snapshot(cede_cg) if cede_cg is not None else (None, None)
+        )
+
+        proc_snap = self._sample_proc(extra_pids) if sys.platform == "linux" else None
+
+        with self._lock:
+            self._sample_count += 1
+            d_mem, d_cpu = daemon_cg_snap
+            if d_mem is not None:
+                self._daemon_cgroup_mem_peak = (
+                    d_mem
+                    if self._daemon_cgroup_mem_peak is None
+                    else max(self._daemon_cgroup_mem_peak, d_mem)
+                )
+            if d_cpu is not None:
+                self._daemon_cgroup_cpu_seen = True
+                for key in ("usage_usec", "user_usec", "system_usec"):
+                    self._daemon_cgroup_cpu[key] = max(
+                        self._daemon_cgroup_cpu[key], d_cpu[key]
+                    )
+
+            c_mem, c_cpu = cede_cg_snap
+            if c_mem is not None:
+                self._cede_cgroup_mem_peak = (
+                    c_mem
+                    if self._cede_cgroup_mem_peak is None
+                    else max(self._cede_cgroup_mem_peak, c_mem)
+                )
+            if c_cpu is not None:
+                self._cede_cgroup_cpu_seen = True
+                for key in ("usage_usec", "user_usec", "system_usec"):
+                    self._cede_cgroup_cpu[key] = max(
+                        self._cede_cgroup_cpu[key], c_cpu[key]
+                    )
+
+            if proc_snap is not None:
+                (
+                    daemon_tree,
+                    vmm_tree,
+                    rss_map,
+                    hwm_map,
+                    ticks_map,
+                ) = proc_snap
+                all_pids = daemon_tree | vmm_tree
+                non_daemon_pids = all_pids - {self.daemon_pid}
+                external_vmm_pids = vmm_tree - daemon_tree
+
+                self._daemon_tree_seen_pids.update(daemon_tree)
+                self._vmm_seen_pids.update(non_daemon_pids)
+
+                tree_rss = sum(rss_map.get(p, 0) for p in all_pids)
+                daemon_rss = rss_map.get(self.daemon_pid, 0)
+                vmm_rss = sum(rss_map.get(p, 0) for p in non_daemon_pids)
+                external_vmm_rss = sum(rss_map.get(p, 0) for p in external_vmm_pids)
+                daemon_hwm = hwm_map.get(self.daemon_pid, 0)
+                vmm_hwm = sum(hwm_map.get(p, 0) for p in non_daemon_pids)
+
+                self._proc_tree_peak_rss_kb = max(self._proc_tree_peak_rss_kb, tree_rss)
+                self._proc_daemon_peak_rss_kb = max(
+                    self._proc_daemon_peak_rss_kb, daemon_rss
+                )
+                self._proc_vmm_peak_rss_kb = max(self._proc_vmm_peak_rss_kb, vmm_rss)
+                self._proc_external_vmm_peak_rss_kb = max(
+                    self._proc_external_vmm_peak_rss_kb, external_vmm_rss
+                )
+                self._proc_daemon_peak_hwm_kb = max(
+                    self._proc_daemon_peak_hwm_kb, daemon_hwm
+                )
+                self._proc_vmm_peak_hwm_kb = max(self._proc_vmm_peak_hwm_kb, vmm_hwm)
+
+                for pid in all_pids:
+                    if pid in hwm_map:
+                        self._pid_max_hwm_kb[pid] = max(
+                            self._pid_max_hwm_kb.get(pid, 0), hwm_map[pid]
+                        )
+                    if pid in ticks_map:
+                        _, utime, stime, cutime, cstime = ticks_map[pid]
+                        self._pid_max_user_ticks[pid] = max(
+                            self._pid_max_user_ticks.get(pid, 0), utime
+                        )
+                        self._pid_max_sys_ticks[pid] = max(
+                            self._pid_max_sys_ticks.get(pid, 0), stime
+                        )
+                        if pid == self.daemon_pid:
+                            self._daemon_cutime_max = max(
+                                self._daemon_cutime_max, cutime
+                            )
+                            self._daemon_cstime_max = max(
+                                self._daemon_cstime_max, cstime
+                            )
+
+    def _sample_proc(
+        self, extra_pids: set[int]
+    ) -> tuple[
+        set[int],
+        set[int],
+        dict[int, int],
+        dict[int, int],
+        dict[int, tuple[int, int, int, int, int]],
+    ]:
+        children_by_ppid: dict[int, list[int]] = {}
+        ticks_map: dict[int, tuple[int, int, int, int, int]] = {}
+        proc_root = Path("/proc")
+        try:
+            entries = os.listdir(proc_root)
+        except OSError:
+            return (set(), set(), {}, {}, {})
+
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                raw_stat = (proc_root / entry / "stat").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                parsed = parse_proc_stat_ticks(raw_stat)
+            except (OSError, ValueError):
+                continue
+            ppid = parsed[0]
+            ticks_map[pid] = parsed
+            children_by_ppid.setdefault(ppid, []).append(pid)
+
+        def collect_tree(roots: set[int]) -> set[int]:
+            visited: set[int] = set()
+            stack = [p for p in roots if p in ticks_map]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(children_by_ppid.get(cur, ()))
+            return visited
+
+        daemon_tree = collect_tree({self.daemon_pid})
+        vmm_tree = collect_tree(extra_pids)
+        all_pids = daemon_tree | vmm_tree
+
+        rss_map: dict[int, int] = {}
+        hwm_map: dict[int, int] = {}
+        for pid in all_pids:
+            try:
+                raw_status = (proc_root / str(pid) / "status").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                rss_kb, hwm_kb = parse_proc_status_kb(raw_status)
+                rss_map[pid] = rss_kb
+                hwm_map[pid] = hwm_kb
+            except (OSError, ValueError):
+                continue
+
+        return (daemon_tree, vmm_tree, rss_map, hwm_map, ticks_map)
+
+    def summarize(
+        self,
+        rusage_user_ms: float,
+        rusage_system_ms: float,
+        rusage_maxrss_kib: int,
+    ) -> dict[str, Any]:
+        with self._lock:
+            daemon_cg_dir = self._daemon_cgroup_dir
+            cede_cg_dir = self._cede_vmm_cgroup_dir
+            daemon_cg_mem = self._daemon_cgroup_mem_peak
+            cede_cg_mem = self._cede_cgroup_mem_peak
+            daemon_cg_cpu = dict(self._daemon_cgroup_cpu)
+            daemon_cg_cpu_seen = self._daemon_cgroup_cpu_seen
+            cede_cg_cpu = dict(self._cede_cgroup_cpu)
+            cede_cg_cpu_seen = self._cede_cgroup_cpu_seen
+
+            proc_tree_rss_bytes = self._proc_tree_peak_rss_kb * 1024
+            proc_daemon_rss_bytes = self._proc_daemon_peak_rss_kb * 1024
+            proc_vmm_rss_bytes = self._proc_vmm_peak_rss_kb * 1024
+            proc_external_vmm_rss_bytes = self._proc_external_vmm_peak_rss_kb * 1024
+            proc_daemon_hwm_bytes = self._proc_daemon_peak_hwm_kb * 1024
+            proc_vmm_hwm_bytes = max(
+                self._proc_vmm_peak_hwm_kb * 1024,
+                max(
+                    (
+                        self._pid_max_hwm_kb.get(p, 0) * 1024
+                        for p in self._vmm_seen_pids
+                    ),
+                    default=0,
+                ),
+            )
+
+            try:
+                clk_tck = float(os.sysconf("SC_CLK_TCK"))
+            except (AttributeError, OSError, ValueError):
+                clk_tck = 100.0
+            if clk_tck <= 0:
+                clk_tck = 100.0
+
+            daemon_tree_user = max(
+                sum(
+                    self._pid_max_user_ticks.get(p, 0)
+                    for p in self._daemon_tree_seen_pids
+                ),
+                self._pid_max_user_ticks.get(self.daemon_pid, 0)
+                + self._daemon_cutime_max,
+            )
+            daemon_tree_sys = max(
+                sum(
+                    self._pid_max_sys_ticks.get(p, 0)
+                    for p in self._daemon_tree_seen_pids
+                ),
+                self._pid_max_sys_ticks.get(self.daemon_pid, 0)
+                + self._daemon_cstime_max,
+            )
+            external_pids = self._vmm_seen_pids - self._daemon_tree_seen_pids
+            external_user_ticks = sum(
+                self._pid_max_user_ticks.get(p, 0) for p in external_pids
+            )
+            external_sys_ticks = sum(
+                self._pid_max_sys_ticks.get(p, 0) for p in external_pids
+            )
+            external_user_ms = (external_user_ticks / clk_tck) * 1000.0
+            external_sys_ms = (external_sys_ticks / clk_tck) * 1000.0
+            proc_user_ticks = daemon_tree_user + external_user_ticks
+            proc_sys_ticks = daemon_tree_sys + external_sys_ticks
+            proc_user_ms = (proc_user_ticks / clk_tck) * 1000.0
+            proc_sys_ms = (proc_sys_ticks / clk_tck) * 1000.0
+            proc_total_cpu_ms = proc_user_ms + proc_sys_ms
+            sample_count = self._sample_count
+
+        distinct_scopes = True
+        if daemon_cg_dir is not None and cede_cg_dir is not None:
+            d_resolved = daemon_cg_dir.resolve()
+            c_resolved = cede_cg_dir.resolve()
+            if (
+                d_resolved == c_resolved
+                or c_resolved.is_relative_to(d_resolved)
+                or d_resolved.is_relative_to(c_resolved)
+            ):
+                distinct_scopes = False
+
+        daemon_peak_bytes = max(proc_daemon_rss_bytes, proc_daemon_hwm_bytes)
+        vmm_peak_bytes = max(proc_vmm_rss_bytes, proc_vmm_hwm_bytes)
+        if cede_cg_mem is not None:
+            vmm_peak_bytes = max(vmm_peak_bytes, cede_cg_mem)
+
+        if daemon_cg_mem is not None and cede_cg_mem is not None:
+            memory_source = "cgroup_v2"
+            if distinct_scopes:
+                total_peak_bytes = daemon_cg_mem + cede_cg_mem
+            else:
+                total_peak_bytes = max(daemon_cg_mem, cede_cg_mem)
+        elif daemon_cg_mem is not None:
+            if proc_external_vmm_rss_bytes > 0:
+                memory_source = "cgroup_v2+proc_rss_sampler"
+                total_peak_bytes = daemon_cg_mem + proc_external_vmm_rss_bytes
+            else:
+                memory_source = "cgroup_v2"
+                total_peak_bytes = daemon_cg_mem
+        elif cede_cg_mem is not None:
+            memory_source = "cgroup_v2_cede+proc_rss_sampler"
+            total_peak_bytes = max(
+                daemon_peak_bytes + cede_cg_mem,
+                proc_tree_rss_bytes,
+                cede_cg_mem,
+            )
+        else:
+            memory_source = "proc_rss_sampler"
+            total_peak_bytes = max(
+                proc_tree_rss_bytes,
+                daemon_peak_bytes,
+                vmm_peak_bytes,
+            )
+            if total_peak_bytes == 0 and rusage_maxrss_kib > 0:
+                memory_source = "rusage_fallback"
+                total_peak_bytes = rusage_maxrss_kib * 1024
+
+        rusage_total_ms = rusage_user_ms + rusage_system_ms
+        if daemon_cg_cpu_seen and cede_cg_cpu_seen:
+            cpu_source = "cgroup_v2"
+            if distinct_scopes:
+                total_cpu_ms = (
+                    daemon_cg_cpu["usage_usec"] + cede_cg_cpu["usage_usec"]
+                ) / 1000.0
+                user_cpu_ms = (
+                    daemon_cg_cpu["user_usec"] + cede_cg_cpu["user_usec"]
+                ) / 1000.0
+                system_cpu_ms = (
+                    daemon_cg_cpu["system_usec"] + cede_cg_cpu["system_usec"]
+                ) / 1000.0
+            else:
+                total_cpu_ms = (
+                    max(daemon_cg_cpu["usage_usec"], cede_cg_cpu["usage_usec"]) / 1000.0
+                )
+                user_cpu_ms = (
+                    max(daemon_cg_cpu["user_usec"], cede_cg_cpu["user_usec"]) / 1000.0
+                )
+                system_cpu_ms = (
+                    max(daemon_cg_cpu["system_usec"], cede_cg_cpu["system_usec"])
+                    / 1000.0
+                )
+        elif daemon_cg_cpu_seen:
+            if external_user_ms + external_sys_ms > 0.0:
+                cpu_source = "cgroup_v2+proc_stat"
+                user_cpu_ms = (daemon_cg_cpu["user_usec"] / 1000.0) + external_user_ms
+                system_cpu_ms = (
+                    daemon_cg_cpu["system_usec"] / 1000.0
+                ) + external_sys_ms
+                total_cpu_ms = (
+                    (daemon_cg_cpu["usage_usec"] / 1000.0)
+                    + external_user_ms
+                    + external_sys_ms
+                )
+            else:
+                cpu_source = "cgroup_v2"
+                total_cpu_ms = daemon_cg_cpu["usage_usec"] / 1000.0
+                user_cpu_ms = daemon_cg_cpu["user_usec"] / 1000.0
+                system_cpu_ms = daemon_cg_cpu["system_usec"] / 1000.0
+        elif cede_cg_cpu_seen:
+            cpu_source = "cgroup_v2_cede+proc_stat"
+            cede_usage_ms = cede_cg_cpu["usage_usec"] / 1000.0
+            cede_user_ms = cede_cg_cpu["user_usec"] / 1000.0
+            cede_sys_ms = cede_cg_cpu["system_usec"] / 1000.0
+            daemon_only_user_ms = (daemon_tree_user / clk_tck) * 1000.0
+            daemon_only_sys_ms = (daemon_tree_sys / clk_tck) * 1000.0
+            total_cpu_ms = cede_usage_ms + daemon_only_user_ms + daemon_only_sys_ms
+            user_cpu_ms = cede_user_ms + daemon_only_user_ms
+            system_cpu_ms = cede_sys_ms + daemon_only_sys_ms
+        elif proc_total_cpu_ms > 0.0:
+            cpu_source = "proc_stat"
+            total_cpu_ms = proc_total_cpu_ms
+            user_cpu_ms = proc_user_ms
+            system_cpu_ms = proc_sys_ms
+        else:
+            cpu_source = "rusage_children"
+            total_cpu_ms = rusage_total_ms
+            user_cpu_ms = rusage_user_ms
+            system_cpu_ms = rusage_system_ms
+
+        return {
+            "memory_source": memory_source,
+            "cpu_source": cpu_source,
+            "total_peak_memory_bytes": total_peak_bytes,
+            "total_peak_memory_mib": round(total_peak_bytes / MIB_BYTES, 3),
+            "vmm_peak_memory_bytes": vmm_peak_bytes,
+            "vmm_peak_memory_mib": round(vmm_peak_bytes / MIB_BYTES, 3),
+            "daemon_peak_memory_bytes": daemon_peak_bytes,
+            "daemon_peak_memory_mib": round(daemon_peak_bytes / MIB_BYTES, 3),
+            "daemon_cgroup_memory_peak_bytes": daemon_cg_mem,
+            "cede_vmm_cgroup_memory_peak_bytes": cede_cg_mem,
+            "proc_tree_peak_rss_bytes": proc_tree_rss_bytes,
+            "proc_daemon_peak_rss_bytes": proc_daemon_rss_bytes,
+            "proc_vmm_peak_rss_bytes": proc_vmm_rss_bytes,
+            "proc_daemon_peak_hwm_bytes": proc_daemon_hwm_bytes,
+            "proc_vmm_peak_hwm_bytes": proc_vmm_hwm_bytes,
+            "total_cpu_ms": round(total_cpu_ms, 3),
+            "user_cpu_ms": round(user_cpu_ms, 3),
+            "system_cpu_ms": round(system_cpu_ms, 3),
+            "daemon_cgroup_cpu_usage_usec": (
+                daemon_cg_cpu["usage_usec"] if daemon_cg_cpu_seen else None
+            ),
+            "cede_vmm_cgroup_cpu_usage_usec": (
+                cede_cg_cpu["usage_usec"] if cede_cg_cpu_seen else None
+            ),
+            "proc_tree_cpu_ms": round(proc_total_cpu_ms, 3),
+            "rusage_children_cpu_ms": round(rusage_total_ms, 3),
+            "rusage_children_maxrss_kib": rusage_maxrss_kib,
+            "sampler_samples": sample_count,
+        }
+
+
+def run_cli(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout_secs: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run a single gantry or cede subprocess with bounded timeout."""
+    return subprocess.run(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=dict(env),
+        timeout=timeout_secs,
+        check=False,
+    )
+
+
+def wait_for_daemon_ready(
+    gantry_bin: str,
+    iter_state: Path,
+    iter_sock: Path,
+    daemon_proc: subprocess.Popen[Any],
+    daemon_log: Path,
+    env: Mapping[str, str],
+    timeout_secs: float = DAEMON_READY_TIMEOUT_SECS,
+) -> tuple[bool, str | None]:
+    """Poll `gantry daemon ping --json` until the daemon answers or fails."""
+    deadline = time.monotonic() + timeout_secs
+    ping_cmd = [
+        gantry_bin,
+        "daemon",
+        "ping",
+        "--state-dir",
+        str(iter_state),
+        "--socket",
+        str(iter_sock),
+        "--json",
+    ]
+    last_err = "daemon did not become ready before timeout"
+    while time.monotonic() < deadline:
+        rc = daemon_proc.poll()
+        if rc is not None:
+            log_tail = ""
+            try:
+                log_tail = daemon_log.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
+                if len(log_tail) > 400:
+                    log_tail = log_tail[-400:]
+            except OSError:
+                pass
+            detail = f"daemon exited early with code {rc}"
+            if log_tail:
+                detail = f"{detail}: {log_tail}"
+            return (False, detail)
+        try:
+            proc = run_cli(ping_cmd, env=env, timeout_secs=2.0)
+            if proc.returncode == 0:
+                return (True, None)
+            last_err = (
+                proc.stderr.strip()
+                or proc.stdout.strip()
+                or f"ping exit {proc.returncode}"
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            last_err = str(err)
+        time.sleep(0.05)
+    return (False, f"daemon ping timed out after {timeout_secs:.1f}s: {last_err}")
+
+
+def discover_lease_runtime(
+    gantry_bin: str,
+    iter_state: Path,
+    iter_sock: Path,
+    lease_id: str,
+    owner: str,
+    create_payload: Mapping[str, Any] | None,
+    env: Mapping[str, str],
+) -> tuple[list[int], str | None]:
+    """Discover VMM PIDs and optional cede_job_id from lease state or `gantry inspect`."""
+    lease_record: Mapping[str, Any] | None = None
+    lease_file = iter_state / "leases" / f"{lease_id}.json"
+    if lease_file.is_file():
+        try:
+            loaded = json.loads(lease_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                lease_record = loaded
+        except (OSError, json.JSONDecodeError):
+            lease_record = None
+
+    if lease_record is None:
+        inspect_cmd = [
+            gantry_bin,
+            "inspect",
+            "--lease",
+            lease_id,
+            "--owner",
+            owner,
+            "--state-dir",
+            str(iter_state),
+            "--socket",
+            str(iter_sock),
+            "--json",
+        ]
+        try:
+            proc = run_cli(inspect_cmd, env=env, timeout_secs=10.0)
+            if proc.returncode == 0:
+                loaded = json.loads(proc.stdout)
+                if isinstance(loaded, Mapping):
+                    inner = loaded.get("lease")
+                    lease_record = inner if isinstance(inner, Mapping) else loaded
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            lease_record = None
+
+    fallback_record: Mapping[str, Any] | None = None
+    if isinstance(create_payload, Mapping):
+        inner = create_payload.get("lease")
+        fallback_record = inner if isinstance(inner, Mapping) else create_payload
+
+    pids: list[int] = []
+    cede_job_id: str | None = None
+    for record in (lease_record, fallback_record):
+        if not isinstance(record, Mapping):
+            continue
+        for key in ("pid", "aux_pid"):
+            val = record.get(key)
+            if (
+                isinstance(val, int)
+                and not isinstance(val, bool)
+                and val > 0
+                and val not in pids
+            ):
+                pids.append(val)
+        if cede_job_id is None:
+            raw_job = record.get("cede_job_id")
+            if isinstance(raw_job, str) and raw_job.strip():
+                cede_job_id = raw_job.strip()
+    return (pids, cede_job_id)
+
+
+def run_iteration(
+    *,
+    step_idx: int,
+    phase: str,
+    round_idx: int,
+    candidate_name: str,
+    candidate_bin: str,
+    admission_mode: str,
+    selected_ops: Sequence[str],
+    run_id: str,
+    run_dir: Path,
+    args: argparse.Namespace,
+    template_name: str | None,
+    cgroup_enabled: bool,
+    cgroup_supports_collect: bool,
+) -> dict[str, Any]:
+    """Execute one isolated benchmark iteration (fresh daemon + lease lifecycle)."""
+    loadavg_before = read_loadavg_1m()
+    nproc = os.cpu_count() or 1
+    env = clean_child_env()
+    owner = f"gantry-bench-{run_id}-{candidate_name}-{phase}-{round_idx}"
+
+    iter_dir = make_private_dir(run_dir / f"i{step_idx:03d}")
+    iter_state = make_private_dir(iter_dir / "s")
+    iter_work = make_private_dir(iter_dir / "w")
+    iter_sock = iter_state / "d.sock"
+    baseline_dir = iter_work / "baseline"
+    diff_out = iter_work / "changes.diff"
+    daemon_log = iter_work / "daemon.log"
+
+    populate_baseline_workspace(baseline_dir)
+
+    rusage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    daemon_proc: subprocess.Popen[Any] | None = None
+    daemon_log_fh: Any = None
+    sampler: TelemetrySampler | None = None
+    lease_id: str | None = None
+    vmm_pids: list[int] = []
+    cede_job_id: str | None = None
+    cede_scope_cgroup: str | None = None
+    daemon_scope_cgroup: str | None = None
+
+    errors: list[str] = []
+    cleanup_ok = True
+    op_results: dict[str, dict[str, Any]] = {}
+    boot_ok = False
+    boot_verified = False
+
+    cmd_timeout = float(max(args.ttl_secs + 30, 120))
+
+    try:
+        daemon_cmd = [
+            candidate_bin,
+            "daemon",
+            "serve",
+            "--state-dir",
+            str(iter_state),
+            "--socket",
+            str(iter_sock),
+            "--templates-dir",
+            str(args.templates_dir),
+            "--admission",
+            admission_mode,
+            "--cede-bin",
+            args.cede_bin,
+        ]
+        unit_name = f"gantry-bench-{run_id}-{step_idx}"
+        if cgroup_enabled:
+            launch_cmd = [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                *(["--collect"] if cgroup_supports_collect else []),
+                "--unit",
+                unit_name,
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "CPUAccounting=yes",
+                "--",
+                *daemon_cmd,
+            ]
+        else:
+            launch_cmd = daemon_cmd
+
+        daemon_log_fh = daemon_log.open("w", encoding="utf-8")
+        daemon_proc = subprocess.Popen(
+            launch_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=daemon_log_fh,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+
+        ready, ready_err = wait_for_daemon_ready(
+            candidate_bin,
+            iter_state,
+            iter_sock,
+            daemon_proc,
+            daemon_log,
+            env=env,
+        )
+        if not ready:
+            errors.append(f"daemon startup failed: {ready_err}")
+        else:
+            daemon_cg_dir: Path | None = None
+            if cgroup_enabled and sys.platform == "linux":
+                try:
+                    raw_cg = Path(f"/proc/{daemon_proc.pid}/cgroup").read_text(
+                        encoding="utf-8"
+                    )
+                    cg_rel = parse_proc_cgroup_v2(raw_cg)
+                    if cg_rel and unit_name in cg_rel:
+                        candidate_dir = resolve_cgroup_dir(cg_rel)
+                        if (candidate_dir / "memory.peak").exists() or (
+                            candidate_dir / "memory.current"
+                        ).exists():
+                            daemon_cg_dir = candidate_dir
+                            daemon_scope_cgroup = cg_rel
+                except OSError:
+                    daemon_cg_dir = None
+
+            sampler = TelemetrySampler(
+                daemon_pid=daemon_proc.pid,
+                daemon_cgroup_dir=daemon_cg_dir,
+            )
+            sampler.start()
+
+            create_cmd = [
+                candidate_bin,
+                "create",
+                "--owner",
+                owner,
+                "--os",
+                args.os,
+            ]
+            if args.boot_json is not None:
+                create_cmd.extend(["--boot-json", str(args.boot_json)])
+            else:
+                create_cmd.extend(["--template", str(template_name)])
+            create_cmd.extend(
+                [
+                    "--vcpus",
+                    str(args.vcpus),
+                    "--memory-mib",
+                    str(args.memory_mib),
+                    "--clone-policy",
+                    args.clone_policy,
+                    "--ttl-secs",
+                    str(args.ttl_secs),
+                    "--state-dir",
+                    str(iter_state),
+                    "--socket",
+                    str(iter_sock),
+                    "--json",
+                ]
+            )
+
+            boot_t0 = time.monotonic_ns()
+            try:
+                boot_proc = run_cli(create_cmd, env=env, timeout_secs=cmd_timeout)
+                boot_ms = round((time.monotonic_ns() - boot_t0) / 1_000_000.0, 3)
+            except (OSError, subprocess.SubprocessError) as err:
+                boot_ms = round((time.monotonic_ns() - boot_t0) / 1_000_000.0, 3)
+                boot_proc = None
+                errors.append(f"boot failed: {err}")
+
+            create_payload: Mapping[str, Any] | None = None
+            if boot_proc is not None:
+                if boot_proc.returncode != 0:
+                    detail = (
+                        boot_proc.stderr.strip()
+                        or boot_proc.stdout.strip()
+                        or f"exit {boot_proc.returncode}"
+                    )
+                    errors.append(
+                        f"boot failed (exit {boot_proc.returncode}): {detail}"
+                    )
+                else:
+                    try:
+                        parsed_create = json.loads(boot_proc.stdout)
+                        if isinstance(parsed_create, Mapping):
+                            create_payload = parsed_create
+                            lease_obj = parsed_create.get("lease")
+                            if isinstance(lease_obj, Mapping) and isinstance(
+                                lease_obj.get("lease_id"), str
+                            ):
+                                lease_id = lease_obj["lease_id"]
+                            elif isinstance(parsed_create.get("lease_id"), str):
+                                lease_id = parsed_create["lease_id"]
+                    except json.JSONDecodeError as err:
+                        errors.append(f"boot returned invalid JSON: {err}")
+                    if lease_id:
+                        boot_ok = True
+                        boot_verified = True
+                    else:
+                        errors.append("boot JSON response did not include lease_id")
+
+            if "boot" in selected_ops:
+                op_results["boot"] = {
+                    "wall_ms": boot_ms,
+                    "ok": boot_ok,
+                    "verified": boot_verified,
+                }
+
+            if boot_ok and lease_id is not None:
+                vmm_pids, cede_job_id = discover_lease_runtime(
+                    candidate_bin,
+                    iter_state,
+                    iter_sock,
+                    lease_id,
+                    owner,
+                    create_payload,
+                    env=env,
+                )
+                for pid in vmm_pids:
+                    sampler.register_pid(pid)
+
+                if cede_job_id:
+                    try:
+                        cede_proc = run_cli(
+                            [args.cede_bin, "inspect", cede_job_id, "--json"],
+                            env=env,
+                            timeout_secs=10.0,
+                        )
+                        if cede_proc.returncode == 0:
+                            cede_json = json.loads(cede_proc.stdout)
+                            if isinstance(cede_json, Mapping):
+                                cg_path, cede_pid = parse_cede_inspect(cede_json)
+                                if cede_pid is not None:
+                                    if cede_pid not in vmm_pids:
+                                        vmm_pids.append(cede_pid)
+                                    sampler.register_pid(cede_pid)
+                                if cg_path:
+                                    cede_scope_cgroup = cg_path
+                                    sampler.register_cede_cgroup(
+                                        resolve_cgroup_dir(cg_path)
+                                    )
+                    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                        pass
+
+                sampler.sample_now()
+
+                if "exec" in selected_ops:
+                    exec_cmd = [
+                        candidate_bin,
+                        "exec",
+                        "--lease",
+                        lease_id,
+                        "--owner",
+                        owner,
+                        "--state-dir",
+                        str(iter_state),
+                        "--socket",
+                        str(iter_sock),
+                        "--json",
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        args.exec_cmd,
+                    ]
+                    exec_ok = False
+                    exec_verified = False
+                    exec_t0 = time.monotonic_ns()
+                    try:
+                        exec_proc = run_cli(exec_cmd, env=env, timeout_secs=cmd_timeout)
+                        exec_ms = round(
+                            (time.monotonic_ns() - exec_t0) / 1_000_000.0, 3
+                        )
+                    except (OSError, subprocess.SubprocessError) as err:
+                        exec_ms = round(
+                            (time.monotonic_ns() - exec_t0) / 1_000_000.0, 3
+                        )
+                        exec_proc = None
+                        errors.append(f"exec failed: {err}")
+
+                    if exec_proc is not None:
+                        if exec_proc.returncode != 0:
+                            detail = (
+                                exec_proc.stderr.strip()
+                                or exec_proc.stdout.strip()
+                                or f"exit {exec_proc.returncode}"
+                            )
+                            errors.append(
+                                f"exec failed (exit {exec_proc.returncode}): {detail}"
+                            )
+                        else:
+                            exec_ok = True
+                            check_text = exec_proc.stdout
+                            guest_rc_ok = True
+                            try:
+                                exec_json = json.loads(exec_proc.stdout)
+                                if isinstance(exec_json, Mapping):
+                                    if isinstance(exec_json.get("stdout"), str):
+                                        check_text = exec_json["stdout"]
+                                    guest_rc = exec_json.get("guest_exit_code")
+                                    if guest_rc is not None and guest_rc != 0:
+                                        guest_rc_ok = False
+                            except json.JSONDecodeError:
+                                pass
+                            if guest_rc_ok and args.expected_exec_substr in check_text:
+                                exec_verified = True
+                            else:
+                                errors.append(
+                                    f"exec output verification failed: expected substring "
+                                    f"{args.expected_exec_substr!r}"
+                                )
+
+                    op_results["exec"] = {
+                        "wall_ms": exec_ms,
+                        "ok": exec_ok,
+                        "verified": exec_verified,
+                    }
+                    sampler.sample_now()
+
+                if "diff" in selected_ops:
+                    diff_ok = False
+                    diff_verified = False
+                    diff_bytes = 0
+                    diff_ms: float | None = None
+                    setup_ok = True
+
+                    sync_cmd = [
+                        candidate_bin,
+                        "sync",
+                        "in",
+                        "--lease",
+                        lease_id,
+                        "--owner",
+                        owner,
+                        "--from",
+                        str(baseline_dir),
+                        "--to",
+                        GUEST_WORKSPACE_DIR,
+                        "--state-dir",
+                        str(iter_state),
+                        "--socket",
+                        str(iter_sock),
+                    ]
+                    try:
+                        sync_proc = run_cli(sync_cmd, env=env, timeout_secs=cmd_timeout)
+                        if sync_proc.returncode != 0:
+                            setup_ok = False
+                            detail = (
+                                sync_proc.stderr.strip()
+                                or sync_proc.stdout.strip()
+                                or f"exit {sync_proc.returncode}"
+                            )
+                            errors.append(
+                                f"diff setup sync-in failed (exit {sync_proc.returncode}): {detail}"
+                            )
+                    except (OSError, subprocess.SubprocessError) as err:
+                        setup_ok = False
+                        errors.append(f"diff setup sync-in failed: {err}")
+
+                    if setup_ok:
+                        mutate_cmd = [
+                            candidate_bin,
+                            "exec",
+                            "--lease",
+                            lease_id,
+                            "--owner",
+                            owner,
+                            "--state-dir",
+                            str(iter_state),
+                            "--socket",
+                            str(iter_sock),
+                            "--json",
+                            "--",
+                            "/bin/sh",
+                            "-c",
+                            GUEST_MUTATE_CMD,
+                        ]
+                        try:
+                            mutate_proc = run_cli(
+                                mutate_cmd, env=env, timeout_secs=cmd_timeout
+                            )
+                            if mutate_proc.returncode != 0:
+                                setup_ok = False
+                                detail = (
+                                    mutate_proc.stderr.strip()
+                                    or mutate_proc.stdout.strip()
+                                    or f"exit {mutate_proc.returncode}"
+                                )
+                                errors.append(
+                                    f"diff setup mutation failed (exit {mutate_proc.returncode}): {detail}"
+                                )
+                        except (OSError, subprocess.SubprocessError) as err:
+                            setup_ok = False
+                            errors.append(f"diff setup mutation failed: {err}")
+
+                    if setup_ok:
+                        diff_cmd = [
+                            candidate_bin,
+                            "diff",
+                            "--lease",
+                            lease_id,
+                            "--owner",
+                            owner,
+                            "--baseline",
+                            str(baseline_dir),
+                            "--guest-dir",
+                            GUEST_WORKSPACE_DIR,
+                            "--output",
+                            str(diff_out),
+                            "--state-dir",
+                            str(iter_state),
+                            "--socket",
+                            str(iter_sock),
+                            "--json",
+                        ]
+                        diff_t0 = time.monotonic_ns()
+                        try:
+                            diff_proc = run_cli(
+                                diff_cmd, env=env, timeout_secs=cmd_timeout
+                            )
+                            diff_ms = round(
+                                (time.monotonic_ns() - diff_t0) / 1_000_000.0, 3
+                            )
+                        except (OSError, subprocess.SubprocessError) as err:
+                            diff_ms = round(
+                                (time.monotonic_ns() - diff_t0) / 1_000_000.0, 3
+                            )
+                            diff_proc = None
+                            errors.append(f"diff failed: {err}")
+
+                        if diff_proc is not None:
+                            if diff_proc.returncode != 0:
+                                detail = (
+                                    diff_proc.stderr.strip()
+                                    or diff_proc.stdout.strip()
+                                    or f"exit {diff_proc.returncode}"
+                                )
+                                errors.append(
+                                    f"diff failed (exit {diff_proc.returncode}): {detail}"
+                                )
+                            else:
+                                diff_ok = True
+                                if diff_out.is_file():
+                                    raw_diff = diff_out.read_bytes()
+                                    diff_bytes = len(raw_diff)
+                                    diff_text = raw_diff.decode(
+                                        "utf-8", errors="replace"
+                                    )
+                                    if diff_bytes > 0 and "diff --git" in diff_text:
+                                        diff_verified = True
+                                    else:
+                                        errors.append(
+                                            "diff verification failed: output is empty or missing 'diff --git'"
+                                        )
+                                else:
+                                    errors.append(
+                                        f"diff verification failed: output file missing at {diff_out}"
+                                    )
+
+                    op_results["diff"] = {
+                        "wall_ms": diff_ms,
+                        "ok": diff_ok,
+                        "verified": diff_verified,
+                        "diff_bytes": diff_bytes,
+                    }
+                    sampler.sample_now()
+
+                # Capture cgroup v2 memory.peak and cpu.stat before teardown.
+                sampler.sample_now()
+    finally:
+        if lease_id is not None:
+            destroy_cmd = [
+                candidate_bin,
+                "destroy",
+                "--lease",
+                lease_id,
+                "--owner",
+                owner,
+                "--force",
+                "--state-dir",
+                str(iter_state),
+                "--socket",
+                str(iter_sock),
+            ]
+            try:
+                destroy_proc = run_cli(destroy_cmd, env=env, timeout_secs=30.0)
+                if destroy_proc.returncode != 0:
+                    cleanup_ok = False
+                    detail = (
+                        destroy_proc.stderr.strip()
+                        or destroy_proc.stdout.strip()
+                        or f"exit {destroy_proc.returncode}"
+                    )
+                    errors.append(f"cleanup destroy failed: {detail}")
+            except (OSError, subprocess.SubprocessError) as err:
+                cleanup_ok = False
+                errors.append(f"cleanup destroy failed: {err}")
+            if sampler is not None:
+                sampler.sample_now()
+
+        if daemon_proc is not None:
+            if daemon_proc.poll() is None:
+                stop_cmd = [
+                    candidate_bin,
+                    "daemon",
+                    "stop",
+                    "--state-dir",
+                    str(iter_state),
+                    "--socket",
+                    str(iter_sock),
+                ]
+                try:
+                    run_cli(stop_cmd, env=env, timeout_secs=DAEMON_STOP_TIMEOUT_SECS)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    daemon_proc.wait(timeout=DAEMON_STOP_TIMEOUT_SECS)
+                except subprocess.TimeoutExpired:
+                    cleanup_ok = False
+                    errors.append(
+                        "cleanup daemon stop timed out; sending SIGTERM/SIGKILL"
+                    )
+                    try:
+                        os.killpg(daemon_proc.pid, signal.SIGTERM)
+                    except OSError:
+                        daemon_proc.terminate()
+                    try:
+                        daemon_proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(daemon_proc.pid, signal.SIGKILL)
+                        except OSError:
+                            daemon_proc.kill()
+                        try:
+                            daemon_proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+            else:
+                try:
+                    daemon_proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        if sampler is not None:
+            sampler.stop()
+
+        if daemon_log_fh is not None:
+            try:
+                daemon_log_fh.close()
+            except OSError:
+                pass
+
+        if not args.keep_work_dir:
+            try:
+                shutil.rmtree(iter_dir)
+            except OSError as err:
+                cleanup_ok = False
+                errors.append(f"cleanup rmtree {iter_dir} failed: {err}")
+
+    rusage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    rusage_user_ms = max(0.0, (rusage_after.ru_utime - rusage_before.ru_utime) * 1000.0)
+    rusage_sys_ms = max(0.0, (rusage_after.ru_stime - rusage_before.ru_stime) * 1000.0)
+    if sys.platform == "darwin":
+        rusage_maxrss_kib = int(rusage_after.ru_maxrss // 1024)
+    else:
+        rusage_maxrss_kib = int(rusage_after.ru_maxrss)
+
+    if sampler is not None:
+        telemetry = sampler.summarize(rusage_user_ms, rusage_sys_ms, rusage_maxrss_kib)
+    else:
+        total_rusage_ms = round(rusage_user_ms + rusage_sys_ms, 3)
+        telemetry = {
+            "memory_source": "rusage_fallback",
+            "cpu_source": "rusage_children",
+            "total_peak_memory_bytes": rusage_maxrss_kib * 1024,
+            "total_peak_memory_mib": round((rusage_maxrss_kib * 1024) / MIB_BYTES, 3),
+            "vmm_peak_memory_bytes": 0,
+            "vmm_peak_memory_mib": 0.0,
+            "daemon_peak_memory_bytes": 0,
+            "daemon_peak_memory_mib": 0.0,
+            "daemon_cgroup_memory_peak_bytes": None,
+            "cede_vmm_cgroup_memory_peak_bytes": None,
+            "proc_tree_peak_rss_bytes": 0,
+            "proc_daemon_peak_rss_bytes": 0,
+            "proc_vmm_peak_rss_bytes": 0,
+            "proc_daemon_peak_hwm_bytes": 0,
+            "proc_vmm_peak_hwm_bytes": 0,
+            "total_cpu_ms": total_rusage_ms,
+            "user_cpu_ms": round(rusage_user_ms, 3),
+            "system_cpu_ms": round(rusage_sys_ms, 3),
+            "daemon_cgroup_cpu_usage_usec": None,
+            "cede_vmm_cgroup_cpu_usage_usec": None,
+            "proc_tree_cpu_ms": 0.0,
+            "rusage_children_cpu_ms": total_rusage_ms,
+            "rusage_children_maxrss_kib": rusage_maxrss_kib,
+            "sampler_samples": 0,
+        }
+
+    loadavg_after = read_loadavg_1m()
+    loadavg_max: float | None = None
+    if loadavg_before is not None and loadavg_after is not None:
+        loadavg_max = round(max(loadavg_before, loadavg_after), 3)
+    elif loadavg_before is not None:
+        loadavg_max = loadavg_before
+    elif loadavg_after is not None:
+        loadavg_max = loadavg_after
+
+    telemetry["loadavg_1m_before"] = loadavg_before
+    telemetry["loadavg_1m_after"] = loadavg_after
+    telemetry["loadavg_1m_max"] = loadavg_max
+    telemetry["nproc"] = nproc
+
+    all_ops_ok = boot_ok and all(
+        op_results.get(op, {}).get("ok", False) for op in selected_ops
+    )
+    all_ops_verified = boot_verified and all(
+        op_results.get(op, {}).get("verified", False) for op in selected_ops
+    )
+    iteration_ok = all_ops_ok and all_ops_verified and len(errors) == 0
+
+    return {
+        "step": step_idx,
+        "phase": phase,
+        "round": round_idx,
+        "candidate": candidate_name,
+        "admission": admission_mode,
+        "ok": iteration_ok,
+        "verified": all_ops_verified,
+        "cleanup_ok": cleanup_ok,
+        "errors": errors,
+        "lease_id": lease_id,
+        "vmm_pid": vmm_pids[0] if vmm_pids else None,
+        "vmm_pids": vmm_pids,
+        "cede_job_id": cede_job_id,
+        "cede_scope_cgroup": cede_scope_cgroup,
+        "daemon_scope_cgroup": daemon_scope_cgroup,
+        "ops": op_results,
+        "telemetry": telemetry,
+    }
+
+
+def aggregate_report(
+    *,
+    candidates_info: Mapping[str, Mapping[str, str]],
+    interleave_order: Sequence[str],
+    selected_ops: Sequence[str],
+    schedule: Sequence[tuple[str, int, str]],
+    samples: Sequence[Mapping[str, Any]],
+    args: argparse.Namespace,
+    template_name: str | None,
+    cgroup_available: bool,
+    systemd_run_used: bool,
+) -> dict[str, Any]:
+    """Aggregate per-iteration samples into candidate summaries, comparisons, and sizing."""
+    candidate_summaries: dict[str, dict[str, Any]] = {}
+    all_vmm_peaks: list[float] = []
+    all_total_peaks: list[float] = []
+
+    for name in interleave_order:
+        measured = [
+            s for s in samples if s["phase"] == "measured" and s["candidate"] == name
+        ]
+        ok_count = sum(1 for s in measured if s["ok"])
+        verified_count = sum(1 for s in measured if s["verified"])
+        error_count = sum(1 for s in measured if not s["ok"])
+        cleanup_failures = sum(1 for s in measured if not s["cleanup_ok"])
+
+        op_summaries: dict[str, dict[str, Any]] = {}
+        for op in selected_ops:
+            vals = [
+                float(s["ops"][op]["wall_ms"])
+                for s in measured
+                if op in s["ops"]
+                and s["ops"][op].get("ok")
+                and s["ops"][op].get("verified")
+                and s["ops"][op].get("wall_ms") is not None
+            ]
+            op_summaries[f"{op}_ms"] = summarize_series(vals)
+
+        total_mem_vals = [
+            float(s["telemetry"]["total_peak_memory_mib"])
+            for s in measured
+            if s["telemetry"].get("total_peak_memory_mib") is not None
+        ]
+        vmm_mem_vals = [
+            float(s["telemetry"]["vmm_peak_memory_mib"])
+            for s in measured
+            if s["telemetry"].get("vmm_peak_memory_mib") is not None
+        ]
+        daemon_mem_vals = [
+            float(s["telemetry"]["daemon_peak_memory_mib"])
+            for s in measured
+            if s["telemetry"].get("daemon_peak_memory_mib") is not None
+        ]
+        cpu_vals = [
+            float(s["telemetry"]["total_cpu_ms"])
+            for s in measured
+            if s["telemetry"].get("total_cpu_ms") is not None
+        ]
+        load_vals = [
+            float(s["telemetry"]["loadavg_1m_max"])
+            for s in measured
+            if s["telemetry"].get("loadavg_1m_max") is not None
+        ]
+
+        all_vmm_peaks.extend(vmm_mem_vals)
+        all_total_peaks.extend(total_mem_vals)
+
+        max_vmm_peak = max(vmm_mem_vals) if vmm_mem_vals else 0.0
+        max_total_peak = max(total_mem_vals) if total_mem_vals else 0.0
+        sizing = compute_cede_sizing(
+            guest_memory_mib=args.memory_mib,
+            current_overhead_mib=args.current_overhead_mib,
+            observed_vmm_peak_mib=max_vmm_peak,
+            observed_total_peak_mib=max_total_peak,
+            safety_margin_pct=args.safety_margin_pct,
+        )
+
+        memory_sources = sorted(
+            {str(s["telemetry"]["memory_source"]) for s in measured}
+        )
+        candidate_summaries[name] = {
+            "measured_iterations": len(measured),
+            "ok_iterations": ok_count,
+            "error_count": error_count,
+            "verified_iterations": verified_count,
+            "all_verified": len(measured) > 0 and verified_count == len(measured),
+            "cleanup_failures": cleanup_failures,
+            "memory_sources": memory_sources,
+            "ops": op_summaries,
+            "telemetry": {
+                "total_peak_memory_mib": summarize_series(total_mem_vals),
+                "vmm_peak_memory_mib": summarize_series(vmm_mem_vals),
+                "daemon_peak_memory_mib": summarize_series(daemon_mem_vals),
+                "total_cpu_ms": summarize_series(cpu_vals),
+                "loadavg_1m_max": summarize_series(load_vals),
+            },
+            "cede_sizing": sizing,
+        }
+
+    comparisons: list[dict[str, Any]] = []
+    if len(interleave_order) >= 2:
+        base_name = interleave_order[0]
+        base = candidate_summaries[base_name]
+        for other_name in interleave_order[1:]:
+            other = candidate_summaries[other_name]
+            both_verified = bool(base["all_verified"] and other["all_verified"])
+            metrics_cmp: dict[str, Any] = {}
+            for op in selected_ops:
+                key = f"{op}_ms"
+                metrics_cmp[key] = compare_series(
+                    base["ops"][key],
+                    other["ops"][key],
+                    lower_is_better=True,
+                    prev_errors=int(base["error_count"]),
+                    curr_errors=int(other["error_count"]),
+                    verified=both_verified,
+                    kind="latency",
+                )
+            metrics_cmp["total_cpu_ms"] = compare_series(
+                base["telemetry"]["total_cpu_ms"],
+                other["telemetry"]["total_cpu_ms"],
+                lower_is_better=True,
+                prev_errors=int(base["error_count"]),
+                curr_errors=int(other["error_count"]),
+                verified=both_verified,
+                kind="latency",
+            )
+            metrics_cmp["total_peak_memory_mib"] = compare_series(
+                base["telemetry"]["total_peak_memory_mib"],
+                other["telemetry"]["total_peak_memory_mib"],
+                lower_is_better=True,
+                prev_errors=int(base["error_count"]),
+                curr_errors=int(other["error_count"]),
+                verified=both_verified,
+                kind="quantity",
+            )
+            metrics_cmp["vmm_peak_memory_mib"] = compare_series(
+                base["telemetry"]["vmm_peak_memory_mib"],
+                other["telemetry"]["vmm_peak_memory_mib"],
+                lower_is_better=True,
+                prev_errors=int(base["error_count"]),
+                curr_errors=int(other["error_count"]),
+                verified=both_verified,
+                kind="quantity",
+            )
+            comparisons.append(
+                {
+                    "baseline": base_name,
+                    "candidate": other_name,
+                    "metrics": metrics_cmp,
+                }
+            )
+
+    measured_all = [s for s in samples if s["phase"] == "measured"]
+    measured_failed = sum(1 for s in measured_all if not s["ok"])
+    measured_unverified = sum(1 for s in measured_all if not s["verified"])
+    overall_ok = (
+        len(measured_all) > 0 and measured_failed == 0 and measured_unverified == 0
+    )
+
+    overall_sizing = compute_cede_sizing(
+        guest_memory_mib=args.memory_mib,
+        current_overhead_mib=args.current_overhead_mib,
+        observed_vmm_peak_mib=max(all_vmm_peaks) if all_vmm_peaks else 0.0,
+        observed_total_peak_mib=max(all_total_peaks) if all_total_peaks else 0.0,
+        safety_margin_pct=args.safety_margin_pct,
+    )
+
+    return {
+        "schema": SCHEMA_V1,
+        "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": {
+            "platform": sys.platform,
+            "nproc": os.cpu_count() or 1,
+            "cgroup_v2_available": cgroup_available,
+            "systemd_run_used": systemd_run_used,
+        },
+        "config": {
+            "candidates": {name: dict(info) for name, info in candidates_info.items()},
+            "interleave": list(interleave_order),
+            "ops": list(selected_ops),
+            "iterations": args.iterations,
+            "warmup": args.warmup,
+            "os": args.os,
+            "template": template_name,
+            "boot_json": str(args.boot_json) if args.boot_json is not None else None,
+            "templates_dir": str(args.templates_dir),
+            "vcpus": args.vcpus,
+            "memory_mib": args.memory_mib,
+            "admission": args.admission,
+            "cede_bin": args.cede_bin,
+            "clone_policy": args.clone_policy,
+            "ttl_secs": args.ttl_secs,
+            "exec_cmd": args.exec_cmd,
+            "expected_exec_substr": args.expected_exec_substr,
+            "current_overhead_mib": args.current_overhead_mib,
+            "safety_margin_pct": args.safety_margin_pct,
+            "no_cgroup": args.no_cgroup,
+        },
+        "schedule": [
+            {"phase": phase, "round": rnd, "candidate": cand}
+            for phase, rnd, cand in schedule
+        ],
+        "samples": list(samples),
+        "candidates": candidate_summaries,
+        "comparisons": comparisons,
+        "cede_sizing": overall_sizing,
+        "overall": {
+            "ok": overall_ok,
+            "measured_total": len(measured_all),
+            "measured_failed": measured_failed,
+            "measured_unverified": measured_unverified,
+            "exit_code": 0 if overall_ok else 1,
+        },
+    }
+
+
+def format_text_report(report: Mapping[str, Any]) -> str:
+    """Format a compact human-readable summary of benchmark results."""
+    lines: list[str] = []
+    cfg = report["config"]
+    host = report["host"]
+    lines.append(
+        f"gantry bench ({report['schema']})  "
+        f"interleave={','.join(cfg['interleave'])}  "
+        f"ops={','.join(cfg['ops'])}  "
+        f"iterations={cfg['iterations']}  warmup={cfg['warmup']}"
+    )
+    lines.append(
+        f"vm: os={cfg['os']} vcpus={cfg['vcpus']} memory_mib={cfg['memory_mib']} "
+        f"clone_policy={cfg['clone_policy']}  "
+        f"host: nproc={host['nproc']} systemd_run={host['systemd_run_used']}"
+    )
+
+    def fmt_num(val: Any) -> str:
+        if val is None:
+            return "-"
+        return f"{float(val):.2f}"
+
+    for name in cfg["interleave"]:
+        cand = report["candidates"][name]
+        adm = cfg["candidates"][name]["admission"]
+        sources = ",".join(cand["memory_sources"]) or "-"
+        lines.append("")
+        lines.append(
+            f"Candidate: {name}  admission={adm}  "
+            f"ok={cand['ok_iterations']}/{cand['measured_iterations']}  "
+            f"verified={cand['verified_iterations']}/{cand['measured_iterations']}  "
+            f"memory_source={sources}"
+        )
+        lines.append(
+            f"  {'metric':<24} {'n':>3} {'min':>9} {'median':>9} "
+            f"{'p95':>9} {'max':>9} {'spread':>9}"
+        )
+        for op in cfg["ops"]:
+            key = f"{op}_ms"
+            st = cand["ops"][key]
+            lines.append(
+                f"  {key:<24} {st['n']:>3} {fmt_num(st['min']):>9} "
+                f"{fmt_num(st['median']):>9} {fmt_num(st['p95']):>9} "
+                f"{fmt_num(st['max']):>9} {fmt_num(st['spread']):>9}"
+            )
+        for key in (
+            "total_cpu_ms",
+            "total_peak_memory_mib",
+            "vmm_peak_memory_mib",
+            "daemon_peak_memory_mib",
+            "loadavg_1m_max",
+        ):
+            st = cand["telemetry"][key]
+            lines.append(
+                f"  {key:<24} {st['n']:>3} {fmt_num(st['min']):>9} "
+                f"{fmt_num(st['median']):>9} {fmt_num(st['p95']):>9} "
+                f"{fmt_num(st['max']):>9} {fmt_num(st['spread']):>9}"
+            )
+
+    if report["comparisons"]:
+        lines.append("")
+        lines.append("Comparisons (spread-aware):")
+        for cmp_entry in report["comparisons"]:
+            lines.append(f"  {cmp_entry['baseline']} -> {cmp_entry['candidate']}:")
+            lines.append(
+                f"    {'metric':<24} {'prev':>9} {'curr':>9} {'delta':>9} "
+                f"{'pct':>8} {'noise':>9}  verdict"
+            )
+            for metric, data in cmp_entry["metrics"].items():
+                pct_str = (
+                    f"{data['pct_change']:+.1f}%"
+                    if data["pct_change"] is not None
+                    else "-"
+                )
+                delta_str = (
+                    f"{data['delta']:+.2f}" if data["delta"] is not None else "-"
+                )
+                lines.append(
+                    f"    {metric:<24} {fmt_num(data['prev_median']):>9} "
+                    f"{fmt_num(data['curr_median']):>9} {delta_str:>9} "
+                    f"{pct_str:>8} {fmt_num(data['noise_floor']):>9}  "
+                    f"{data['verdict']}"
+                )
+
+    lines.append("")
+    lines.append("Cede admission sizing feedback:")
+    for name in cfg["interleave"]:
+        sizing = report["candidates"][name]["cede_sizing"]
+        status = (
+            "EXCEEDS CURRENT LIMIT"
+            if sizing["exceeds_current_limit"]
+            else "within current limit"
+        )
+        lines.append(
+            f"  {name}: current={sizing['current_need_mib']}/{sizing['current_limit_mib']} MiB "
+            f"(guest {sizing['guest_memory_mib']} + overhead {sizing['current_vmm_overhead_mib']}), "
+            f"observed_max={sizing['observed_vmm_peak_max_mib']:.2f} MiB VMM / "
+            f"{sizing['observed_total_peak_max_mib']:.2f} MiB total -> "
+            f"{sizing['cede_run_flags']} ({status})"
+        )
+        lines.append(f"    {sizing['note']}")
+
+    overall = report["overall"]
+    lines.append("")
+    verdict_word = "OK" if overall["ok"] else "FAILED"
+    lines.append(
+        f"Overall: {verdict_word} "
+        f"(measured={overall['measured_total']}, "
+        f"failed={overall['measured_failed']}, "
+        f"unverified={overall['measured_unverified']})"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for scripts/bench."""
+    parser = argparse.ArgumentParser(
+        prog="bench",
+        description=(
+            "Interleaved benchmark harness for Gantry boot, exec, and diff workflows "
+            "with cgroup v2 / /proc telemetry and Cede admission sizing feedback."
+        ),
+    )
+    parser.add_argument(
+        "--candidate",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Named candidate gantry binary (repeatable).",
+    )
+    parser.add_argument(
+        "--interleave",
+        default=None,
+        metavar="LIST",
+        help="Comma-separated candidate names or NAME=PATH pairs to interleave.",
+    )
+    parser.add_argument(
+        "--ops",
+        default="boot,exec,diff",
+        help="Comma-separated subset of boot,exec,diff to time and report (default: boot,exec,diff).",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=5,
+        help="Measured iterations per candidate, >= 1 (default: 5).",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=0,
+        help="Warmup iterations per candidate, >= 0 (default: 0).",
+    )
+    parser.add_argument(
+        "--os",
+        default="linux",
+        choices=VALID_GUEST_OS,
+        help="Guest OS (default: linux).",
+    )
+    boot_group = parser.add_mutually_exclusive_group()
+    boot_group.add_argument(
+        "--template",
+        default=None,
+        help="Template name (default: linux unless --boot-json is given).",
+    )
+    boot_group.add_argument(
+        "--boot-json",
+        type=Path,
+        default=None,
+        help="Path to a boot spec JSON file (mutually exclusive with --template).",
+    )
+    parser.add_argument(
+        "--templates-dir",
+        type=Path,
+        default=Path("/var/tmp/gantry/templates"),
+        help="Read-only templates directory (default: /var/tmp/gantry/templates).",
+    )
+    parser.add_argument(
+        "--vcpus",
+        type=int,
+        default=2,
+        help="Guest vCPUs (default: 2).",
+    )
+    parser.add_argument(
+        "--memory-mib",
+        type=int,
+        default=2048,
+        help="Guest memory in MiB (default: 2048).",
+    )
+    parser.add_argument(
+        "--admission",
+        default="fallback-host",
+        choices=VALID_ADMISSIONS,
+        help="Default daemon admission mode (default: fallback-host).",
+    )
+    parser.add_argument(
+        "--candidate-admission",
+        action="append",
+        default=[],
+        metavar="NAME=MODE",
+        help="Per-candidate admission mode override (repeatable).",
+    )
+    parser.add_argument(
+        "--cede-bin",
+        default="cede",
+        help="Path or command name for cede (default: cede).",
+    )
+    parser.add_argument(
+        "--clone-policy",
+        default="reflink-only",
+        choices=VALID_CLONE_POLICIES,
+        help="Disk clone policy (default: reflink-only).",
+    )
+    parser.add_argument(
+        "--ttl-secs",
+        type=int,
+        default=300,
+        help="Lease hard TTL in seconds (default: 300).",
+    )
+    parser.add_argument(
+        "--exec-cmd",
+        default="printf gantry-bench-ok",
+        help="Command executed during the exec phase (default: 'printf gantry-bench-ok').",
+    )
+    parser.add_argument(
+        "--expected-exec-substr",
+        default="gantry-bench-ok",
+        help="Required substring in exec output for work verification.",
+    )
+    parser.add_argument(
+        "--work-dir",
+        default=None,
+        help="Base work directory (defaults to $TMPDIR or /var/tmp, avoiding /tmp).",
+    )
+    parser.add_argument(
+        "--keep-work-dir",
+        action="store_true",
+        help="Keep per-iteration temporary directories for post-run inspection.",
+    )
+    parser.add_argument(
+        "--current-overhead-mib",
+        type=int,
+        default=512,
+        help="Current VMM memory overhead assumption in MiB (default: 512).",
+    )
+    parser.add_argument(
+        "--safety-margin-pct",
+        type=float,
+        default=15.0,
+        help="Safety margin percentage for Cede sizing recommendations (default: 15.0).",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write full structured JSON report to PATH.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON report to stdout instead of text summary.",
+    )
+    parser.add_argument(
+        "--no-cgroup",
+        action="store_true",
+        help="Disable systemd-run --user --scope wrapping and use /proc fallback.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.iterations < 1:
+            raise ValueError("--iterations must be >= 1")
+        if args.warmup < 0:
+            raise ValueError("--warmup must be >= 0")
+        if args.vcpus < 1:
+            raise ValueError("--vcpus must be >= 1")
+        if args.memory_mib < 1:
+            raise ValueError("--memory-mib must be >= 1")
+        if args.ttl_secs < 1:
+            raise ValueError("--ttl-secs must be >= 1")
+        if args.current_overhead_mib < 0:
+            raise ValueError("--current-overhead-mib must be >= 0")
+        if args.safety_margin_pct < 0.0 or not math.isfinite(args.safety_margin_pct):
+            raise ValueError("--safety-margin-pct must be a finite number >= 0")
+
+        selected_ops = parse_ops(args.ops)
+        raw_candidates, interleave_order = parse_candidates_and_interleave(
+            args.candidate, args.interleave
+        )
+        admission_overrides = parse_candidate_admissions(
+            args.candidate_admission, interleave_order
+        )
+        resolved_candidates: dict[str, dict[str, str]] = {}
+        for name in interleave_order:
+            resolved_bin = resolve_executable(
+                raw_candidates[name], f"candidate {name!r}"
+            )
+            resolved_candidates[name] = {
+                "path": resolved_bin,
+                "admission": admission_overrides.get(name, args.admission),
+            }
+
+        template_name: str | None
+        if args.boot_json is not None:
+            args.boot_json = args.boot_json.expanduser().resolve()
+            if not args.boot_json.is_file():
+                raise ValueError(f"--boot-json file does not exist: {args.boot_json}")
+            template_name = None
+        else:
+            template_name = args.template if args.template is not None else "linux"
+
+        args.templates_dir = args.templates_dir.expanduser().resolve()
+        if os.sep in args.cede_bin or (os.altsep and os.altsep in args.cede_bin):
+            args.cede_bin = str(Path(args.cede_bin).expanduser().resolve())
+        work_base = resolve_default_work_dir(args.work_dir)
+    except ValueError as err:
+        parser.error(str(err))
+
+    schedule = interleave_schedule(interleave_order, args.iterations, args.warmup)
+    cgroup_available, cgroup_supports_collect = (
+        (False, False) if args.no_cgroup else probe_systemd_run()
+    )
+
+    work_base.mkdir(parents=True, exist_ok=True)
+    run_id = secrets.token_hex(4)
+    run_dir = make_private_dir(work_base / f"gb-{run_id}")
+
+    samples: list[dict[str, Any]] = []
+    try:
+        for step_idx, (phase, round_idx, cand_name) in enumerate(schedule):
+            cand_cfg = resolved_candidates[cand_name]
+            sample = run_iteration(
+                step_idx=step_idx,
+                phase=phase,
+                round_idx=round_idx,
+                candidate_name=cand_name,
+                candidate_bin=cand_cfg["path"],
+                admission_mode=cand_cfg["admission"],
+                selected_ops=selected_ops,
+                run_id=run_id,
+                run_dir=run_dir,
+                args=args,
+                template_name=template_name,
+                cgroup_enabled=cgroup_available,
+                cgroup_supports_collect=cgroup_supports_collect,
+            )
+            samples.append(sample)
+    finally:
+        if not args.keep_work_dir:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    report = aggregate_report(
+        candidates_info=resolved_candidates,
+        interleave_order=interleave_order,
+        selected_ops=selected_ops,
+        schedule=schedule,
+        samples=samples,
+        args=args,
+        template_name=template_name,
+        cgroup_available=cgroup_available,
+        systemd_run_used=cgroup_available,
+    )
+
+    serialized_json = json.dumps(report, indent=2) + "\n"
+    if args.json_out is not None:
+        out_path = args.json_out.expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(serialized_json, encoding="utf-8")
+
+    if args.json:
+        sys.stdout.write(serialized_json)
+    else:
+        sys.stdout.write(format_text_report(report))
+
+    return int(report["overall"]["exit_code"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
