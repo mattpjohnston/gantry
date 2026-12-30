@@ -21,6 +21,7 @@ clap.workspace = true
 gantry-guest-protocol = { version = "0.1.0", path = "../gantry-guest-protocol" }
 gantry-policy = { version = "0.1.0", path = "../gantry-policy" }
 gantry-vm = { version = "0.1.0", path = "../gantry-vm" }
+ring = { version = "0.17", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

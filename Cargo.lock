@@ -537,6 +537,7 @@ dependencies = [
  "gantry-guest-protocol",
  "gantry-policy",
  "gantry-vm",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

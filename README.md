@@ -27,7 +27,7 @@ Implemented across all 7 workspace crates and verified live on `ws` (Live Proofs
 - **`gantry-daemon` (`gantryd`)** — Owner-scoped lease lifecycle, idle/hard TTL reaping, crash reconciliation, optional Cede pause-aware deadlines, and first-class `Direct` fallback.
 - **`gantry-policy`** — Validated `gantry.toml` (`AdmissionMode::Cede` default, `FallbackHost` first-class), fail-closed `TrustTier::UnprivilegedPeer` default-deny allowlist guard, and committed-memory-aware fallback capacity evaluator.
 - **`gantry-scaleset`** — Async GitHub Actions Scale Set client (`AcquireJobs` with session queue bearer token, session PATCH refresh, JIT runner reference tracking, URL-scrubbed transport errors). Live CI dispatch is gated to Milestone 4.
-- **`gantry-cli` (`gantry`)** — `run`, `create`, `inspect`, `sync`, `exec`, `gui-launch`, `screenshot`, `diff`, `destroy`, `daemon`, `vm` (`dotfiles/scripts/vm` cut over with zero `virsh`/`sudo`), plus `doctor`, `init`, `config check`, `firewall preview`, `lease`, and `probe-scaleset`.
+- **`gantry-cli` (`gantry`)** — `run`, `create`, `inspect`, `sync`, `exec`, `gui-launch`, `screenshot`, `diff`, `destroy`, `daemon`, `vm` (`dotfiles/scripts/vm` cut over with zero `virsh`/`sudo`), plus `doctor`, `init`, `config check`, `firewall preview`, `lease`, `template verify`, and `probe-scaleset`.
 
 Not yet implemented (tracked in roadmap & GitHub issues):
 - Post-M1 hardening pass ([gantry#18](https://github.com/mattpjohnston/gantry/issues/18), [gantry#19](https://github.com/mattpjohnston/gantry/issues/19)).

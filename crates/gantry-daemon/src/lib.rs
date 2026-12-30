@@ -22,4 +22,6 @@ pub use protocol::{
     read_message, write_message,
 };
 pub use server::DaemonServer;
-pub use templates::{Template, load_template};
+pub use templates::{
+    Template, TemplateFileVerification, TemplateVerification, load_template, verify_template,
+};
