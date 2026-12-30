@@ -101,5 +101,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(baseline) = tempfile::tempdir() {
             let _ = compute_host_diff(baseline.path(), dst.path(), opts);
         }
+    } else if let Ok(entries) = fs::read_dir(dst.path()) {
+        assert_eq!(entries.count(), 0, "rejected archive left extracted files");
     }
 });

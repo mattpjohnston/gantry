@@ -32,7 +32,7 @@ const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
-const MAX_HTTP_LINE_READ_LIMIT: u64 = 8 * 1024 + 1;
+const MAX_HTTP_LINE_READ_LIMIT: u64 = MAX_HTTP_LINE_BYTES as u64 + 1;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Cloud Hypervisor REST `vm.create` JSON configuration payload (v54+ compatible).

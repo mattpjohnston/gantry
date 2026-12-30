@@ -43,31 +43,42 @@ fn replays_scaleset_messages_seed_corpus() -> TestResult {
     let mut urls_ok = 0_usize;
 
     for (name, data) in &seeds {
-        match parse_scale_set_message(data, "https://pipelines.example.invalid/messages") {
+        match parse_scale_set_message(data) {
             Ok(_) => messages_ok += 1,
             Err(_) => messages_err += 1,
         }
         if let Ok(session) = serde_json::from_slice::<RunnerScaleSetSession>(data) {
             sessions_ok += 1;
+            let dbg = format!("{session:?}");
             assert!(
-                format!("{session:?}").contains("[REDACTED]"),
+                dbg.contains("[REDACTED]"),
                 "RunnerScaleSetSession Debug was not redacted for seed {name}"
+            );
+            assert!(
+                !dbg.contains("canary") && !dbg.contains("pipelines.example.invalid"),
+                "RunnerScaleSetSession Debug leaked secret/url for seed {name}: {dbg}"
             );
         }
         if let Ok(jit) = serde_json::from_slice::<JitRunnerConfig>(data) {
             jit_ok += 1;
+            let dbg = format!("{jit:?}");
             assert!(
-                format!("{jit:?}").contains("[REDACTED]"),
+                dbg.contains("[REDACTED]"),
                 "JitRunnerConfig Debug was not redacted for seed {name}"
+            );
+            assert!(
+                !dbg.contains("canary"),
+                "JitRunnerConfig Debug leaked encoded_jit_config for seed {name}: {dbg}"
             );
         }
         if serde_json::from_slice::<RunnerScaleSet>(data).is_ok() {
             scale_sets_ok += 1;
         }
-        if let Ok(text) = std::str::from_utf8(data)
-            && GitHubConfigUrl::parse(text).is_ok()
-        {
-            urls_ok += 1;
+        if let Ok(text) = std::str::from_utf8(data) {
+            if GitHubConfigUrl::parse(text).is_ok() {
+                urls_ok += 1;
+            }
+            let _ = GitHubConfigUrl::from_repo_slug(text);
         }
     }
 
@@ -96,7 +107,7 @@ fn parse_scale_set_message_handles_bom_and_rejects_malformed_json() -> TestResul
     let mut with_bom = vec![0xEF, 0xBB, 0xBF];
     with_bom.extend_from_slice(&payload);
 
-    let msg = parse_scale_set_message(&with_bom, "https://pipelines.example.invalid/messages")?;
+    let msg = parse_scale_set_message(&with_bom)?;
     assert_eq!(msg.message_id, 99);
     assert_eq!(msg.jobs_available.len(), 1);
     assert_eq!(msg.jobs_assigned.len(), 1);
@@ -104,15 +115,12 @@ fn parse_scale_set_message_handles_bom_and_rejects_malformed_json() -> TestResul
     assert_eq!(msg.jobs_completed.len(), 1);
 
     assert!(matches!(
-        parse_scale_set_message(b"{", "https://pipelines.example.invalid/messages"),
-        Err(ScaleSetError::Decode { .. })
+        parse_scale_set_message(b"{"),
+        Err(ScaleSetError::Decode { endpoint, .. }) if endpoint == "messageQueueUrl"
     ));
     assert!(matches!(
-        parse_scale_set_message(
-            br#"{"messageId":1,"body":"{"}"#,
-            "https://pipelines.example.invalid/messages"
-        ),
-        Err(ScaleSetError::Decode { .. })
+        parse_scale_set_message(br#"{"messageId":1,"body":"{"}"#),
+        Err(ScaleSetError::Decode { endpoint, .. }) if endpoint == "messageQueueUrl"
     ));
     Ok(())
 }

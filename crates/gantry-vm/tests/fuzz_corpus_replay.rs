@@ -181,9 +181,14 @@ async fn replays_vmm_parsers_seed_corpus() -> TestResult {
             if spec.validate().is_ok() {
                 run_spec_ok += 1;
             }
+            let dbg = format!("{spec:?}");
             assert!(
-                format!("{spec:?}").contains("secret_env_keys"),
+                dbg.contains("secret_env_keys"),
                 "RunSpec Debug missing secret_env_keys for seed {name}"
+            );
+            assert!(
+                dbg.contains("DEMO_VAR") && !dbg.contains("canary"),
+                "RunSpec Debug leaked secret_env value for seed {name}: {dbg}"
             );
         }
     }

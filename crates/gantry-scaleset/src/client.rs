@@ -302,7 +302,7 @@ impl ScaleSetClient {
             return Ok(None);
         }
 
-        parse_scale_set_message(&bytes, &endpoint).map(Some)
+        parse_scale_set_message_at(&bytes, &endpoint).map(Some)
     }
 
     /// Acknowledges and deletes a processed message from the session queue.
@@ -697,7 +697,14 @@ fn build_actions_url(base: &Url, path: &str) -> Url {
 }
 
 /// Decodes a `GetMessage` long-poll JSON envelope (tolerating an optional UTF-8 BOM).
-pub fn parse_scale_set_message(
+///
+/// Uses a fixed redacted endpoint label (`"messageQueueUrl"`) in decode errors so callers cannot
+/// accidentally leak raw queue URLs or signatures into diagnostics.
+pub fn parse_scale_set_message(bytes: &[u8]) -> Result<RunnerScaleSetMessage, ScaleSetError> {
+    parse_scale_set_message_at(bytes, "messageQueueUrl")
+}
+
+fn parse_scale_set_message_at(
     bytes: &[u8],
     endpoint: &str,
 ) -> Result<RunnerScaleSetMessage, ScaleSetError> {

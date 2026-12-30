@@ -243,7 +243,8 @@ async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<Stri
     Ok(reply)
 }
 
-/// Validates the initial QMP banner line sent upon connecting to a QEMU monitor socket.
+/// Checks that the initial QMP banner line contains the `"QMP"` marker (substring check matching
+/// the existing monitor client behavior, not full JSON schema validation).
 pub fn validate_qmp_greeting(line: &str) -> Result<(), VmError> {
     if !line.contains("\"QMP\"") {
         return Err(VmError::ControlProtocol(format!(
@@ -253,7 +254,8 @@ pub fn validate_qmp_greeting(line: &str) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Validates a QMP command reply line, failing with `context` if QEMU returned an error object.
+/// Checks that a QMP reply line does not contain the `"error"` marker (substring check matching
+/// the existing monitor client behavior), failing with `context` if present.
 pub fn validate_qmp_reply(reply: &str, context: &str) -> Result<(), VmError> {
     if reply.contains("\"error\"") {
         return Err(VmError::ControlProtocol(format!("{context}: {reply}")));
@@ -294,7 +296,8 @@ pub async fn qmp_screendump(qmp_socket: &Path, output_path: &Path) -> Result<(),
     Ok(())
 }
 
-/// Reads QMP monitor lines, skipping asynchronous event lines until a command reply arrives.
+/// Reads up to 32 QMP monitor lines, skipping asynchronous event lines until a line containing
+/// `"return"` or `"error"` arrives (substring match; individual line lengths are not capped here).
 pub async fn read_qmp_response<R: AsyncBufReadExt + Unpin>(
     lines: &mut tokio::io::Lines<R>,
 ) -> Result<String, VmError> {

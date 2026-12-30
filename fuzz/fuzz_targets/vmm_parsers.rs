@@ -49,8 +49,20 @@ fuzz_target!(|data: &[u8]| {
         let _ = parse_pause_status(text);
     }
 
-    if let Ok(spec) = serde_json::from_slice::<RunSpec>(data) {
+    if let Ok(mut spec) = serde_json::from_slice::<RunSpec>(data) {
         let _ = spec.validate();
-        assert!(format!("{spec:?}").contains("secret_env_keys"));
+        const SENTINEL: &str = "gantry-fuzz-secret-canary-9f8e7d";
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("secret_env_keys"));
+        if !data
+            .windows(SENTINEL.len())
+            .any(|w| w == SENTINEL.as_bytes())
+        {
+            spec.secret_env
+                .insert("FUZZ_SECRET".to_owned(), SENTINEL.to_owned());
+            let sentinel_dbg = format!("{spec:?}");
+            assert!(sentinel_dbg.contains("FUZZ_SECRET"));
+            assert!(!sentinel_dbg.contains(SENTINEL));
+        }
     }
 });
