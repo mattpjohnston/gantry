@@ -8,11 +8,13 @@ Keep machine JSON on stdout and human diagnostics on stderr when `--json` is set
 
 ## Agent and terminal CLI
 
-- Make CLI plus `--json` the primary contract for agents with shell access, and expose the same schema over a mode `0600` local Unix socket for daemons such as OAP.
+- Make CLI plus `--json` the primary contract for agents with shell access, and expose the same schema over a mode `0600` local Unix socket for local callers and daemons (any future OAP Orb/VM coupling remains open and undecided until OAP reaches Orbs).
 - Keep any optional MCP adapter thin (at most four tools: `run`, `exec`, `inspect`, `destroy`) and return artifact paths plus short tails instead of dumping full logs into model context.
+- Keep policy and launch configuration declarative-only (no embedded JS engine). Expose a normalized plan dump (`--print-plan` / `--print-configure` parity, post-M1 hardening) so CLI and `gantryd` share one verified normalization contract.
+- Make fail-closed errors actionable: name the missing flag, unsupported backend knob, or unknown secret placeholder (listing available secret *names*, never values) and state the next step.
 - Respect the user's terminal font and colour scheme. Never rely on colour, ANSI art, or column position alone to convey state.
 - Print explicit units (MiB, GiB, ms, s) attached to numbers and keep lease IDs, file paths, and copyable commands plain without decorative punctuation.
-- Make active and recent leases discoverable after an agent crash or context compaction via `gantry lease list --owner <run_id> --json`.
+- Make active and recent leases discoverable after an agent crash or context compaction via `gantry lease list --owner <run_id> --json` (or `gantry vm list --json` for named workstation VMs).
 - Keep `--keep-on-fail` stopped on disk rather than paused in RAM so failed runs do not starve a workstation.
 
 ## Screenshots and host-observed evidence

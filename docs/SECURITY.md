@@ -1,13 +1,33 @@
 # Gantry Security & Threat Model
 
-## What Gantry Guarantees
+## What Gantry Guarantees Today (Milestone 1)
 
-- **Host protection from guest workloads:** Every workload runs inside a KVM or Apple `Virtualization.framework` hardware virtual machine with no read-write host bind mounts and no exposure of host Docker/Podman sockets.
+- **Host protection from guest workloads:** Every workload runs inside a KVM hardware virtual machine (Linux Cloud Hypervisor or Windows 11 QEMU `q35` + OVMF Secure Boot + `swtpm`; Apple `Virtualization.framework` in M2) with no read-write host bind mounts and no exposure of host Docker/Podman sockets.
 - **Zero-credential guest boundary (`none` and `mediated` modes):** Guests boot with **no network interface** and never receive real provider API keys, GitHub PATs/App keys, or host `.git` directories. Authorized services are mediated over `vsock` by host brokers.
 - **No silent LAN / Tailscale / metadata access (`filtered` mode):** Per-VM `nftables` rules enforce strict IPv4 source matching, block RFC1918, CGNAT (`100.64.0.0/10`), link-local/metadata (`169.254.0.0/16`), loopback, multicast, and host services, and drop IPv6 by default so LAN hosts with global IPv6 addresses are unreachable.
-- **Explicit raw disk typing:** Cloud Hypervisor disks declare `"image_type": "Raw"` explicitly and disable untrusted backing chains, preventing qcow2 header host-file-read vulnerabilities.
+- **Explicit raw disk typing:** Cloud Hypervisor disks declare `"image_type": "Raw"` explicitly and disable untrusted backing chains, preventing `qcow2` header host-file-read vulnerabilities.
 - **Host-observed evidence separation:** Receipts (`gantry.receipt/v1`) distinguish host-observed facts (limits, timing, QMP screenshots, host-computed workspace diffs extracted via confined roots) from untrusted guest-reported claims (guest exit codes, stdout/stderr).
-- **Safe secret handling:** Runner JIT payloads, queue access tokens, and workload `secret_env` values are redacted in `Debug` output, and transport errors strip query strings and URLs (`reqwest::Error::without_url()`).
+- **Safe teardown & secret handling:** Process termination uses verified `pidfd` / Cede job handles (never blind numeric PID kills). Runner JIT payloads, queue access tokens, and workload `secret_env` values are redacted in `Debug` output, and transport errors strip query strings and URLs (`reqwest::Error::without_url()`).
+
+## Planned Hardening & Defense-in-Depth Controls (Post-M1 / M2–M4)
+
+These controls are approved on the roadmap ([gantry#19](https://github.com/mattpjohnston/gantry/issues/19), [gantry#20](https://github.com/mattpjohnston/gantry/issues/20), [gantry#21](https://github.com/mattpjohnston/gantry/issues/21)) and are **not yet shipped guarantees** until implemented and verified:
+
+- **Host extraction, integrity & crash containment (Post-M1, `#19`):**
+  - Audit `workspace.rs` against `openat2(RESOLVE_BENEATH)`, stripping setuid/setgid bits on extraction, and capping decoded/decompressed bytes against gzip/archive bombs.
+  - Explicit SHA-256 content verification via `gantry template verify` (closing the manifest-assertion gap in `#18`).
+  - Out-of-workspace `cargo-fuzz` targets over `gantry-guest-protocol`, `workspace.rs`, VMM JSON parsers, and `gantry-scaleset`, plus per-lease `panic = "unwind"` containment in `gantryd` so one bad guest frame cannot abort sibling leases.
+- **SSH & TCP-forwarder defense in depth (Post-M1, `#19`):**
+  - Set `ForwardAgent no` and `ClearAllForwardings yes` on client SSH configs alongside `IdentitiesOnly yes` / `IdentityAgent none`, lock guest `sshd` to `127.0.0.1:22` with forwarding disabled, and enforce guest-side loopback-only targets inside `gantry-guest-agent`'s TCP forwarder.
+- **Pre-VMM disk header validation & protocol framing resilience (M2, `#20`):**
+  - Validate disk headers before invoking QEMU for any resumed/external overlays, enforce strictly in-band EOF (no reliance on `vsock` half-close), and skip-and-resync on oversized frames.
+- **Mediated secret-placeholder & SSRF rules (M3, `#21`):**
+  - Substitute placeholders inside `Authorization: Basic` (base64 decode `user:pass`, substitute for allowed hosts only, re-encode); keep query-string replacement opt-in (`false` by default).
+  - Return actionable fail-closed `403` errors naming unknown secret placeholders and listing available secret *names* (never values), keeping secret host scopes orthogonal to general egress allowlists.
+  - Canonicalize IPv6-embedded IPv4 addresses before allowlist/block checks: NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`, server and client), and IPv4-mapped/compatible IPv6.
+- **Remote `stdio` path isolation & unprivileged userspace egress evaluation (M4, `#21`):**
+  - Remote `gantry daemon stdio` daemons must strictly refuse local host paths instead of resolving them on the wrong machine.
+  - Evaluate unprivileged userspace egress (`smoltcp` + `synthetic` DNS + HTTP/TLS/`--tcp-map`/exec-only Git-over-SSH proxy) to eliminate DNS tunneling and `CAP_NET_ADMIN` firewall drift while keeping NIC-less `none`/`mediated` as the default.
 
 ## Explicit Non-Guarantees & Out-of-Scope Threats
 

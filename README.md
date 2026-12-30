@@ -1,6 +1,6 @@
 # Gantry
 
-Agent-native, multi-OS ephemeral VM platform (Linux, Windows 11 Pro, and macOS) with Cede host-budget admission, host-observed receipts, and optional zero-ingress GitHub Actions Scale Set CI.
+Agent-native, multi-OS ephemeral VM platform (Linux, Windows 11 Pro, and macOS) with optional Cede host-budget admission (first-class `Direct` fallback), host-observed receipts, and optional zero-ingress GitHub Actions Scale Set CI.
 
 ## Architecture: One Control Plane, Three Native OS Drivers
 
@@ -8,48 +8,51 @@ Gantry shares **one agent-native lease, policy, guest-RPC, and receipt control p
 
 | Guest Target | Native Driver | Storage & Clone | Guest Control & Display |
 |---|---|---|---|
-| **Linux** (headless CI & agent sandboxes) | **Cloud Hypervisor** (Linux KVM) | Raw ext4 on `btrfs` with mandatory `FICLONE` reflinks (`image_type: "Raw"`) | `virtio-vsock` guest agent; `none` (no NIC), `mediated` (`vsock` brokers), or `filtered` (`nftables`) |
-| **Windows 11 Pro & Desktop GUI** (on Linux KVM) | **QEMU `q35` + OVMF Secure Boot + `swtpm`** | Per-lease `qcow2` overlay + private `nvram.qcow2` + isolated `swtpm` | Session 0 service + Session 1 desktop helper (kills `schtasks`) + host QMP `screendump` |
-| **macOS 27 & Linux `arm64`** (Apple Silicon) | Signed Swift **`gantry-vz-helper`** (`Virtualization.framework`) | macOS 27 `DiskImageKit` stacked overlays + `VZMacGuestProvisioningOptions` | `LaunchDaemon` + `LaunchAgent` (ScreenCaptureKit) over `VZVirtioSocketDevice`, global 2-VM macOS cap |
+| **Linux** (headless CI & agent sandboxes) | **Cloud Hypervisor** (Linux KVM) | Raw ext4 on `btrfs` with mandatory `FICLONE` reflinks (`image_type: "Raw"`) | `virtio-vsock` guest agent; `none` (no NIC), `mediated` (`vsock` brokers), or `filtered` (`nftables`); optional PID-1 `<1 s` template in M2 |
+| **Windows 11 Pro & Desktop GUI** (on Linux KVM) | **QEMU `q35` + OVMF Secure Boot + `swtpm`** | Per-lease `qcow2` overlay + private `nvram.qcow2` + isolated `swtpm` | Session 0 service + Session 1 standard-user desktop helper (kills `schtasks`) + host QMP `screendump` |
+| **macOS 27 & Linux `arm64`** (Apple Silicon, M2) | Signed Swift **`gantry-vz-helper`** (`Virtualization.framework`) | macOS 27 `DiskImageKit` stacked overlays + `VZMacGuestProvisioningOptions` | `LaunchDaemon` + `LaunchAgent` (ScreenCaptureKit) over `VZVirtioSocketDevice`, global 2-VM macOS cap |
 
 ## Portfolio Boundaries
 
-- **Cede** owns whole-host memory/PSI admission, cgroup v2 enforcement, and freeze protection across sessions, builds, and VMs. Gantry launches foreground VMM processes inside Cede scopes rather than inventing a competing host scheduler.
-- **Open Agent Platform (OAP)** owns agent sessions, host credential proxies (`SecretBackstop`), host-extracted diffs, Orbs, and publishing. Gantry plugs into OAP via persistent framed `oap.runner.v2` (Unix socket).
+- **Cede (optional)** owns whole-host memory/PSI admission, cgroup v2 enforcement, and freeze protection across sessions, builds, and VMs. Gantry launches foreground VMM processes inside Cede scopes when installed and enabled, and keeps `AdmissionWrapper::Direct` (`FallbackHost`) first-class with zero hard dependency on Cede.
+- **Open Agent Platform (OAP)** owns agent sessions, host credential proxies (`SecretBackstop`), host-extracted diffs, Orbs, and publishing. Future Orb/VM coupling between OAP and Gantry remains explicitly open and undecided until OAP reaches Orbs.
 - **Gantry** owns disposable multi-OS VM lifecycles, owner-scoped leases/TTL/reconciliation, guest execution/GUI/screenshots, strict egress boundaries, host-observed receipts (`gantry.receipt/v1`), and optional GitHub Actions CI dispatch.
 
-## Current Status (M0 / Early M1)
+## Current Status (Milestone 1 Complete & Verified)
 
-Implemented and tested locally:
-- **`gantry-vm`** — Multi-OS `VmBackend` trait (`BootSpec`, `NetworkSpec::None|Mediated|Filtered`, `DisplaySpec`, `ClonePolicy::ReflinkOnly`), Cloud Hypervisor v54+ driver (`image_type: "Raw"`, real Unix-socket `vm.create`/`vm.boot`/`vm.shutdown` lifecycle, optional Cede scope wrapping), QEMU `q35`+OVMF+`swtpm` desktop VM driver with live QMP `screendump`, IPv4-only/IPv6-dropped filtered `nftables` ruleset generator, durable JSON lease ledger (`gantry.receipt/v1`), and multi-OS host readiness probe.
-- **`gantry-policy`** — Validated `gantry.toml` (`AdmissionMode::Cede` default), fail-closed `TrustTier::UnprivilegedPeer` default-deny allowlist guard, and committed-memory-aware fallback capacity evaluator.
-- **`gantry-scaleset`** — Async GitHub Actions Scale Set client (`AcquireJobs` with message-queue session bearer token, session PATCH refresh, JIT runner reference tracking, URL-scrubbed transport errors). Live GitHub CI scale-set dispatch is gated to Milestone 4.
-- **`gantry` CLI** — `gantry doctor`, `gantry init`, `gantry config check`, `gantry firewall preview`, `gantry lease ...`, and `gantry probe-scaleset`.
+Implemented across all 7 workspace crates and verified live on `ws` (Live Proofs 1–4):
+- **`gantry-guest-protocol`** — Framed RPC over `virtio-vsock` (Linux) and `virtio-serial` / signed `viosock` (Windows).
+- **`gantry-guest-agent`** — Static Linux `musl` guest agent and split Windows Session 0 service + Session 1 standard-user desktop helper (visible GUI launch, DXGI capture, explicit desktop states).
+- **`gantry-vm`** — Multi-OS `VmBackend` trait (`BootSpec`, `NetworkSpec::None|Mediated|Filtered`, `DisplaySpec`, `ClonePolicy::ReflinkOnly`), Cloud Hypervisor v54+ driver (`image_type: "Raw"`, bounded boot timeouts, `pidfd` + Cede-safe teardown), QEMU `q35`+OVMF+`swtpm` driver (`pcie-root-port` + live QMP `screendump`), confined workspace export/diff, strict IPv6-dropped `nftables` ruleset generator, and durable JSON lease ledger (`gantry.receipt/v1`).
+- **`gantry-daemon` (`gantryd`)** — Owner-scoped lease lifecycle, idle/hard TTL reaping, crash reconciliation, optional Cede pause-aware deadlines, and first-class `Direct` fallback.
+- **`gantry-policy`** — Validated `gantry.toml` (`AdmissionMode::Cede` default, `FallbackHost` first-class), fail-closed `TrustTier::UnprivilegedPeer` default-deny allowlist guard, and committed-memory-aware fallback capacity evaluator.
+- **`gantry-scaleset`** — Async GitHub Actions Scale Set client (`AcquireJobs` with session queue bearer token, session PATCH refresh, JIT runner reference tracking, URL-scrubbed transport errors). Live CI dispatch is gated to Milestone 4.
+- **`gantry-cli` (`gantry`)** — `run`, `create`, `inspect`, `sync`, `exec`, `gui-launch`, `screenshot`, `diff`, `destroy`, `daemon`, `vm` (`dotfiles/scripts/vm` cut over with zero `virsh`/`sudo`), plus `doctor`, `init`, `config check`, `firewall preview`, `lease`, and `probe-scaleset`.
 
-Not yet implemented (tracked in roadmap):
-- In-guest Linux/Windows/macOS `gantry-guest-agent` binaries (Session 0 + Session 1 Windows desktop helper).
-- Signed Swift `gantry-vz-helper` for macOS 27 Apple Silicon (Milestone 2).
-- `oap.runner.v2` Unix-socket bridge for OAP Orbs (Milestone 3).
-- End-to-end GitHub Actions CI listener, `gantry-net-helper`, optional Falcondev Cache v2, and public-only peer pilot (Milestone 4).
+Not yet implemented (tracked in roadmap & GitHub issues):
+- Post-M1 hardening pass ([gantry#18](https://github.com/mattpjohnston/gantry/issues/18), [gantry#19](https://github.com/mattpjohnston/gantry/issues/19)).
+- Signed Swift `gantry-vz-helper`, `docs/BACKENDS.md` parity matrix, optional PID-1 Linux template, and flow-control hardening (Milestone 2, [gantry#20](https://github.com/mattpjohnston/gantry/issues/20)).
+- Hardened `Mediated` secret/SSRF rules, open OAP coupling decision, `gantry daemon stdio`, unprivileged userspace egress evaluation, GitHub Actions CI listener, optional Cache v2, and public-only peer pilot (Milestones 3–4, [gantry#21](https://github.com/mattpjohnston/gantry/issues/21)).
 
 ## Documentation
 
 - [docs/PRODUCT.md](docs/PRODUCT.md): Core promise, non-goals, and evidence rules
 - [docs/VISION.md](docs/VISION.md): Product direction, design principles, and portfolio boundaries
-- [docs/ROADMAP.md](docs/ROADMAP.md): Sequenced milestones (M1 to M4), acceptance criteria, and exclusions
+- [docs/ROADMAP.md](docs/ROADMAP.md): Baseline (M1 complete), Post-M1 hardening, M2–M4 deliverables, and exclusions
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Multi-OS control plane and driver topology
 - [docs/DESIGN.md](docs/DESIGN.md): CLI, JSON, exit-code, screenshot, and receipt contract
-- [docs/SECURITY.md](docs/SECURITY.md): Threat model, isolation boundaries, and non-guarantees
+- [docs/SECURITY.md](docs/SECURITY.md): Shipped M1 threat model, planned hardening controls, and non-guarantees
 - [CONTRIBUTING.md](CONTRIBUTING.md): Local checks and contribution rules
 
 ## Roadmap
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for acceptance criteria and exclusions:
 
-1. **M1 — Multi-OS Lease Core + Linux & Windows 11 on Linux KVM:** Durable lease daemon, real Cloud Hypervisor Linux boots, real QEMU `q35`+`swtpm` Windows 11 boots under Cede scopes with Session 1 GUI helper + dual screenshots, replacing `scripts/vm` and `schtasks`.
-2. **M2 — Apple Silicon Driver:** Signed Swift `gantry-vz-helper` using `Virtualization.framework`, macOS 27 `DiskImageKit`, and global 2-VM macOS concurrency cap.
-3. **M3 — OAP Integration (`oap.runner.v2`):** Persistent streaming Unix-socket runner + `vsock`-to-UDS `ProxySocketPath` bridge for OAP Craft & Orbs.
-4. **M4 — GitHub Actions Scale Set CI:** Live protocol verification (Rust `gantry-scaleset` vs official Go `actions/scaleset` adapter), `gantry-net-helper`, optional local Cache v2, and strictly public/secret-free peer pilot.
+1. **M1 — Multi-OS Lease Core + Linux & Windows 11 on Linux KVM (complete):** Verified live across Cede and `Direct` Linux boots, Windows 11 Session 0/1 GUI + dual screenshots, 29-cycle crash/reconciliation stress, and `dotfiles/scripts/vm` cutover.
+2. **Post-M1 — Hardening & verification pass ([#18](https://github.com/mattpjohnston/gantry/issues/18), [#19](https://github.com/mattpjohnston/gantry/issues/19)):** Out-of-workspace `cargo-fuzz`, `deps-budget` + `tokio` trimming, `gantry template verify`, per-lease unwind containment, SSH/extraction confinement audit, interleaved `boot`/`exec`/`diff` + peak-RSS benchmarks, and normalized plan dump.
+3. **M2 — Apple Silicon Driver & Fast Headless Linux ([#20](https://github.com/mattpjohnston/gantry/issues/20)):** Signed Swift `gantry-vz-helper`, `DiskImageKit`, 2-VM macOS cap, `docs/BACKENDS.md` parity matrix + conformance tests, optional `<1 s` PID-1 Linux template, and guest-protocol flow-control hardening.
+4. **M3 — Mediated Egress Hardening & Agent Control-Plane Boundary ([#21](https://github.com/mattpjohnston/gantry/issues/21)):** `Authorization: Basic` substitution, opt-in query replacement, actionable unknown-secret `403`, IPv6-embedded IPv4 SSRF canonicalization, keeping OAP coupling open/undecided until OAP reaches Orbs.
+5. **M4 — Remote `stdio`, Cross-OS Filtered Egress & GitHub Actions CI ([#21](https://github.com/mattpjohnston/gantry/issues/21)):** `gantry daemon stdio`, userspace egress evaluation (`smoltcp` + synthetic DNS) vs. `CAP_NET_ADMIN` TAP+`nftables`, Rust vs. Go `actions/scaleset` live spike, trust-tier-separated scale sets, optional Cache v2, and public-only peer pilot.
 
 ## Verification
 
