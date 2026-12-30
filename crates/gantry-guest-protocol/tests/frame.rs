@@ -74,6 +74,13 @@ async fn credit_waits_and_rejects_underflow_overflow_and_zero() -> Result {
     assert!(window.update(1).is_err());
     assert!(window.update(0).is_err());
     assert_eq!(window.available().await?, u32::MAX);
+    window.close();
+    assert!(matches!(window.update(1), Err(ProtocolError::StreamClosed)));
+    assert!(matches!(
+        window.try_consume(1),
+        Err(ProtocolError::StreamClosed)
+    ));
+    assert!(matches!(window.update(0), Err(ProtocolError::Credit)));
     Ok(())
 }
 

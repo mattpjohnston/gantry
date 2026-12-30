@@ -168,7 +168,9 @@ pub(crate) enum LeaseAction {
 #[derive(Debug, Serialize)]
 struct DoctorReport {
     readiness: gantry_vm::HostReadiness,
-    committed_memory_mib: u64,
+    committed_memory_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    committed_memory_error: Option<String>,
     pressure: Option<gantry_policy::HostPressureSample>,
     fallback_capacity: Option<gantry_policy::CapacityDecision>,
 }
@@ -211,32 +213,45 @@ fn classify(err: anyhow::Error) -> DaemonError {
         .unwrap_or_else(|err| DaemonError::new(GantryExitCode::InfraFailed, format!("{err:#}")))
 }
 
+fn read_committed_memory_mib(data_dir: &Path) -> std::result::Result<u64, String> {
+    let leases_dir = data_dir.join("leases");
+    match fs::symlink_metadata(&leases_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(format!("cannot inspect {}: {err}", leases_dir.display())),
+        Ok(_) => LeaseStore::open_read_only(data_dir)
+            .total_committed_memory_mib()
+            .map_err(|err| err.to_string()),
+    }
+}
+
 fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
     let readiness = probe_host_readiness(data_dir);
     // Keep `doctor` read-only on fresh paths so it never creates state directories as a side effect.
-    let committed_memory_mib = if data_dir.join("leases").is_dir() {
-        LeaseStore::open_read_only(data_dir)
-            .total_committed_memory_mib()
-            .unwrap_or(0)
-    } else {
-        0
+    let (committed_memory_mib, committed_memory_error) = match read_committed_memory_mib(data_dir) {
+        Ok(mib) => (Some(mib), None),
+        Err(err) => (None, Some(err)),
     };
     let pressure = sample_linux_pressure();
-    let fallback_capacity = pressure.as_ref().map(|sample| {
-        evaluate_capacity(
-            &PolitenessConfig::default(),
-            sample,
-            false,
-            2,
-            4096,
-            committed_memory_mib,
-        )
-    });
+    let fallback_capacity =
+        pressure
+            .as_ref()
+            .zip(committed_memory_mib)
+            .map(|(sample, committed)| {
+                evaluate_capacity(
+                    &PolitenessConfig::default(),
+                    sample,
+                    false,
+                    2,
+                    4096,
+                    committed,
+                )
+            });
 
     if json {
         let report = DoctorReport {
             readiness,
             committed_memory_mib,
+            committed_memory_error,
             pressure,
             fallback_capacity,
         };
@@ -257,27 +272,43 @@ fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
         let badge = if check.ok { "OK  " } else { "MISS" };
         writeln!(text, "  [{badge}] {:<18} {}", check.name, check.detail)?;
     }
+    if let Some(err) = &committed_memory_error {
+        writeln!(text, "  [WARN] {:<18} {}", "lease-ledger", err)?;
+    }
 
-    if let (Some(sample), Some(decision)) = (pressure, fallback_capacity) {
-        writeln!(
-            text,
-            "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB committed={} MiB -> {} fallback slot(s) ({})",
-            sample.cpu.some_avg10,
-            sample.io.some_avg10,
-            sample.memory.some_avg10,
-            sample.available_memory_mib,
-            committed_memory_mib,
-            decision.target_slots,
-            decision
-                .hold_reason
-                .map_or("admitted", |reason| match reason {
-                    gantry_policy::HoldReason::Paused => "hold: paused",
-                    gantry_policy::HoldReason::CpuPressure => "hold: cpu_pressure",
-                    gantry_policy::HoldReason::IoPressure => "hold: io_pressure",
-                    gantry_policy::HoldReason::MemoryPressure => "hold: memory_pressure",
-                    gantry_policy::HoldReason::LowMemoryHeadroom => "hold: low_memory_headroom",
-                })
-        )?;
+    match (pressure, committed_memory_mib, fallback_capacity) {
+        (Some(sample), Some(committed), Some(decision)) => {
+            writeln!(
+                text,
+                "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB committed={} MiB -> {} fallback slot(s) ({})",
+                sample.cpu.some_avg10,
+                sample.io.some_avg10,
+                sample.memory.some_avg10,
+                sample.available_memory_mib,
+                committed,
+                decision.target_slots,
+                decision
+                    .hold_reason
+                    .map_or("admitted", |reason| match reason {
+                        gantry_policy::HoldReason::Paused => "hold: paused",
+                        gantry_policy::HoldReason::CpuPressure => "hold: cpu_pressure",
+                        gantry_policy::HoldReason::IoPressure => "hold: io_pressure",
+                        gantry_policy::HoldReason::MemoryPressure => "hold: memory_pressure",
+                        gantry_policy::HoldReason::LowMemoryHeadroom => "hold: low_memory_headroom",
+                    })
+            )?;
+        }
+        (Some(sample), None, _) => {
+            writeln!(
+                text,
+                "  [INFO] live pressure      cpu={:.1}% io={:.1}% mem={:.1}% avail={} MiB committed=unknown (fallback slots unavailable: lease ledger unreadable)",
+                sample.cpu.some_avg10,
+                sample.io.some_avg10,
+                sample.memory.some_avg10,
+                sample.available_memory_mib,
+            )?;
+        }
+        _ => {}
     }
 
     Ok(print(&text)?)

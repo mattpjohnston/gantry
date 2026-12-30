@@ -48,6 +48,23 @@ struct Connection {
     failure: OnceLock<ProtocolError>,
     // Set by `close`. Shared with the driver, which can outlive the last client.
     closed: Arc<AtomicBool>,
+    // Set before dropping `Pending` so reentrant or concurrent stream ops fail immediately
+    // even while `calls` drops ahead of `routes`.
+    disconnected: AtomicBool,
+}
+
+impl Connection {
+    fn clear_pending(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        // Drop `Pending` outside the mutex: dropping calls and routes wakes waiters inline.
+        let dropped = {
+            let Ok(mut guard) = self.pending.lock() else {
+                return;
+            };
+            guard.take()
+        };
+        drop(dropped);
+    }
 }
 
 #[derive(Debug)]
@@ -97,10 +114,20 @@ struct Stream {
 impl Stream {
     /// Why the send window closed: this stream ended, or the connection did.
     fn failure(&self) -> ProtocolError {
+        if self.client.0.disconnected.load(Ordering::Acquire) {
+            return self.client.failure();
+        }
         match self.client.pending() {
             Ok(pending) if pending.is_some() => ProtocolError::StreamClosed,
             _ => self.client.failure(),
         }
+    }
+
+    fn ensure_connected(&self) -> Result<()> {
+        if self.client.0.disconnected.load(Ordering::Acquire) {
+            return Err(self.client.failure());
+        }
+        Ok(())
     }
 
     fn eof(&self) -> Frame {
@@ -118,19 +145,27 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.client.pending()
+        let dropped = if let Ok(mut guard) = self.client.pending()
             && let Some(pending) = guard.as_mut()
             && pending
                 .routes
                 .get(&self.id)
                 .is_some_and(|r| r.request == self.request)
         {
-            pending.routes.remove(&self.id);
-            if let Err(error) = self.client.enqueue_cancel(pending, self.id) {
+            let route = pending.routes.remove(&self.id);
+            let taken = if let Err(error) = self.client.enqueue_cancel(pending, self.id) {
                 let _ = self.client.0.failure.set(error);
-                *guard = None;
-            }
-        }
+                self.client.0.disconnected.store(true, Ordering::Release);
+                guard.take()
+            } else {
+                None
+            };
+            Some((route, taken))
+        } else {
+            None
+        };
+        // Drop `Route` and `Pending` outside the mutex: both wake waiters inline.
+        drop(dropped);
     }
 }
 
@@ -149,6 +184,7 @@ impl StreamInput {
             return Err(ProtocolError::StreamClosed);
         }
         let kind = self.kind.ok_or(Invalid)?;
+        self.stream.ensure_connected()?;
         if self.stream.send.is_closed() {
             return Err(self.stream.failure());
         }
@@ -161,11 +197,13 @@ impl StreamInput {
             .available()
             .await
             .map_err(|_| self.stream.failure())?;
+        self.stream.ensure_connected()?;
         let count = bytes
             .len()
             .min(available as usize)
             .min(crate::MAX_FRAME_BYTES);
         let slot = self.stream.reserve().await?;
+        self.stream.ensure_connected()?;
         // Only this half consumes credit. It can shrink here only on close.
         self.stream
             .send
@@ -178,7 +216,10 @@ impl StreamInput {
     /// Sends EOF. Closing again does nothing.
     pub async fn close(&mut self) -> Result<()> {
         if !self.closed {
-            self.stream.reserve().await?.send(self.stream.eof());
+            self.stream.ensure_connected()?;
+            let slot = self.stream.reserve().await?;
+            self.stream.ensure_connected()?;
+            slot.send(self.stream.eof());
             self.closed = true;
         }
         Ok(())
@@ -287,6 +328,7 @@ impl GuestClient {
             })),
             failure: OnceLock::new(),
             closed: Arc::clone(&closed),
+            disconnected: AtomicBool::new(false),
         }));
         let weak = Arc::downgrade(&client.0);
         tokio::spawn(async move {
@@ -326,9 +368,7 @@ impl GuestClient {
                             if let Err(error) = result {
                                 let _ = client.failure.set(error);
                             }
-                            if let Ok(mut pending) = client.pending.lock() {
-                                *pending = None;
-                            }
+                            client.clear_pending();
                         }
                         // Only queued cancels remain eligible after pending drops.
                         if !closed.load(Ordering::Acquire) {
@@ -342,13 +382,14 @@ impl GuestClient {
             if let Some(client) = weak.upgrade() {
                 if let Err(error) = result {
                     let _ = client.failure.set(error);
+                    // Mark disconnected before closing the queue so stream sends fail at once
+                    // while the reader drains any in-flight reply.
+                    client.disconnected.store(true, Ordering::Release);
                     // A peer can close its input while the final reply is in flight.
                     queue.close();
                     let _ = timeout(DRAIN_TIMEOUT, read).await;
                 }
-                if let Ok(mut pending) = client.pending.lock() {
-                    *pending = None;
-                }
+                client.clear_pending();
             }
         });
         client
@@ -358,9 +399,7 @@ impl GuestClient {
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         let _ = self.0.failure.set(Disconnected);
-        if let Ok(mut guard) = self.0.pending.lock() {
-            *guard = None;
-        }
+        self.0.clear_pending();
     }
 
     async fn reserve(&self) -> Result<mpsc::Permit<'_, Frame>> {
@@ -433,7 +472,13 @@ impl GuestClient {
             match frame.kind {
                 FrameKind::WindowUpdate => {
                     let increment = frame.payload.try_into().map_err(|_| Invalid)?;
-                    return route.send.update(u32::from_be_bytes(increment));
+                    let send = route.send.clone();
+                    // `send.update` wakes blocked producers inline, which may re-enter `pending()`.
+                    drop(guard);
+                    return match send.update(u32::from_be_bytes(increment)) {
+                        Ok(()) | Err(ProtocolError::StreamClosed) => Ok(()),
+                        Err(error) => Err(error),
+                    };
                 }
                 FrameKind::StreamClose if route.accepts_close && frame.payload.is_empty() => {
                     if let Some(route) = routes.remove(&id) {
@@ -447,7 +492,10 @@ impl GuestClient {
                     || (kind == FrameKind::ExecStderr && route.kind == FrameKind::ExecStdout) =>
                 {
                     route.receive.try_consume(frame.payload_len()?)?;
-                    let _ = route.events.try_send(StreamEvent::Data(frame));
+                    let events = route.events.clone();
+                    // `try_send` wakes the output receiver inline, which may re-enter `pending()`.
+                    drop(guard);
+                    let _ = events.try_send(StreamEvent::Data(frame));
                 }
                 _ => return Err(Invalid),
             }

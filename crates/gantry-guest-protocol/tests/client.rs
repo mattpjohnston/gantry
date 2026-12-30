@@ -6,18 +6,20 @@ use gantry_guest_protocol::{
 use std::{
     collections::BTreeMap,
     error::Error,
-    pin::pin,
+    io,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    task::{Context, Wake, Waker},
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     runtime::Handle,
+    sync::oneshot,
     time::timeout,
 };
 
@@ -1025,5 +1027,515 @@ async fn full_cancel_queue_fails_pending_call() -> Result {
     })
     .await?;
     assert!(matches!(result, Err(ProtocolError::Invalid)));
+    Ok(())
+}
+
+struct ReentryProbe {
+    completed: Arc<AtomicBool>,
+    done: oneshot::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReentryProbe {
+    async fn finish(mut self) -> Result {
+        // Leave headroom over the probe's own synchronous `LIMIT` so a lock-held regression
+        // surfaces the assertion below instead of a generic timeout error.
+        timeout(LIMIT + Duration::from_secs(1), &mut self.done).await??;
+        assert!(
+            self.completed.load(Ordering::Acquire),
+            "reentrant probe timed out waiting for pending lock"
+        );
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+        Ok(())
+    }
+}
+
+struct ReentrantWaker {
+    start: Mutex<Option<mpsc::Sender<()>>>,
+    finished: Mutex<mpsc::Receiver<()>>,
+    completed: Arc<AtomicBool>,
+    done: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Wake for ReentrantWaker {
+    fn wake(self: Arc<Self>) {
+        // Run the reentrant call on a helper thread with a synchronous deadline so a lock-held
+        // wake regression fails loudly instead of deadlocking the Tokio test thread forever.
+        let start = self.start.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(start) = start {
+            let _ = start.send(());
+            if let Ok(finished) = self.finished.lock()
+                && finished.recv_timeout(LIMIT).is_ok()
+            {
+                self.completed.store(true, Ordering::Release);
+            }
+            if let Ok(mut done) = self.done.lock()
+                && let Some(tx) = done.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+fn reentrant_waker(action: impl FnOnce() + Send + 'static) -> (Waker, ReentryProbe) {
+    let (start_tx, start_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let completed = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn(move || {
+        if start_rx.recv_timeout(LIMIT).is_ok() {
+            action();
+            let _ = finished_tx.send(());
+        }
+    });
+    let waker = Waker::from(Arc::new(ReentrantWaker {
+        start: Mutex::new(Some(start_tx)),
+        finished: Mutex::new(finished_rx),
+        completed: Arc::clone(&completed),
+        done: Mutex::new(Some(done_tx)),
+    }));
+    (
+        waker,
+        ReentryProbe {
+            completed,
+            done: done_rx,
+            thread: Some(thread),
+        },
+    )
+}
+
+async fn open_on(
+    client: &GuestClient,
+    peer: &mut DuplexStream,
+    stream_id: u32,
+    initial_window: u32,
+) -> Result<ExecHandle> {
+    let start = Response::ExecStarted {
+        stream_id,
+        initial_window,
+    };
+    let server = async {
+        let id = request(peer).await?.id;
+        reply(peer, id, start).await?;
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(server, client.call(exec_start(), LIMIT))
+    })
+    .await?;
+    done?;
+    Ok(result?.stream.ok_or("missing stream")?)
+}
+
+struct FailWriteIo {
+    failed: Arc<AtomicBool>,
+    read_waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl AsyncRead for FailWriteIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.failed.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        if let Ok(mut slot) = self.read_waker.lock() {
+            *slot = Some(cx.waker().clone());
+        }
+        if self.failed.load(Ordering::Acquire) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl AsyncWrite for FailWriteIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.failed.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.read_waker.lock()
+            && let Some(waker) = slot.take()
+        {
+            waker.wake();
+        }
+        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn close_wakes_call_recv_and_send_without_holding_pending_lock() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let ExecHandle {
+        mut input,
+        mut output,
+    } = open_on(&client, &mut peer, 5, 0).await?;
+
+    let mut ping = pin!(client.call(Request::Ping, LIMIT));
+    let mut recv = pin!(output.recv());
+    let mut send = pin!(input.send(b"x"));
+
+    let (call_waker, call_done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+    let (recv_waker, recv_done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+    let (send_waker, send_done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+
+    assert!(
+        ping.as_mut()
+            .poll(&mut Context::from_waker(&call_waker))
+            .is_pending()
+    );
+    assert!(
+        recv.as_mut()
+            .poll(&mut Context::from_waker(&recv_waker))
+            .is_pending()
+    );
+    assert!(
+        send.as_mut()
+            .poll(&mut Context::from_waker(&send_waker))
+            .is_pending()
+    );
+
+    client.close();
+
+    call_done.finish().await?;
+    recv_done.finish().await?;
+    send_done.finish().await?;
+    assert!(matches!(
+        timeout(LIMIT, ping).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    assert!(matches!(
+        timeout(LIMIT, recv).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    assert!(matches!(
+        timeout(LIMIT, send).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_after_nested_close_returns_disconnected() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let ExecHandle { mut input, .. } = open_on(&client, &mut peer, 5, 1).await?;
+    let mut ping = pin!(client.call(Request::Ping, LIMIT));
+    let (send_result_tx, send_result_rx) = oneshot::channel();
+    let runtime = Handle::current();
+    let (waker, done) = reentrant_waker({
+        let c = client.clone();
+        move || {
+            c.close();
+            let result = runtime.block_on(input.send(b"x"));
+            let _ = send_result_tx.send(result);
+        }
+    });
+    assert!(
+        ping.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    client.close();
+
+    done.finish().await?;
+    let nested_send = timeout(LIMIT, send_result_rx).await??;
+    assert!(
+        matches!(nested_send, Err(ProtocolError::Disconnected)),
+        "expected Disconnected after nested close, got {nested_send:?}"
+    );
+    assert!(matches!(
+        timeout(LIMIT, ping).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_eof_wakes_recv_and_send_without_holding_pending_lock() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let ExecHandle {
+        mut input,
+        mut output,
+    } = open_on(&client, &mut peer, 5, 0).await?;
+
+    let mut recv = pin!(output.recv());
+    let mut send = pin!(input.send(b"x"));
+
+    let (recv_waker, recv_done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+    let (send_waker, send_done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+
+    assert!(
+        recv.as_mut()
+            .poll(&mut Context::from_waker(&recv_waker))
+            .is_pending()
+    );
+    assert!(
+        send.as_mut()
+            .poll(&mut Context::from_waker(&send_waker))
+            .is_pending()
+    );
+
+    drop(peer);
+
+    recv_done.finish().await?;
+    send_done.finish().await?;
+    assert!(matches!(
+        timeout(LIMIT, recv).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    assert!(matches!(
+        timeout(LIMIT, send).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_error_wakes_call_without_holding_pending_lock() -> Result {
+    let io = FailWriteIo {
+        failed: Arc::new(AtomicBool::new(false)),
+        read_waker: Arc::new(Mutex::new(None)),
+    };
+    let client = GuestClient::new(io);
+    let mut ping = pin!(client.call(Request::Ping, LIMIT));
+    let (waker, done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+    assert!(
+        ping.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    done.finish().await?;
+    assert!(matches!(
+        timeout(LIMIT, ping).await?,
+        Err(ProtocolError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_update_wakes_send_without_holding_pending_lock() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let ExecHandle { mut input, .. } = open_on(&client, &mut peer, 5, 0).await?;
+    let sibling = open_on(&client, &mut peer, 6, 1).await?;
+
+    let mut send = pin!(input.send(b"hi"));
+    let (waker, done) = reentrant_waker(move || drop(sibling));
+    assert!(
+        send.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    write_frame(&mut peer, &Frame::window_update(5, 2)).await?;
+    done.finish().await?;
+    assert_eq!(timeout(LIMIT, send).await??, 2);
+
+    let mut saw_data = false;
+    let mut saw_cancel = false;
+    for _ in 0..2 {
+        let frame = timeout(LIMIT, read_frame(&mut peer)).await??;
+        match frame.kind {
+            FrameKind::ExecStdin => {
+                assert_eq!(frame.stream_id, 5);
+                assert_eq!(frame.payload, b"hi");
+                saw_data = true;
+            }
+            FrameKind::Control => {
+                let rpc: RpcRequest = serde_json::from_slice(&frame.payload)?;
+                assert_eq!(rpc.body, Request::ExecCancel { stream_id: 6 });
+                saw_cancel = true;
+            }
+            other => return Err(format!("unexpected frame kind: {other:?}").into()),
+        }
+    }
+    assert!(saw_data && saw_cancel);
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_delivery_wakes_recv_without_holding_pending_lock() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let ExecHandle {
+        input: _input,
+        mut output,
+    } = open_on(&client, &mut peer, 5, 1).await?;
+    let sibling = open_on(&client, &mut peer, 6, 1).await?;
+
+    let mut recv = pin!(output.recv());
+    let (waker, done) = reentrant_waker(move || drop(sibling));
+    assert!(
+        recv.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    let data = Frame::new(FrameKind::ExecStdout, 5, b"hello".to_vec());
+    write_frame(&mut peer, &data).await?;
+    done.finish().await?;
+    match timeout(LIMIT, recv).await?? {
+        StreamEvent::Data(frame) => {
+            assert_eq!(frame.stream_id, 5);
+            assert_eq!(frame.payload, b"hello");
+        }
+        other => return Err(format!("unexpected event: {other:?}").into()),
+    }
+    let cancel = timeout(LIMIT, request(&mut peer)).await??;
+    assert_eq!(cancel.body, Request::ExecCancel { stream_id: 6 });
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_drop_cancel_overflow_wakes_call_without_holding_pending_lock() -> Result {
+    let (client, mut peer) = burst_of_cancels().await?;
+    // Each request and each of the 76 cancels so far took one RPC ID.
+    let first = u64::from(2 * (OPEN + ABANDONED) + 1);
+    let mut open_call = pin!(client.call(exec_start(), LIMIT));
+    let noop = Waker::noop();
+    assert!(
+        open_call
+            .as_mut()
+            .poll(&mut Context::from_waker(noop))
+            .is_pending()
+    );
+    timeout(LIMIT, late_start(&mut peer, first)).await??;
+    let extra = timeout(LIMIT, open_call)
+        .await??
+        .stream
+        .ok_or("missing stream")?;
+
+    for _ in 0..5 {
+        tokio::select! {
+            biased;
+            _ = client.call(exec_start(), LIMIT) => return Err("start completed without reply".into()),
+            () = std::future::ready(()) => {}
+        }
+    }
+    for id in first + 1..first + 6 {
+        timeout(LIMIT, late_start(&mut peer, id)).await??;
+    }
+    settle(&mut peer).await?;
+
+    let mut ping = pin!(client.call(Request::Ping, LIMIT));
+    let (waker, done) = reentrant_waker({
+        let c = client.clone();
+        move || c.close()
+    });
+    assert!(
+        ping.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    drop(extra);
+    done.finish().await?;
+    assert!(matches!(
+        timeout(LIMIT, ping).await?,
+        Err(ProtocolError::Invalid)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_error_rejects_stream_send_during_read_drain() -> Result {
+    let (read, mut to_host) = duplex(1024);
+    let (write, mut from_host) = duplex(1024);
+    let client = GuestClient::new(tokio::io::join(read, write));
+    let open_server = async {
+        let id = request(&mut from_host).await?.id;
+        reply(
+            &mut to_host,
+            id,
+            Response::ExecStarted {
+                stream_id: 5,
+                initial_window: 0,
+            },
+        )
+        .await
+    };
+    let (opened, call_res) = timeout(LIMIT, async {
+        tokio::join!(open_server, client.call(exec_start(), LIMIT))
+    })
+    .await?;
+    opened?;
+    let ExecHandle {
+        mut input,
+        output: _output,
+    } = call_res?.stream.ok_or("missing stream")?;
+
+    let server = async {
+        let id = request(&mut from_host).await?.id;
+        drop(from_host);
+        // Force a broken pipe on a concurrent RPC before delivering the first reply.
+        let other = client.call(Request::Ping, Duration::from_millis(10)).await;
+        assert!(matches!(
+            other,
+            Err(ProtocolError::Timeout | ProtocolError::Io(_))
+        ));
+        assert!(matches!(
+            client.call(Request::Ping, LIMIT).await,
+            Err(ProtocolError::Io(_))
+        ));
+        let noop = Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        assert!(matches!(
+            pin!(input.send(b"")).poll(&mut cx),
+            Poll::Ready(Err(ProtocolError::Io(_)))
+        ));
+        assert!(matches!(
+            pin!(input.send(b"x")).poll(&mut cx),
+            Poll::Ready(Err(ProtocolError::Io(_)))
+        ));
+        reply(&mut to_host, id, Response::ShutdownReply { accepted: true }).await
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(
+            server,
+            client.call(Request::ShutdownRequest { force: false }, LIMIT)
+        )
+    })
+    .await?;
+    done?;
+    assert_eq!(result?.body, Response::ShutdownReply { accepted: true });
     Ok(())
 }
