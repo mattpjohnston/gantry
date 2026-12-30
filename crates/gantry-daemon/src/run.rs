@@ -78,6 +78,7 @@ impl LeaseManager {
         };
         let lease_id = held.lease.lease_id.clone();
         let slot = Arc::clone(&held.slot);
+        let owner = held.take_owner();
         let ran = spawn_contained({
             let manager = Arc::clone(self);
             let spec = spec.clone();
@@ -89,13 +90,16 @@ impl LeaseManager {
         })
         .await;
         let (mut held, evidence, outcome) = match ran {
-            Ok(tuple) => tuple,
+            Ok((mut held, evidence, outcome)) => {
+                held.set_owner(owner);
+                (held, evidence, outcome)
+            }
             Err(err) => {
                 eprintln!("gantryd: run task for lease {lease_id} panicked: {err}");
                 if created {
                     slot.stop.set();
                 }
-                let mut held = self.hold_slot(slot, &lease_id).await?;
+                let mut held = self.reacquire_after_panic(slot, owner, &lease_id).await?;
                 close_client(&mut held);
                 (
                     held,

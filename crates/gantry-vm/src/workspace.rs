@@ -540,9 +540,10 @@ fn text(bytes: &[u8]) -> Option<&str> {
 }
 
 /// Compare file contents and, when `options.compare_modes` is `true`, owner-executable
-/// mode bits (`100644` vs `100755`) in path order. Added and removed files use `/dev/null`.
-/// Mode changes emit Git extended headers before unified file headers. Report binary
-/// changes by name only. Ignore non-executable permission bits and empty directories.
+/// mode bits (`100644` vs `100755`) in path order. Emits Git-format diffs with `diff --git`
+/// and mode headers for every changed entry. Added and removed files use `/dev/null` on
+/// unified headers. Report binary changes by name only. Ignore non-executable permission
+/// bits and empty directories.
 pub fn compute_host_diff(
     baseline: &Path,
     exported: &Path,
@@ -580,22 +581,42 @@ pub fn compute_host_diff(
         if old_bytes == new_bytes && mode_changed.is_none() {
             continue;
         }
-        let label = |prefix: &str, exists: bool| {
-            if exists {
-                format!("{prefix}/{}", path.display())
-            } else {
-                "/dev/null".to_owned()
+        let display = path.display();
+        writeln!(out, "diff --git a/{display} b/{display}")?;
+        match (&old, &new) {
+            (None, Some((_, new_mode))) => {
+                let mode = if options.compare_modes {
+                    *new_mode
+                } else {
+                    0o100_644
+                };
+                writeln!(out, "new file mode {mode:06o}")?;
             }
-        };
-        let a = label("a", old.is_some());
-        let b = label("b", new.is_some());
-        if let Some((old_mode, new_mode)) = mode_changed {
-            writeln!(
-                out,
-                "diff --git {a} {b}\nold mode {old_mode:06o}\nnew mode {new_mode:06o}"
-            )?;
+            (Some((_, old_mode)), None) => {
+                let mode = if options.compare_modes {
+                    *old_mode
+                } else {
+                    0o100_644
+                };
+                writeln!(out, "deleted file mode {mode:06o}")?;
+            }
+            _ => {
+                if let Some((old_mode, new_mode)) = mode_changed {
+                    writeln!(out, "old mode {old_mode:06o}\nnew mode {new_mode:06o}")?;
+                }
+            }
         }
         if old_bytes != new_bytes {
+            let a = if old.is_some() {
+                format!("a/{display}")
+            } else {
+                "/dev/null".to_owned()
+            };
+            let b = if new.is_some() {
+                format!("b/{display}")
+            } else {
+                "/dev/null".to_owned()
+            };
             writeln!(out, "--- {a}\n+++ {b}")?;
             match (
                 old_bytes.map_or(Some(""), text),

@@ -255,6 +255,31 @@ fn honours_cancellation_and_limits_including_tar_padding() -> Result {
     Ok(())
 }
 
+fn git_apply_stat_summary(diff: &str) -> Result<String> {
+    // Run outside the repo root so `git apply` does not filter paths to `crates/gantry-vm/`.
+    let tmp = tempdir()?;
+    let mut child = std::process::Command::new("git")
+        .args(["apply", "--stat", "--summary"])
+        .current_dir(tmp.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CEILING_DIRECTORIES", tmp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        io::Write::write_all(&mut stdin, diff.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "git apply --stat --summary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
 #[test]
 fn unified_diff_has_sorted_labels_and_no_binary_data() -> Result {
     let old = tempdir()?;
@@ -272,29 +297,42 @@ fn unified_diff_has_sorted_labels_and_no_binary_data() -> Result {
     assert_eq!(
         diff,
         "\
+diff --git a/added b/added
+new file mode 100644
 --- /dev/null
 +++ b/added
 @@ -0,0 +1 @@
 +here
+diff --git a/binary b/binary
 --- a/binary
 +++ b/binary
 Binary files a/binary and b/binary differ
+diff --git a/edit b/edit
 --- a/edit
 +++ b/edit
 @@ -1 +1 @@
 -before
 +after
+diff --git a/empty b/empty
+new file mode 100644
 --- /dev/null
 +++ b/empty
+diff --git a/removed b/removed
+deleted file mode 100644
 --- a/removed
 +++ /dev/null
 @@ -1 +0,0 @@
 -gone
+diff --git a/return b/return
+new file mode 100644
 --- /dev/null
 +++ b/return
 Binary files /dev/null and b/return differ
 "
     );
+    let summary = git_apply_stat_summary(&diff)?;
+    assert!(summary.contains("delete mode 100644 removed"), "{summary}");
+    assert!(!summary.contains("dev/null"), "{summary}");
     Ok(())
 }
 
@@ -387,7 +425,7 @@ fn diff_timeout_bounds_large_line_diffs() -> Result {
     let diff = compute_host_diff(old.path(), new.path(), limits)?;
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(
-        diff.starts_with("--- a/big.txt\n+++ b/big.txt\n"),
+        diff.starts_with("diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n"),
         "{diff:.200}"
     );
     Ok(())
@@ -405,8 +443,10 @@ fn unified_diff_reports_executable_mode_changes_only() -> Result {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))
     };
 
-    write_with_mode(old.path(), "script.sh", b"#!/bin/sh\n", 0o644)?;
-    write_with_mode(new.path(), "script.sh", b"#!/bin/sh\n", 0o755)?;
+    write_with_mode(old.path(), "a.sh", b"#!/bin/sh\n", 0o644)?;
+    write_with_mode(new.path(), "a.sh", b"#!/bin/sh\n", 0o755)?;
+    write_with_mode(old.path(), "b.txt", b"old\n", 0o644)?;
+    write_with_mode(new.path(), "b.txt", b"new\n", 0o644)?;
     write_with_mode(old.path(), "bin", b"\0old", 0o644)?;
     write_with_mode(new.path(), "bin", b"\0old", 0o755)?;
     write_with_mode(old.path(), "both.sh", b"a\n", 0o644)?;
@@ -418,6 +458,15 @@ fn unified_diff_reports_executable_mode_changes_only() -> Result {
     assert_eq!(
         diff,
         "\
+diff --git a/a.sh b/a.sh
+old mode 100644
+new mode 100755
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-old
++new
 diff --git a/bin b/bin
 old mode 100644
 new mode 100755
@@ -429,27 +478,27 @@ new mode 100755
 @@ -1 +1 @@
 -a
 +b
-diff --git a/script.sh b/script.sh
-old mode 100644
-new mode 100755
 "
     );
 
-    // Verify the generated patch is valid according to `git apply --stat`.
-    let mut child = std::process::Command::new("git")
-        .args(["apply", "--stat"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        io::Write::write_all(&mut stdin, diff.as_bytes())?;
-    }
-    let output = child.wait_with_output()?;
+    // Verify `a.sh`'s mode-only change is not misattributed to the following content-only `b.txt`.
+    let summary = git_apply_stat_summary(&diff)?;
     assert!(
-        output.status.success(),
-        "git apply --stat failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        summary.contains("mode change 100644 => 100755 a.sh"),
+        "{summary}"
+    );
+    assert!(summary.contains("b.txt"), "{summary}");
+    assert!(
+        summary.contains("mode change 100644 => 100755 bin"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("mode change 100644 => 100755 both.sh"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("mode change 100644 => 100755 b.txt"),
+        "{summary}"
     );
 
     // When `compare_modes` is false (e.g., Windows guests), mode-only changes are omitted.
@@ -460,6 +509,13 @@ new mode 100755
     assert_eq!(
         compute_host_diff(old.path(), new.path(), no_modes)?,
         "\
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-old
++new
+diff --git a/both.sh b/both.sh
 --- a/both.sh
 +++ b/both.sh
 @@ -1 +1 @@

@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -710,6 +710,13 @@ struct FaultyBackend {
     panic_screenshot_for: Mutex<Option<String>>,
     panic_screenshot_except: Mutex<Option<String>>,
     panic_destroy_for: Mutex<Option<String>>,
+    panic_boot: AtomicBool,
+    gate_boot: AtomicBool,
+    entered_boot: Arc<tokio::sync::Notify>,
+    release_boot: Arc<tokio::sync::Notify>,
+    gate_screenshot: AtomicBool,
+    entered_screenshot: Arc<tokio::sync::Notify>,
+    release_screenshot: Arc<tokio::sync::Notify>,
 }
 
 impl FaultyBackend {
@@ -719,6 +726,13 @@ impl FaultyBackend {
             panic_screenshot_for: Mutex::new(None),
             panic_screenshot_except: Mutex::new(None),
             panic_destroy_for: Mutex::new(None),
+            panic_boot: AtomicBool::new(false),
+            gate_boot: AtomicBool::new(false),
+            entered_boot: Arc::new(tokio::sync::Notify::new()),
+            release_boot: Arc::new(tokio::sync::Notify::new()),
+            gate_screenshot: AtomicBool::new(false),
+            entered_screenshot: Arc::new(tokio::sync::Notify::new()),
+            release_screenshot: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -742,6 +756,13 @@ impl VmBackend for FaultyBackend {
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
+        if self.gate_boot.swap(false, Ordering::AcqRel) {
+            self.entered_boot.notify_one();
+            self.release_boot.notified().await;
+        }
+        if self.panic_boot.load(Ordering::Acquire) {
+            std::panic::resume_unwind(Box::new("injected boot panic"));
+        }
         self.inner.boot(handle, spec).await
     }
 
@@ -767,6 +788,10 @@ impl VmBackend for FaultyBackend {
                 .as_deref()
                 .is_some_and(|keep| handle.vm_id != keep);
         if should_panic {
+            if self.gate_screenshot.swap(false, Ordering::AcqRel) {
+                self.entered_screenshot.notify_one();
+                self.release_screenshot.notified().await;
+            }
             std::panic::resume_unwind(Box::new("injected screenshot panic"));
         }
         self.inner.screenshot(handle, output_path).await
@@ -1107,5 +1132,134 @@ async fn a_panicking_screenshot_inside_a_run_destroys_its_vm_and_saves_an_undete
         other => return Err(format!("unexpected response: {other:?}").into()),
     }
 
+    stop_containment_server(&client, server).await
+}
+
+#[tokio::test]
+async fn concurrent_waiter_during_panicking_execute_gets_exit_3_receipt() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(FaultyBackend::new(Arc::default()));
+    let guest = Arc::new(FakeGuest::default());
+    let (client, server, _) =
+        start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
+
+    *backend
+        .panic_screenshot_except
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some("none".to_owned());
+    backend.gate_screenshot.store(true, Ordering::Release);
+
+    let run_spec = spec(
+        json!([{"kind": "screenshot", "name": "boom", "source": "host"}]),
+        json!({"idempotency_key": "concurrent-exec-panic"}),
+    );
+    let run_req: DaemonRequest = serde_json::from_value(json!({"type": "run", "spec": run_spec}))?;
+    let first = {
+        let client = client.clone();
+        let run_req = run_req.clone();
+        tokio::spawn(async move { client.request(&run_req).await })
+    };
+    backend.entered_screenshot.notified().await;
+
+    let second = {
+        let client = client.clone();
+        let run_req = run_req.clone();
+        tokio::spawn(async move { client.request(&run_req).await })
+    };
+    // Let the second request reach `slot.owner.lock_owned().await` before releasing the panic.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    backend.release_screenshot.notify_one();
+
+    let first_err = first
+        .await?
+        .err()
+        .ok_or("first run should return undetermined")?;
+    let second_err = second
+        .await?
+        .err()
+        .ok_or("queued waiter should return undetermined, not 70")?;
+    let first_receipt = first_err
+        .receipt
+        .as_deref()
+        .ok_or("missing first receipt")?;
+    let second_receipt = second_err
+        .receipt
+        .as_deref()
+        .ok_or("missing second receipt")?;
+    assert_eq!(first_err.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(second_err.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(first_receipt.lease_id, second_receipt.lease_id);
+    assert!(first_receipt.host_observed.destroyed);
+    assert!(second_receipt.host_observed.destroyed);
+
+    let store = LeaseStore::open(tmp.path().join("state"))?;
+    let lease = store
+        .get(&first_receipt.lease_id)?
+        .ok_or("missing lease in store")?;
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    stop_containment_server(&client, server).await
+}
+
+#[tokio::test]
+async fn concurrent_waiter_during_panicking_start_gets_exit_3_receipt() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(FaultyBackend::new(Arc::default()));
+    let guest = Arc::new(FakeGuest::default());
+    let (client, server, _) =
+        start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
+
+    backend.panic_boot.store(true, Ordering::Release);
+    backend.gate_boot.store(true, Ordering::Release);
+
+    let run_spec = spec(
+        json!([sh("echo ok")]),
+        json!({"idempotency_key": "concurrent-start-panic"}),
+    );
+    let run_req: DaemonRequest = serde_json::from_value(json!({"type": "run", "spec": run_spec}))?;
+    let first = {
+        let client = client.clone();
+        let run_req = run_req.clone();
+        tokio::spawn(async move { client.request(&run_req).await })
+    };
+    backend.entered_boot.notified().await;
+
+    let second = {
+        let client = client.clone();
+        let run_req = run_req.clone();
+        tokio::spawn(async move { client.request(&run_req).await })
+    };
+    // Let the second request reach `slot.owner.lock_owned().await` before releasing the panic.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    backend.release_boot.notify_one();
+
+    let first_err = first
+        .await?
+        .err()
+        .ok_or("first run should return undetermined")?;
+    let second_err = second
+        .await?
+        .err()
+        .ok_or("queued waiter should return undetermined, not 70")?;
+    let first_receipt = first_err
+        .receipt
+        .as_deref()
+        .ok_or("missing first receipt")?;
+    let second_receipt = second_err
+        .receipt
+        .as_deref()
+        .ok_or("missing second receipt")?;
+    assert_eq!(first_err.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(second_err.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(first_receipt.lease_id, second_receipt.lease_id);
+    assert!(first_receipt.host_observed.destroyed);
+    assert!(second_receipt.host_observed.destroyed);
+
+    let store = LeaseStore::open(tmp.path().join("state"))?;
+    let lease = store
+        .get(&first_receipt.lease_id)?
+        .ok_or("missing lease in store")?;
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
     stop_containment_server(&client, server).await
 }
