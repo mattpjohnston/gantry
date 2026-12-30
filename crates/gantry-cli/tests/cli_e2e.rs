@@ -1000,3 +1000,234 @@ fn assert_template_verify_default_fallback() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn vm_ssh_config_emits_hardened_stanzas_and_validates_inputs() -> TestResult {
+    let both = Command::new(gantry_bin())
+        .args(["vm", "ssh-config"])
+        .output()?;
+    assert!(
+        both.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+    let text = String::from_utf8(both.stdout)?;
+    for name in ["linux-vm", "windows-vm"] {
+        assert!(text.contains(&format!("Host {name}\n")), "{text}");
+        assert!(
+            text.contains(&format!("    HostKeyAlias {name}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "    ProxyCommand gantry vm proxy {name} --port %p\n"
+            )),
+            "{text}"
+        );
+    }
+    for directive in [
+        "    Port 22\n",
+        "    ForwardAgent no\n",
+        "    ClearAllForwardings yes\n",
+        "    IdentitiesOnly yes\n",
+        "    IdentityAgent none\n",
+        "    ForwardX11 no\n",
+        "    PermitLocalCommand no\n",
+        "    Tunnel no\n",
+        "    StrictHostKeyChecking accept-new\n",
+        "    UserKnownHostsFile ~/.ssh/known_hosts.vms\n",
+    ] {
+        assert!(
+            text.contains(directive),
+            "missing {directive:?} in:\n{text}"
+        );
+    }
+
+    let only_win = Command::new(gantry_bin())
+        .args(["vm", "ssh-config", "windows"])
+        .output()?;
+    assert!(only_win.status.success());
+    let win_text = String::from_utf8(only_win.stdout)?;
+    assert!(win_text.contains("Host windows-vm\n") && !win_text.contains("Host linux-vm\n"));
+
+    let custom = Command::new(gantry_bin())
+        .args([
+            "vm",
+            "ssh-config",
+            "linux",
+            "--user",
+            "alice",
+            "--identity-file",
+            "/tmp/my keys/id_ed25519",
+            "--known-hosts",
+            "/tmp/my hosts/vms",
+            "--proxy-bin",
+            "/tmp/it's bin/gantry",
+            "--state-dir",
+            "/tmp/my state",
+            "--socket",
+            "/tmp/my sock/gantryd.sock",
+        ])
+        .output()?;
+    assert!(
+        custom.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&custom.stderr)
+    );
+    let custom_text = String::from_utf8(custom.stdout)?;
+    assert!(custom_text.contains("    User alice\n"), "{custom_text}");
+    assert!(
+        custom_text.contains("    IdentityFile \"/tmp/my keys/id_ed25519\"\n"),
+        "{custom_text}"
+    );
+    assert!(
+        custom_text.contains("    UserKnownHostsFile \"/tmp/my hosts/vms\"\n"),
+        "{custom_text}"
+    );
+    assert!(
+        custom_text.contains(
+            "    ProxyCommand '/tmp/it'\\''s bin/gantry' vm proxy linux-vm --port %p \
+             --state-dir='/tmp/my state' --socket='/tmp/my sock/gantryd.sock'\n"
+        ),
+        "{custom_text}"
+    );
+
+    assert_vm_ssh_config_invalid_and_broken_pipe()
+}
+
+fn assert_vm_ssh_config_invalid_and_broken_pipe() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    for args in [
+        &["vm", "ssh-config", "--user", "bad\nline"][..],
+        &["vm", "ssh-config", "--user", "bad user"][..],
+        &["vm", "ssh-config", "--user", "-leading"][..],
+        &["vm", "ssh-config", "--user", "pct%u"][..],
+        &["vm", "ssh-config", "--identity-file", "bad\"quote"][..],
+        &["vm", "ssh-config", "--identity-file", "bad%h"][..],
+        &["vm", "ssh-config", "--identity-file", "bad\npath"][..],
+        &["vm", "ssh-config", "--known-hosts", "bad%p"][..],
+        &["vm", "ssh-config", "--proxy-bin", "bad%p"][..],
+        &["vm", "ssh-config", "--proxy-bin=-dash"][..],
+        &["vm", "ssh-config", "--proxy-bin", "bad\nbin"][..],
+        &["vm", "ssh-config", "--state-dir", "bad%h"][..],
+        &["vm", "ssh-config", "--state-dir", "bad\nstate"][..],
+    ] {
+        let mut cmd_args = args.to_vec();
+        cmd_args.push("--json");
+        let err = failure(&cmd_args, tmp.path(), 2)?;
+        assert_eq!(err["outcome_kind"], "usage", "{args:?}: {err}");
+    }
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let broken = Command::new(gantry_bin())
+        .args(["vm", "ssh-config"])
+        .stdout(writer)
+        .output()?;
+    let broken_stderr = String::from_utf8(broken.stderr)?;
+    assert_eq!(broken.status.code(), Some(70), "{broken_stderr}");
+    assert!(broken_stderr.contains("Broken pipe"), "{broken_stderr}");
+    Ok(())
+}
+
+#[test]
+fn vm_ssh_config_is_enforced_by_real_openssh() -> TestResult {
+    let has_ssh = Command::new("ssh")
+        .arg("-V")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !has_ssh {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let known_hosts = tmp.path().join("known_hosts");
+    let generated = Command::new(gantry_bin())
+        .args([
+            "vm",
+            "ssh-config",
+            "--user",
+            "tester",
+            "--identity-file",
+            "/tmp/my keys/id_ed25519",
+            "--known-hosts",
+        ])
+        .arg(&known_hosts)
+        .args([
+            "--proxy-bin",
+            "/tmp/my bin/gantry",
+            "--state-dir",
+            "/tmp/my state",
+        ])
+        .output()?;
+    assert!(
+        generated.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let mut cfg = String::from_utf8(generated.stdout)?;
+    cfg.push_str(
+        "\nHost *\n\
+         \x20   ForwardAgent yes\n\
+         \x20   ForwardX11 yes\n\
+         \x20   LocalForward 8080 127.0.0.1:80\n\
+         \x20   RemoteForward 9090 127.0.0.1:90\n\
+         \x20   PermitLocalCommand yes\n\
+         \x20   Tunnel yes\n",
+    );
+    let cfg_path = tmp.path().join("ssh_config");
+    std::fs::write(&cfg_path, cfg)?;
+
+    for vm in ["linux-vm", "windows-vm"] {
+        let out = Command::new("ssh")
+            .args(["-G", "-F"])
+            .arg(&cfg_path)
+            .args(["-L", "7070:127.0.0.1:70", vm])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "vm={vm} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let resolved = String::from_utf8(out.stdout)?;
+        let lines: Vec<&str> = resolved.lines().collect();
+        for required in [
+            "forwardagent no",
+            "clearallforwardings yes",
+            "identitiesonly yes",
+            "identityagent none",
+            "forwardx11 no",
+            "permitlocalcommand no",
+            "stricthostkeychecking accept-new",
+            "user tester",
+        ] {
+            assert!(
+                lines.contains(&required),
+                "vm={vm} missing {required:?} in:\n{resolved}"
+            );
+        }
+        assert!(
+            lines.contains(&format!("hostkeyalias {vm}").as_str()),
+            "vm={vm} missing hostkeyalias:\n{resolved}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == "tunnel no" || *l == "tunnel false"),
+            "vm={vm} missing tunnel no/false:\n{resolved}"
+        );
+        let expected_proxy = format!(
+            "proxycommand '/tmp/my bin/gantry' vm proxy {vm} --port %p --state-dir='/tmp/my state'"
+        );
+        assert!(
+            lines.contains(&expected_proxy.as_str()),
+            "vm={vm} expected {expected_proxy:?} in:\n{resolved}"
+        );
+        for forbidden in ["localforward ", "remoteforward ", "dynamicforward "] {
+            assert!(
+                !lines.iter().any(|l| l.starts_with(forbidden)),
+                "vm={vm} kept forbidden {forbidden:?} in:\n{resolved}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -117,6 +117,79 @@ mkdir -p /etc/systemd/system/ssh.service.d
   done
 } > /etc/systemd/system/ssh.service.d/10-gantry-hostkeys.conf
 chmod 0644 /etc/systemd/system/ssh.service.d/10-gantry-hostkeys.conf
+# Defense-in-depth guest sshd policy: loopback-only and all forwarding disabled.
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/00-gantry-hardening.conf <<'SSHD'
+# Gantry defense-in-depth guest sshd policy (loopback-only, forwarding disabled).
+AddressFamily inet
+ListenAddress 127.0.0.1
+Port 22
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+DisableForwarding yes
+X11Forwarding no
+GatewayPorts no
+PermitTunnel no
+SSHD
+chmod 0644 /etc/ssh/sshd_config.d/00-gantry-hardening.conf
+[ -f /etc/ssh/sshd_config ] || { echo 'Missing /etc/ssh/sshd_config.' >&2; exit 1; }
+first_active=$(awk '/^[[:space:]]*($|#)/ { next } { print; exit }' /etc/ssh/sshd_config)
+if ! printf '%s\n' "$first_active" |
+  grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)'; then
+  tmp_sshd_cfg=$(mktemp /etc/ssh/sshd_config.XXXXXX)
+  {
+    printf 'Include /etc/ssh/sshd_config.d/*.conf\n\n'
+    cat /etc/ssh/sshd_config
+  } > "$tmp_sshd_cfg"
+  chmod 0644 "$tmp_sshd_cfg"
+  mv -f "$tmp_sshd_cfg" /etc/ssh/sshd_config
+fi
+for sock in ssh.socket sshd.socket; do
+  if [ -f "/usr/lib/systemd/system/$sock" ] || [ -f "/lib/systemd/system/$sock" ]; then
+    mkdir -p "/etc/systemd/system/${sock}.d"
+    cat > "/etc/systemd/system/${sock}.d/10-gantry-loopback.conf" <<'SOCKET'
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:22
+SOCKET
+    chmod 0644 "/etc/systemd/system/${sock}.d/10-gantry-loopback.conf"
+  fi
+done
+ssh_check_dir=$(mktemp -d)
+trap 'rm -rf -- "$ssh_check_dir"' EXIT
+ssh-keygen -q -t ed25519 -N '' -f "$ssh_check_dir/host_ed25519_key"
+sshd_effective=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 \
+  -o "HostKey=$ssh_check_dir/host_ed25519_key")
+rm -rf -- "$ssh_check_dir"
+trap - EXIT
+printf '%s\n' "$sshd_effective" | awk '
+  /^listenaddress / {
+    seen = 1
+    if ($2 != "127.0.0.1:22") {
+      bad = 1
+    }
+  }
+  END { exit (seen && !bad) ? 0 : 1 }
+' || {
+  echo 'Guest sshd_config failed loopback-only ListenAddress verification.' >&2
+  exit 1
+}
+for required_line in \
+  'addressfamily inet' \
+  'port 22' \
+  'allowtcpforwarding no' \
+  'allowagentforwarding no' \
+  'allowstreamlocalforwarding no' \
+  'disableforwarding yes' \
+  'x11forwarding no' \
+  'gatewayports no' \
+  'permittunnel no'; do
+  printf '%s\n' "$sshd_effective" | grep -Fxq "$required_line" || {
+    echo "Guest sshd_config missing required directive: $required_line" >&2
+    exit 1
+  }
+done
 # Keep dracut from waiting for the boot partitions omitted from rootfs.raw.
 if [ -d /etc/dracut.conf.d ]; then
   printf 'hostonly="no"\nhostonly_cmdline="no"\n' > /etc/dracut.conf.d/zz-gantry.conf

@@ -17,6 +17,11 @@ through the desktop user's HKCU Run key. The installer writes that
 key through the user's loaded HKEY_USERS hive. The helper can read
 the token and must wait for the service before the handshake.
 The installer leaves the token file empty for the first boot.
+If Windows OpenSSH Server is installed ($env:ProgramData\ssh\sshd_config),
+the installer also prepends a managed hardening block restricting sshd
+to IPv4 loopback (127.0.0.1:22) with all forwarding disabled and
+comments out any other active ListenAddress lines before validating
+with sshd.exe -t.
 If installation fails, discard the clone and retry on a fresh one.
 #>
 [CmdletBinding()]
@@ -91,5 +96,58 @@ $serviceOptions = @{
 New-Service @serviceOptions | Out-Null
 if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
 New-ItemProperty -LiteralPath $runKey -Name 'GantryDesktopHelper' -Value $helperCommand -PropertyType String | Out-Null
+
+$sshdConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
+if (Test-Path -LiteralPath $sshdConfig) {
+    $beginMarker = '# BEGIN GANTRY SSH HARDENING'
+    $endMarker = '# END GANTRY SSH HARDENING'
+    $rawLines = Get-Content -LiteralPath $sshdConfig
+    $filtered = New-Object 'System.Collections.Generic.List[string]'
+    $inManaged = $false
+    foreach ($line in $rawLines) {
+        if ($line -eq $beginMarker) {
+            $inManaged = $true
+            continue
+        }
+        if ($line -eq $endMarker) {
+            $inManaged = $false
+            continue
+        }
+        if ($inManaged) { continue }
+        if ($line -match '^\s*ListenAddress\b') {
+            $filtered.Add("# (disabled by gantry) $line")
+        } else {
+            $filtered.Add($line)
+        }
+    }
+    $hardeningBlock = @(
+        $beginMarker,
+        'AddressFamily inet',
+        'ListenAddress 127.0.0.1',
+        'Port 22',
+        'AllowTcpForwarding no',
+        'AllowAgentForwarding no',
+        'AllowStreamLocalForwarding no',
+        'DisableForwarding yes',
+        'X11Forwarding no',
+        'GatewayPorts no',
+        'PermitTunnel no',
+        $endMarker,
+        ''
+    )
+    $updated = @($hardeningBlock + $filtered)
+    Set-Content -LiteralPath $sshdConfig -Value $updated -Encoding ascii
+    $sshdCandidates = @(
+        (Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'),
+        (Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe')
+    )
+    $sshdExe = $sshdCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($sshdExe) {
+        & $sshdExe -t -f $sshdConfig
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows OpenSSH configuration validation failed (exit $LASTEXITCODE)."
+        }
+    }
+}
 
 Write-Host 'Restart the guest to start the Gantry service and desktop helper.'

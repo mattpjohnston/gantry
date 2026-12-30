@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::absolute;
+use std::path::{Path, absolute};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -21,8 +21,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::args::{
-    DaemonTarget, VmAction, VmName, VmProxyArgs, VmScreenshotArgs, VmStartArgs, VmStopArgs,
-    VmTargetArgs,
+    DaemonTarget, VmAction, VmName, VmProxyArgs, VmScreenshotArgs, VmSshConfigArgs, VmStartArgs,
+    VmStopArgs, VmTargetArgs,
 };
 use crate::daemon;
 use crate::format::{print, print_json, respond};
@@ -144,7 +144,126 @@ pub(crate) async fn run(action: VmAction) -> Result<u8, DaemonError> {
         VmAction::Reset(args) => reset(args).await,
         VmAction::Screenshot(args) => screenshot(args).await,
         VmAction::Proxy(args) => proxy(args).await,
+        VmAction::SshConfig(args) => ssh_config(&args),
     }
+}
+
+fn validate_ssh_user(user: &str) -> Result<&str, DaemonError> {
+    let invalid = user.is_empty()
+        || user.starts_with('-')
+        || user.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '%' | '#' | '=')
+        });
+    if invalid {
+        return Err(usage(format!("invalid SSH user {user:?}")));
+    }
+    Ok(user)
+}
+
+fn format_ssh_path(flag: &str, path: &Path) -> Result<String, DaemonError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| usage(format!("{flag} must be valid UTF-8")))?;
+    if text.trim().is_empty()
+        || text
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '%'))
+    {
+        return Err(usage(format!("invalid path for {flag}: {text:?}")));
+    }
+    if text
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '#' | '='))
+    {
+        Ok(format!("\"{text}\""))
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+fn format_proxy_arg(
+    flag: &str,
+    path: &Path,
+    reject_leading_dash: bool,
+) -> Result<String, DaemonError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| usage(format!("{flag} must be valid UTF-8")))?;
+    if text.is_empty()
+        || (reject_leading_dash && (text.trim().is_empty() || text.starts_with('-')))
+        || text.chars().any(|ch| ch.is_control() || ch == '%')
+    {
+        return Err(usage(format!("invalid value for {flag}: {text:?}")));
+    }
+    let is_safe_bare = text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-'));
+    if is_safe_bare {
+        Ok(text.to_owned())
+    } else {
+        Ok(format!("'{}'", text.replace('\'', "'\\''")))
+    }
+}
+
+fn ssh_config(args: &VmSshConfigArgs) -> Result<u8, DaemonError> {
+    let user = args.user.as_deref().map(validate_ssh_user).transpose()?;
+    let identity_file = args
+        .identity_file
+        .as_deref()
+        .map(|path| format_ssh_path("--identity-file", path))
+        .transpose()?;
+    let known_hosts = format_ssh_path("--known-hosts", &args.known_hosts)?;
+    let proxy_bin = format_proxy_arg("--proxy-bin", &args.proxy_bin, true)?;
+    let state_dir = args
+        .state_dir
+        .as_deref()
+        .map(|path| format_proxy_arg("--state-dir", path, false))
+        .transpose()?;
+    let socket = args
+        .socket
+        .as_deref()
+        .map(|path| format_proxy_arg("--socket", path, false))
+        .transpose()?;
+
+    let targets: &[VmName] = match &args.vm {
+        Some(vm) => std::slice::from_ref(vm),
+        None => &[VmName::Linux, VmName::Windows],
+    };
+    let mut text = String::new();
+    for (idx, vm) in targets.iter().enumerate() {
+        if idx > 0 {
+            text.push('\n');
+        }
+        let name = VmProfile::of(*vm).name;
+        let mut proxy_cmd = format!("{proxy_bin} vm proxy {name} --port %p");
+        if let Some(dir) = &state_dir {
+            let _ = write!(proxy_cmd, " --state-dir={dir}");
+        }
+        if let Some(sock) = &socket {
+            let _ = write!(proxy_cmd, " --socket={sock}");
+        }
+        let _ = writeln!(text, "Host {name}");
+        let _ = writeln!(text, "    HostKeyAlias {name}");
+        let _ = writeln!(text, "    Port 22");
+        if let Some(user) = user {
+            let _ = writeln!(text, "    User {user}");
+        }
+        if let Some(identity) = &identity_file {
+            let _ = writeln!(text, "    IdentityFile {identity}");
+        }
+        let _ = writeln!(text, "    ProxyCommand {proxy_cmd}");
+        let _ = writeln!(text, "    ForwardAgent no");
+        let _ = writeln!(text, "    ClearAllForwardings yes");
+        let _ = writeln!(text, "    IdentitiesOnly yes");
+        let _ = writeln!(text, "    IdentityAgent none");
+        let _ = writeln!(text, "    ForwardX11 no");
+        let _ = writeln!(text, "    PermitLocalCommand no");
+        let _ = writeln!(text, "    Tunnel no");
+        let _ = writeln!(text, "    StrictHostKeyChecking accept-new");
+        let _ = writeln!(text, "    UserKnownHostsFile {known_hosts}");
+    }
+    print(&text)?;
+    Ok(0)
 }
 
 async fn list(target: &DaemonTarget, json: bool) -> Result<u8, DaemonError> {

@@ -76,6 +76,8 @@ pub(crate) enum VmAction {
     Screenshot(VmScreenshotArgs),
     /// Auto-start a named VM if off and forward stdio to its guest TCP port.
     Proxy(VmProxyArgs),
+    /// Print a hardened OpenSSH client configuration stanza for the named VMs.
+    SshConfig(VmSshConfigArgs),
 }
 
 #[derive(Debug, Args)]
@@ -148,6 +150,30 @@ pub(crate) struct VmProxyArgs {
     pub(crate) ssh_timeout_secs: NonZeroU64,
     #[command(flatten)]
     pub(crate) target: DaemonTarget,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct VmSshConfigArgs {
+    /// VM name (`linux-vm`/`linux` or `windows-vm`/`windows`). Omit to print both.
+    pub(crate) vm: Option<VmName>,
+    /// SSH login user inside the guest.
+    #[arg(long)]
+    pub(crate) user: Option<String>,
+    /// Private key path authorized in the guest.
+    #[arg(long)]
+    pub(crate) identity_file: Option<PathBuf>,
+    /// Dedicated `known_hosts` file for disposable VM host keys.
+    #[arg(long, default_value = "~/.ssh/known_hosts.vms")]
+    pub(crate) known_hosts: PathBuf,
+    /// Path or command name of the `gantry` binary used in `ProxyCommand`.
+    #[arg(long, default_value = "gantry")]
+    pub(crate) proxy_bin: PathBuf,
+    /// Explicit `--state-dir` forwarded into `ProxyCommand` (omit to follow `GANTRY_STATE_DIR`).
+    #[arg(long)]
+    pub(crate) state_dir: Option<PathBuf>,
+    /// Explicit `--socket` forwarded into `ProxyCommand`.
+    #[arg(long)]
+    pub(crate) socket: Option<PathBuf>,
 }
 
 /// Where gantryd is.
