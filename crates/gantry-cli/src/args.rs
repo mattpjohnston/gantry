@@ -143,7 +143,7 @@ pub(crate) struct VmProxyArgs {
     /// Guest TCP port to tunnel over stdio.
     #[arg(long, default_value = "22")]
     pub(crate) port: NonZeroU16,
-    /// Maximum seconds to wait for an SSH banner when booting a fresh VM.
+    /// Maximum seconds to wait for an SSH banner.
     #[arg(long, default_value = "240")]
     pub(crate) ssh_timeout_secs: NonZeroU64,
     #[command(flatten)]

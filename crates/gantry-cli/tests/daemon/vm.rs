@@ -385,6 +385,38 @@ async fn vm_proxy_exits_promptly_on_guest_eof_with_open_stdin() -> TestResult {
     assert_eq!(output.stderr, b"");
     assert_eq!(output.stdout, b"SSH-2.0-Fake\r\nbye\n");
 
+    // Also verify guest EOF exits promptly when stdin is flooded past the reader queue and kept open.
+    let bp_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let bp_port = bp_listener.local_addr()?.port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = bp_listener.accept().await {
+            let _ = stream
+                .write_all(b"SSH-2.0-Fake\r\nbackpressure-bye\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let mut bp_child = host
+        .gantry(["vm", "proxy", "linux", "--port", &bp_port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let writer = bp_child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            let payload = vec![b'x'; 700 * 1024];
+            let _ = stdin.write_all(&payload).await;
+            // Keep stdin open until the test finishes after the child exits.
+            stdin
+        })
+    });
+    let bp_output = timeout(Duration::from_secs(3), bp_child.wait_with_output()).await??;
+    drop(writer);
+    assert_eq!(bp_output.status.code(), Some(0));
+    assert_eq!(bp_output.stderr, b"");
+    assert_eq!(bp_output.stdout, b"SSH-2.0-Fake\r\nbackpressure-bye\n");
+
     host.run("vm stop linux").await?.exits(0);
     host.run("daemon stop").await?.exits(0);
     host.stopped().await
@@ -418,15 +450,10 @@ async fn vm_proxy_reusing_lease_retries_until_ssh_banner_is_ready() -> TestResul
     host.stopped().await
 }
 
-#[tokio::test]
-async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let sock = dir.path().join("gantryd.sock");
-    let now = now_epoch_secs();
-    let lease = sample_lease("l_slow", "vm:linux-vm", LeaseState::Ready, now);
-    let lease_for_create = lease.clone();
-    spawn_stand_in(&sock, move |req, mut stream| {
-        let lease_for_create = lease_for_create.clone();
+fn spawn_deadline_stand_in(sock: &std::path::Path) -> TestResult {
+    let lease = sample_lease("l_slow", "vm:linux-vm", LeaseState::Ready, now_epoch_secs());
+    spawn_stand_in(sock, move |req, mut stream| {
+        let lease = lease.clone();
         tokio::spawn(async move {
             match req {
                 DaemonRequest::ListLeases { .. } => {
@@ -437,14 +464,14 @@ async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3
                     let _ = write_message(
                         &mut stream,
                         &DaemonResponse::LeaseCreated {
-                            lease: Box::new(lease_for_create),
+                            lease: Box::new(lease),
                             created: true,
                         },
                     )
                     .await;
                 }
                 DaemonRequest::TcpForward { guest_port, .. } if guest_port.get() == 2222 => {
-                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
                     let _ = write_message(&mut stream, &DaemonResponse::TcpForwardReady).await;
                 }
                 DaemonRequest::TcpForward { .. } => {
@@ -453,7 +480,14 @@ async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3
                 _ => {}
             }
         });
-    })?;
+    })
+}
+
+#[tokio::test]
+async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("gantryd.sock");
+    spawn_deadline_stand_in(&sock)?;
 
     let mut overflow_start = gantry(dir.path());
     overflow_start.args([
@@ -494,7 +528,7 @@ async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3
     ]);
     let timed_out = finish(&mut timed, "").await?.exits(124);
     assert!(
-        began.elapsed() < Duration::from_secs(4),
+        began.elapsed() < Duration::from_millis(2000),
         "{:?}",
         began.elapsed()
     );
@@ -516,6 +550,78 @@ async fn vm_start_and_proxy_enforce_deadline_reject_overflow_and_preserve_exit_3
         "5",
     ]);
     finish(&mut bad_proto, "").await?.exits(3);
+
+    let began_proxy = Instant::now();
+    let mut timed_proxy = gantry(dir.path());
+    timed_proxy.args([
+        "vm",
+        "proxy",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--port",
+        "2222",
+        "--ssh-timeout-secs",
+        "1",
+    ]);
+    finish(&mut timed_proxy, "").await?.exits(124);
+    assert!(
+        began_proxy.elapsed() < Duration::from_millis(2000),
+        "{:?}",
+        began_proxy.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn vm_start_keeps_full_ssh_budget_after_slow_create() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("gantryd.sock");
+    let now = now_epoch_secs();
+    let lease = sample_lease("l_slow_create", "vm:linux-vm", LeaseState::Ready, now);
+    spawn_stand_in(&sock, move |req, mut stream| {
+        let lease = lease.clone();
+        tokio::spawn(async move {
+            match req {
+                DaemonRequest::ListLeases { .. } => {
+                    let _ = write_message(&mut stream, &DaemonResponse::Leases { leases: vec![] })
+                        .await;
+                }
+                DaemonRequest::CreateLease { .. } => {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = write_message(
+                        &mut stream,
+                        &DaemonResponse::LeaseCreated {
+                            lease: Box::new(lease),
+                            created: true,
+                        },
+                    )
+                    .await;
+                }
+                DaemonRequest::TcpForward { .. } => {
+                    if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = stream.write_all(b"SSH-2.0-Fake\r\n").await;
+                    }
+                }
+                _ => {}
+            }
+        });
+    })?;
+
+    let mut slow_start = gantry(dir.path());
+    slow_start.args([
+        "vm",
+        "start",
+        "linux",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--ssh-timeout-secs",
+        "1",
+    ]);
+    finish(&mut slow_start, "").await?.exits(0);
     Ok(())
 }
 

@@ -199,7 +199,7 @@ async fn list(target: &DaemonTarget, json: bool) -> Result<u8, DaemonError> {
 }
 
 async fn start(args: VmStartArgs) -> Result<u8, DaemonError> {
-    let deadline = ssh_deadline(args.ssh_timeout_secs)?;
+    let _ = ssh_deadline(args.ssh_timeout_secs)?;
     let profile = VmProfile::of(args.vm);
     let target = &args.connection.target;
     let sizing = VmSizing {
@@ -215,7 +215,6 @@ async fn start(args: VmStartArgs) -> Result<u8, DaemonError> {
         profile,
         args.port,
         args.ssh_timeout_secs,
-        deadline,
     )
     .await?;
     if args.connection.json {
@@ -317,7 +316,7 @@ async fn screenshot(args: VmScreenshotArgs) -> Result<u8, DaemonError> {
 }
 
 async fn proxy(args: VmProxyArgs) -> Result<u8, DaemonError> {
-    let deadline = ssh_deadline(args.ssh_timeout_secs)?;
+    let _ = ssh_deadline(args.ssh_timeout_secs)?;
     let profile = VmProfile::of(args.vm);
     let target = &args.target;
     let leases = list_vm_leases(target).await?;
@@ -334,7 +333,6 @@ async fn proxy(args: VmProxyArgs) -> Result<u8, DaemonError> {
         profile,
         args.port,
         args.ssh_timeout_secs,
-        deadline,
     )
     .await?;
     bridge(stream, banner).await
@@ -504,8 +502,9 @@ async fn wait_for_ssh_stream(
     profile: VmProfile,
     port: NonZeroU16,
     ssh_timeout_secs: NonZeroU64,
-    deadline: Instant,
 ) -> Result<(UnixStream, [u8; 4]), DaemonError> {
+    // Start the SSH wait deadline after lease setup so VM boot never consumes the SSH budget.
+    let deadline = ssh_deadline(ssh_timeout_secs)?;
     let timed_out = || ssh_timed_out(profile, lease_id, port, ssh_timeout_secs);
     loop {
         if Instant::now() >= deadline {
@@ -631,29 +630,33 @@ async fn bridge(stream: UnixStream, prefix: [u8; 4]) -> Result<u8, DaemonError> 
         )
     })?;
 
-    let upload = async {
-        while let Some(chunk) = chunks.recv().await {
-            let bytes = chunk?;
-            to_guest.write_all(&bytes).await?;
+    let result = {
+        let upload = async {
+            while let Some(chunk) = chunks.recv().await {
+                let bytes = chunk?;
+                to_guest.write_all(&bytes).await?;
+            }
+            let _ = to_guest.shutdown().await;
+            Ok::<(), io::Error>(())
+        };
+        let download = async {
+            let copied = tokio::io::copy(&mut from_guest, &mut stdout).await;
+            let flushed = stdout.flush().await;
+            copied.and(flushed)
+        };
+        tokio::pin!(download);
+        tokio::select! {
+            result = &mut download => result,
+            upload = upload => match upload {
+                Ok(()) => download.await,
+                Err(err) if is_peer_close(&err) => download.await,
+                Err(err) => Err(err),
+            },
         }
-        let _ = to_guest.shutdown().await;
-        Ok::<(), io::Error>(())
     };
-    let download = async {
-        let copied = tokio::io::copy(&mut from_guest, &mut stdout).await;
-        let flushed = stdout.flush().await;
-        copied.and(flushed)
-    };
-    tokio::pin!(download);
-    let result = tokio::select! {
-        result = &mut download => result,
-        upload = upload => match upload {
-            Ok(()) => download.await,
-            Err(err) if is_peer_close(&err) => download.await,
-            Err(err) => Err(err),
-        },
-    };
-    // Closing `cancel` wakes `poll()` immediately so exit never waits on open stdin.
+    // Close the channel receiver (waking `blocking_send` under stdin backpressure) and the cancel
+    // pipe (waking `poll` when stdin is idle) before joining the reader thread.
+    drop(chunks);
     drop(cancel);
     let _ = thread.join();
     match result {
