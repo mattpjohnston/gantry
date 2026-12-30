@@ -1,12 +1,18 @@
 //! `gantry vm` compatibility layer over `gantryd` for `linux-vm` and `windows-vm`.
 
+use std::env;
+use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write as _};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::absolute;
+use std::path::{Path, PathBuf, absolute};
+use std::process;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gantry_daemon::{CedePauseStatus, DaemonError, DaemonRequest, DaemonResponse};
 use gantry_vm::{
@@ -21,8 +27,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::args::{
-    DaemonTarget, VmAction, VmName, VmProxyArgs, VmScreenshotArgs, VmStartArgs, VmStopArgs,
-    VmTargetArgs,
+    DaemonTarget, VmAction, VmName, VmProxyArgs, VmScreenshotArgs, VmSshConfigArgs, VmStartArgs,
+    VmStopArgs, VmTargetArgs,
 };
 use crate::daemon;
 use crate::format::{print, print_json, respond};
@@ -144,7 +150,303 @@ pub(crate) async fn run(action: VmAction) -> Result<u8, DaemonError> {
         VmAction::Reset(args) => reset(args).await,
         VmAction::Screenshot(args) => screenshot(args).await,
         VmAction::Proxy(args) => proxy(args).await,
+        VmAction::SshConfig(args) => ssh_config(&args),
     }
+}
+
+fn validate_ssh_user(user: &str) -> Result<&str, DaemonError> {
+    let invalid = user.is_empty()
+        || user.starts_with('-')
+        || user.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '"' | '\'' | '\\' | '%' | '$' | '#' | '=')
+        });
+    if invalid {
+        return Err(usage(format!("invalid SSH user {user:?}")));
+    }
+    Ok(user)
+}
+
+fn format_ssh_path(flag: &str, path: &Path) -> Result<String, DaemonError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| usage(format!("{flag} must be valid UTF-8")))?;
+    let bad_tilde = text.starts_with('~') && !text.starts_with("~/");
+    if text.trim().is_empty()
+        || bad_tilde
+        || text
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\'' | '\\' | '%' | '$'))
+    {
+        return Err(usage(format!("invalid path for {flag}: {text:?}")));
+    }
+    if text
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '#' | '='))
+    {
+        Ok(format!("\"{text}\""))
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+fn is_disabled_known_hosts(path: &Path) -> bool {
+    matches!(path.to_str(), Some("none" | "/dev/null"))
+}
+
+fn resolve_known_hosts_path(raw: &Path) -> Result<Option<PathBuf>, DaemonError> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| usage("--known-hosts must be valid UTF-8"))?;
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        return Err(usage(format!("invalid path for --known-hosts: {text:?}")));
+    }
+    if matches!(text, "none" | "/dev/null") {
+        return Ok(None);
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        let home = env::var_os("HOME")
+            .filter(|val| !val.is_empty())
+            .ok_or_else(|| usage("HOME must be set to expand ~/ in --known-hosts"))?;
+        return Ok(Some(PathBuf::from(home).join(rest)));
+    }
+    if text.starts_with('~') {
+        return Err(usage(format!("invalid path for --known-hosts: {text:?}")));
+    }
+    Ok(Some(raw.to_path_buf()))
+}
+
+fn format_proxy_arg(
+    flag: &str,
+    path: &Path,
+    reject_leading_dash: bool,
+) -> Result<String, DaemonError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| usage(format!("{flag} must be valid UTF-8")))?;
+    if text.is_empty()
+        || (reject_leading_dash && (text.trim().is_empty() || text.starts_with('-')))
+        || text.chars().any(|ch| ch.is_control() || ch == '%')
+    {
+        return Err(usage(format!("invalid value for {flag}: {text:?}")));
+    }
+    let is_safe_bare = text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-'));
+    if is_safe_bare {
+        Ok(text.to_owned())
+    } else {
+        Ok(format!("'{}'", text.replace('\'', "'\\''")))
+    }
+}
+
+fn ssh_config(args: &VmSshConfigArgs) -> Result<u8, DaemonError> {
+    let user = args.user.as_deref().map(validate_ssh_user).transpose()?;
+    let identity_file = args
+        .identity_file
+        .as_deref()
+        .map(|path| format_ssh_path("--identity-file", path))
+        .transpose()?;
+    let known_hosts = format_ssh_path("--known-hosts", &args.known_hosts)?;
+    let proxy_known_hosts = if is_disabled_known_hosts(&args.known_hosts) {
+        None
+    } else {
+        Some(format_proxy_arg("--known-hosts", &args.known_hosts, false)?)
+    };
+    let proxy_bin = format_proxy_arg("--proxy-bin", &args.proxy_bin, true)?;
+    let state_dir = args
+        .state_dir
+        .as_deref()
+        .map(|path| format_proxy_arg("--state-dir", path, false))
+        .transpose()?;
+    let socket = args
+        .socket
+        .as_deref()
+        .map(|path| format_proxy_arg("--socket", path, false))
+        .transpose()?;
+
+    let targets: &[VmName] = match &args.vm {
+        Some(vm) => std::slice::from_ref(vm),
+        None => &[VmName::Linux, VmName::Windows],
+    };
+    let mut text = String::new();
+    for (idx, vm) in targets.iter().enumerate() {
+        if idx > 0 {
+            text.push('\n');
+        }
+        let name = VmProfile::of(*vm).name;
+        let mut proxy_cmd = format!("{proxy_bin} vm proxy {name} --port %p");
+        if let Some(dir) = &state_dir {
+            let _ = write!(proxy_cmd, " --state-dir={dir}");
+        }
+        if let Some(sock) = &socket {
+            let _ = write!(proxy_cmd, " --socket={sock}");
+        }
+        if let Some(kh) = &proxy_known_hosts {
+            let _ = write!(proxy_cmd, " --known-hosts={kh}");
+        }
+        let _ = writeln!(text, "Host {name}");
+        let _ = writeln!(text, "    HostKeyAlias {name}");
+        let _ = writeln!(text, "    Port 22");
+        if let Some(user) = user {
+            let _ = writeln!(text, "    User {user}");
+        }
+        if let Some(identity) = &identity_file {
+            let _ = writeln!(text, "    IdentityFile {identity}");
+        }
+        let _ = writeln!(text, "    ProxyCommand {proxy_cmd}");
+        let _ = writeln!(text, "    ForwardAgent no");
+        let _ = writeln!(text, "    ClearAllForwardings yes");
+        let _ = writeln!(text, "    IdentitiesOnly yes");
+        let _ = writeln!(text, "    IdentityAgent none");
+        let _ = writeln!(text, "    ForwardX11 no");
+        let _ = writeln!(text, "    PermitLocalCommand no");
+        let _ = writeln!(text, "    Tunnel no");
+        let _ = writeln!(text, "    HashKnownHosts no");
+        let _ = writeln!(text, "    StrictHostKeyChecking accept-new");
+        let _ = writeln!(text, "    UserKnownHostsFile {known_hosts}");
+    }
+    print(&text)?;
+    Ok(0)
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn write_private_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0..16u32 {
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}.{}",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("gantry"),
+            process::id(),
+            nanos,
+            attempt
+        );
+        let tmp = parent.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = fs::rename(&tmp, target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary file",
+    ))
+}
+
+fn pattern_matches_vm(pattern: &str, vm_name: &str) -> bool {
+    if pattern.eq_ignore_ascii_case(vm_name) {
+        return true;
+    }
+    pattern
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .is_some_and(|(host, _port)| host.eq_ignore_ascii_case(vm_name))
+}
+
+fn strip_known_hosts_entry(content: &str, vm_name: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        let (body, nl) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |stripped| (stripped, "\n"));
+        let trimmed = body.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') {
+            out.push_str(line);
+            continue;
+        }
+        let host_start = body.len() - trimmed.len();
+        let Some(hosts_token) = trimmed.split_whitespace().next() else {
+            out.push_str(line);
+            continue;
+        };
+        let host_end = host_start + hosts_token.len();
+        let kept: Vec<&str> = hosts_token
+            .split(',')
+            .filter(|pat| !pattern_matches_vm(pat, vm_name))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        if kept.len() == hosts_token.split(',').count() {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&body[..host_start]);
+        out.push_str(&kept.join(","));
+        out.push_str(&body[host_end..]);
+        out.push_str(nl);
+    }
+    out
+}
+
+fn sync_host_key_for_lease(
+    known_hosts: &Path,
+    state_dir: &Path,
+    vm_name: &str,
+    lease_id: &str,
+) -> io::Result<()> {
+    if let Some(parent) = known_hosts.parent().filter(|p| !p.as_os_str().is_empty())
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let lock_path = append_path_suffix(known_hosts, ".lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+
+    let marker_path = append_path_suffix(known_hosts, &format!(".{vm_name}.lease"));
+    let expected = format!("{}\t{}\n", state_dir.display(), lease_id);
+    if fs::read_to_string(&marker_path).ok().as_deref() == Some(expected.as_str()) {
+        return Ok(());
+    }
+    match fs::read_to_string(known_hosts) {
+        Ok(existing) => {
+            let filtered = strip_known_hosts_entry(&existing, vm_name);
+            if filtered != existing {
+                write_private_atomic(known_hosts, filtered.as_bytes())?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    write_private_atomic(&marker_path, expected.as_bytes())
 }
 
 async fn list(target: &DaemonTarget, json: bool) -> Result<u8, DaemonError> {
@@ -317,6 +619,12 @@ async fn screenshot(args: VmScreenshotArgs) -> Result<u8, DaemonError> {
 
 async fn proxy(args: VmProxyArgs) -> Result<u8, DaemonError> {
     let _ = ssh_deadline(args.ssh_timeout_secs)?;
+    let known_hosts = args
+        .known_hosts
+        .as_deref()
+        .map(resolve_known_hosts_path)
+        .transpose()?
+        .flatten();
     let profile = VmProfile::of(args.vm);
     let target = &args.target;
     let leases = list_vm_leases(target).await?;
@@ -335,6 +643,10 @@ async fn proxy(args: VmProxyArgs) -> Result<u8, DaemonError> {
         args.ssh_timeout_secs,
     )
     .await?;
+    if let Some(known_hosts_path) = known_hosts {
+        let state_dir = absolute(target.state_dir())?;
+        sync_host_key_for_lease(&known_hosts_path, &state_dir, profile.name, &lease.lease_id)?;
+    }
     bridge(stream, banner).await
 }
 
