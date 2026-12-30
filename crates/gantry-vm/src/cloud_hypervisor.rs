@@ -30,6 +30,9 @@ const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// `vm.create` and `vm.boot` synchronously read kernel/initrd, open cloned disks, and map guest
 /// memory; allow headroom for shared-host disk IO contention or brief Cede throttling.
 const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HTTP_HEADERS: usize = 128;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_LINE_READ_LIMIT: u64 = 8 * 1024 + 1;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Cloud Hypervisor REST `vm.create` JSON configuration payload (v54+ compatible).
@@ -361,26 +364,65 @@ async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(
         .map_err(|source| VmError::io("flush cloud-hypervisor HTTP request", source))?;
 
     let mut buf_reader = BufReader::new(reader);
-    let mut status_line = String::new();
-    let n = buf_reader
-        .read_line(&mut status_line)
+    read_unix_http_response(&mut buf_reader, path).await
+}
+
+async fn read_bounded_http_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    op: &'static str,
+    path: &str,
+) -> Result<Option<String>, VmError> {
+    let mut raw = Vec::new();
+    let n = reader
+        .take(MAX_HTTP_LINE_READ_LIMIT)
+        .read_until(b'\n', &mut raw)
         .await
-        .map_err(|source| VmError::io("read cloud-hypervisor HTTP status", source))?;
+        .map_err(|source| VmError::io(op, source))?;
     if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > MAX_HTTP_LINE_BYTES {
+        return Err(VmError::ControlProtocol(format!(
+            "PUT {path} HTTP line exceeded {MAX_HTTP_LINE_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(raw).map(Some).map_err(|err| {
+        VmError::ControlProtocol(format!("PUT {path} invalid UTF-8 in HTTP line: {err}"))
+    })
+}
+
+/// Parses an HTTP/1.1 response from a Cloud Hypervisor Unix API socket reader.
+///
+/// Bounds status/header line length, header count, and error body size so malformed or hostile
+/// responses cannot force unbounded work or allocation.
+pub async fn read_unix_http_response<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    path: &str,
+) -> Result<(), VmError> {
+    let Some(status_line) =
+        read_bounded_http_line(reader, "read cloud-hypervisor HTTP status", path).await?
+    else {
         return Err(VmError::ControlProtocol(format!(
             "PUT {path} closed without HTTP status"
         )));
-    }
+    };
 
     let mut content_length: usize = 0;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        let read = buf_reader
-            .read_line(&mut line)
-            .await
-            .map_err(|source| VmError::io("read cloud-hypervisor HTTP header", source))?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) =
+            read_bounded_http_line(reader, "read cloud-hypervisor HTTP header", path).await?
+        else {
             break;
+        };
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(VmError::ControlProtocol(format!(
+                "PUT {path} exceeded {MAX_HTTP_HEADERS} HTTP response headers"
+            )));
         }
         if let Some((name, val)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
@@ -401,7 +443,7 @@ async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(
     if status_code != 204 && content_length > 0 {
         let to_read = content_length.min(MAX_HTTP_BODY_BYTES);
         resp_body.resize(to_read, 0);
-        buf_reader
+        reader
             .read_exact(&mut resp_body)
             .await
             .map_err(|source| VmError::io("read cloud-hypervisor HTTP body", source))?;
@@ -987,8 +1029,8 @@ impl Default for CedeCli {
 }
 
 /// What `cede inspect` proves about a job.
-#[derive(Debug, PartialEq, Eq)]
-enum CedeJobState {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CedeJobState {
     /// It ran, and every process in it has exited.
     Stopped,
     /// Cede refused it, or dropped it before it started.
@@ -1097,7 +1139,7 @@ fn with_cancel_error(err: VmError, cancelled: Result<(), VmError>) -> VmError {
 }
 
 /// Reads the output of `cede inspect --json`. Anything unexpected is [`CedeJobState::Unknown`].
-fn parse_cede_job_state(raw: &str) -> Result<CedeJobState, VmError> {
+pub fn parse_cede_job_state(raw: &str) -> Result<CedeJobState, VmError> {
     let report: serde_json::Value = serde_json::from_str(raw)
         .map_err(|err| VmError::ControlProtocol(format!("parse cede inspect output: {err}")))?;
     let view = &report["view"];
@@ -1758,6 +1800,10 @@ pub(crate) struct InstanceMarker {
 }
 
 impl InstanceMarker {
+    fn from_json(raw: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(raw)
+    }
+
     /// What `handle` records.
     fn of(handle: &VmHandle) -> Self {
         Self {
@@ -2301,6 +2347,10 @@ struct KeptProvenance {
 impl KeptProvenance {
     const FILE: &str = ".gantry-kept.json";
 
+    fn from_json(raw: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(raw)
+    }
+
     /// Returns `None` if `dir` has no valid record.
     fn read(dir: &Path) -> Result<Option<Self>, VmError> {
         let path = dir.join(Self::FILE);
@@ -2309,7 +2359,7 @@ impl KeptProvenance {
         }
         let raw =
             std::fs::read(path).map_err(|source| VmError::io("read .gantry-kept.json", source))?;
-        Ok(serde_json::from_slice(&raw).ok())
+        Ok(Self::from_json(&raw).ok())
     }
 
     fn write(&self, dir: &Path) -> std::io::Result<()> {
@@ -2449,9 +2499,24 @@ fn check_subdir(subdir: &str) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Validates a serialized `.instance.json` marker payload without exposing internal fields.
+pub fn validate_instance_marker_json(raw: &[u8]) -> Result<(), VmError> {
+    InstanceMarker::from_json(raw)
+        .map(drop)
+        .map_err(|err| VmError::ControlProtocol(format!("parse {MARKER_FILE}: {err}")))
+}
+
+/// Validates a serialized `.gantry-kept.json` forensics provenance payload without exposing
+/// internal fields.
+pub fn validate_kept_provenance_json(raw: &[u8]) -> Result<(), VmError> {
+    KeptProvenance::from_json(raw)
+        .map(drop)
+        .map_err(|err| VmError::ControlProtocol(format!("parse {}: {err}", KeptProvenance::FILE)))
+}
+
 fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
     match std::fs::read(path) {
-        Ok(raw) => serde_json::from_slice(&raw)
+        Ok(raw) => InstanceMarker::from_json(&raw)
             .map(Some)
             .map_err(|err| VmError::ControlProtocol(format!("parse {}: {err}", path.display()))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),

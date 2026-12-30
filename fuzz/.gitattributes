@@ -1,0 +1,2 @@
+# Preserve exact wire bytes (CRLF, UTF-8 BOM, binary frames/tars) in fuzz seed corpora.
+corpus/** -text -whitespace

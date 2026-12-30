@@ -1,0 +1,1 @@
+["-name", "vm-1", "-machine", "q35,accel=kvm", "-m", "2048", "-nodefaults"]

@@ -10,7 +10,9 @@ mod error;
 mod listener;
 mod types;
 
-pub use client::{ActionsAdminConnection, ScaleSetAuth, ScaleSetClient, ScaleSetProbe};
+pub use client::{
+    ActionsAdminConnection, ScaleSetAuth, ScaleSetClient, ScaleSetProbe, parse_scale_set_message,
+};
 pub use config::{GitHubConfigUrl, GitHubScope};
 pub use error::ScaleSetError;
 pub use listener::CapacityController;

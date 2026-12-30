@@ -225,34 +225,46 @@ async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<Stri
         .await
         .map_err(|source| VmError::io("read QMP greeting", source))?
         .ok_or_else(|| VmError::ControlProtocol("QMP socket closed before greeting".to_owned()))?;
-    if !greeting.contains("\"QMP\"") {
-        return Err(VmError::ControlProtocol(format!(
-            "unexpected QMP greeting: {greeting}"
-        )));
-    }
+    validate_qmp_greeting(&greeting)?;
 
     writer
         .write_all(b"{\"execute\":\"qmp_capabilities\"}\r\n")
         .await
         .map_err(|source| VmError::io("write qmp_capabilities", source))?;
     let cap_reply = read_qmp_response(&mut lines).await?;
-    if cap_reply.contains("\"error\"") {
-        return Err(VmError::ControlProtocol(format!(
-            "qmp_capabilities failed: {cap_reply}"
-        )));
-    }
+    validate_qmp_reply(&cap_reply, "qmp_capabilities failed")?;
 
     writer
         .write_all(format!("{command_json}\r\n").as_bytes())
         .await
         .map_err(|source| VmError::io("write QMP command", source))?;
     let reply = read_qmp_response(&mut lines).await?;
-    if reply.contains("\"error\"") {
+    validate_qmp_reply(&reply, "QMP command failed")?;
+    Ok(reply)
+}
+
+/// Validates the initial QMP banner line sent upon connecting to a QEMU monitor socket.
+pub fn validate_qmp_greeting(line: &str) -> Result<(), VmError> {
+    if !line.contains("\"QMP\"") {
         return Err(VmError::ControlProtocol(format!(
-            "QMP command failed: {reply}"
+            "unexpected QMP greeting: {line}"
         )));
     }
-    Ok(reply)
+    Ok(())
+}
+
+/// Validates a QMP command reply line, failing with `context` if QEMU returned an error object.
+pub fn validate_qmp_reply(reply: &str, context: &str) -> Result<(), VmError> {
+    if reply.contains("\"error\"") {
+        return Err(VmError::ControlProtocol(format!("{context}: {reply}")));
+    }
+    Ok(())
+}
+
+/// Parses a persisted `qemu-argv.json` argument vector.
+pub fn parse_qemu_argv_json(raw: &[u8]) -> Result<Vec<String>, VmError> {
+    serde_json::from_slice(raw)
+        .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))
 }
 
 /// Captures a host-side diagnostic screenshot via QMP `screendump` (works even when the guest hangs).
@@ -282,7 +294,8 @@ pub async fn qmp_screendump(qmp_socket: &Path, output_path: &Path) -> Result<(),
     Ok(())
 }
 
-async fn read_qmp_response<R: AsyncBufReadExt + Unpin>(
+/// Reads QMP monitor lines, skipping asynchronous event lines until a command reply arrives.
+pub async fn read_qmp_response<R: AsyncBufReadExt + Unpin>(
     lines: &mut tokio::io::Lines<R>,
 ) -> Result<String, VmError> {
     for _ in 0..32 {
@@ -485,8 +498,7 @@ impl VmBackend for QemuDesktopBackend {
             let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
                 .await
                 .map_err(|source| VmError::io("read qemu-argv.json", source))?;
-            let argv: Vec<String> = serde_json::from_slice(&argv_raw)
-                .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
+            let argv = parse_qemu_argv_json(&argv_raw)?;
             // Check before starting swtpm, which has its own entry, and before the handle forgets one
             // that was not reaped, also if this boot has no TPM.
             self.children.ensure_vacant(&handle.vm_id).await?;

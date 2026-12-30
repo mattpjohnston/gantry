@@ -696,7 +696,8 @@ fn build_actions_url(base: &Url, path: &str) -> Url {
     url
 }
 
-fn parse_scale_set_message(
+/// Decodes a `GetMessage` long-poll JSON envelope (tolerating an optional UTF-8 BOM).
+pub fn parse_scale_set_message(
     bytes: &[u8],
     endpoint: &str,
 ) -> Result<RunnerScaleSetMessage, ScaleSetError> {
