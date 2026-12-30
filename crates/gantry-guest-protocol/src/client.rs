@@ -50,6 +50,19 @@ struct Connection {
     closed: Arc<AtomicBool>,
 }
 
+impl Connection {
+    fn clear_pending(&self) {
+        // Drop `Pending` outside the mutex: dropping calls and routes wakes waiters inline.
+        let dropped = {
+            let Ok(mut guard) = self.pending.lock() else {
+                return;
+            };
+            guard.take()
+        };
+        drop(dropped);
+    }
+}
+
 #[derive(Debug)]
 pub struct Reply {
     pub body: AgentResponse,
@@ -118,19 +131,26 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.client.pending()
+        let dropped = if let Ok(mut guard) = self.client.pending()
             && let Some(pending) = guard.as_mut()
             && pending
                 .routes
                 .get(&self.id)
                 .is_some_and(|r| r.request == self.request)
         {
-            pending.routes.remove(&self.id);
-            if let Err(error) = self.client.enqueue_cancel(pending, self.id) {
+            let route = pending.routes.remove(&self.id);
+            let taken = if let Err(error) = self.client.enqueue_cancel(pending, self.id) {
                 let _ = self.client.0.failure.set(error);
-                *guard = None;
-            }
-        }
+                guard.take()
+            } else {
+                None
+            };
+            Some((route, taken))
+        } else {
+            None
+        };
+        // Drop `Route` and `Pending` outside the mutex: both wake waiters inline.
+        drop(dropped);
     }
 }
 
@@ -326,9 +346,7 @@ impl GuestClient {
                             if let Err(error) = result {
                                 let _ = client.failure.set(error);
                             }
-                            if let Ok(mut pending) = client.pending.lock() {
-                                *pending = None;
-                            }
+                            client.clear_pending();
                         }
                         // Only queued cancels remain eligible after pending drops.
                         if !closed.load(Ordering::Acquire) {
@@ -346,9 +364,7 @@ impl GuestClient {
                     queue.close();
                     let _ = timeout(DRAIN_TIMEOUT, read).await;
                 }
-                if let Ok(mut pending) = client.pending.lock() {
-                    *pending = None;
-                }
+                client.clear_pending();
             }
         });
         client
@@ -358,9 +374,7 @@ impl GuestClient {
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         let _ = self.0.failure.set(Disconnected);
-        if let Ok(mut guard) = self.0.pending.lock() {
-            *guard = None;
-        }
+        self.0.clear_pending();
     }
 
     async fn reserve(&self) -> Result<mpsc::Permit<'_, Frame>> {
@@ -433,7 +447,13 @@ impl GuestClient {
             match frame.kind {
                 FrameKind::WindowUpdate => {
                     let increment = frame.payload.try_into().map_err(|_| Invalid)?;
-                    return route.send.update(u32::from_be_bytes(increment));
+                    let send = route.send.clone();
+                    // `send.update` wakes blocked producers inline, which may re-enter `pending()`.
+                    drop(guard);
+                    return match send.update(u32::from_be_bytes(increment)) {
+                        Ok(()) | Err(ProtocolError::StreamClosed) => Ok(()),
+                        Err(error) => Err(error),
+                    };
                 }
                 FrameKind::StreamClose if route.accepts_close && frame.payload.is_empty() => {
                     if let Some(route) = routes.remove(&id) {
@@ -447,7 +467,10 @@ impl GuestClient {
                     || (kind == FrameKind::ExecStderr && route.kind == FrameKind::ExecStdout) =>
                 {
                     route.receive.try_consume(frame.payload_len()?)?;
-                    let _ = route.events.try_send(StreamEvent::Data(frame));
+                    let events = route.events.clone();
+                    // `try_send` wakes the output receiver inline, which may re-enter `pending()`.
+                    drop(guard);
+                    let _ = events.try_send(StreamEvent::Data(frame));
                 }
                 _ => return Err(Invalid),
             }

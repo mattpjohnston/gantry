@@ -1,6 +1,7 @@
 //! What a new daemon does with the leases of one that died.
 
 use std::fs;
+use std::future::poll_fn;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1135,12 +1136,46 @@ async fn a_panicking_screenshot_inside_a_run_destroys_its_vm_and_saves_an_undete
     stop_containment_server(&client, server).await
 }
 
+async fn spawn_queued_request(
+    manager: &Arc<LeaseManager>,
+    request: DaemonRequest,
+) -> TestResult<tokio::task::JoinHandle<DaemonResponse>> {
+    let queued = Arc::new(tokio::sync::Notify::new());
+    let was_queued = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn({
+        let manager = Arc::clone(manager);
+        let queued = Arc::clone(&queued);
+        let was_queued = Arc::clone(&was_queued);
+        async move {
+            let fut = manager.handle(request);
+            let mut fut = std::pin::pin!(fut);
+            let mut polled = false;
+            poll_fn(|cx| {
+                let state = fut.as_mut().poll(cx);
+                if !polled {
+                    polled = true;
+                    was_queued.store(state.is_pending(), Ordering::Release);
+                    queued.notify_one();
+                }
+                state
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued.notified()).await?;
+    assert!(
+        was_queued.load(Ordering::Acquire),
+        "second request completed without queuing behind the active owner"
+    );
+    Ok(task)
+}
+
 #[tokio::test]
 async fn concurrent_waiter_during_panicking_execute_gets_exit_3_receipt() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let backend = Arc::new(FaultyBackend::new(Arc::default()));
     let guest = Arc::new(FakeGuest::default());
-    let (client, server, _) =
+    let (client, server, manager) =
         start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
 
     *backend
@@ -1161,23 +1196,16 @@ async fn concurrent_waiter_during_panicking_execute_gets_exit_3_receipt() -> Tes
     };
     backend.entered_screenshot.notified().await;
 
-    let second = {
-        let client = client.clone();
-        let run_req = run_req.clone();
-        tokio::spawn(async move { client.request(&run_req).await })
-    };
-    // Let the second request reach `slot.owner.lock_owned().await` before releasing the panic.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = spawn_queued_request(&manager, run_req).await?;
     backend.release_screenshot.notify_one();
 
     let first_err = first
         .await?
         .err()
         .ok_or("first run should return undetermined")?;
-    let second_err = second
-        .await?
-        .err()
-        .ok_or("queued waiter should return undetermined, not 70")?;
+    let DaemonResponse::Error(second_err) = second.await? else {
+        return Err("queued waiter should return undetermined, not 70 or ok".into());
+    };
     let first_receipt = first_err
         .receipt
         .as_deref()
@@ -1206,7 +1234,7 @@ async fn concurrent_waiter_during_panicking_start_gets_exit_3_receipt() -> TestR
     let tmp = tempfile::tempdir()?;
     let backend = Arc::new(FaultyBackend::new(Arc::default()));
     let guest = Arc::new(FakeGuest::default());
-    let (client, server, _) =
+    let (client, server, manager) =
         start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
 
     backend.panic_boot.store(true, Ordering::Release);
@@ -1224,23 +1252,16 @@ async fn concurrent_waiter_during_panicking_start_gets_exit_3_receipt() -> TestR
     };
     backend.entered_boot.notified().await;
 
-    let second = {
-        let client = client.clone();
-        let run_req = run_req.clone();
-        tokio::spawn(async move { client.request(&run_req).await })
-    };
-    // Let the second request reach `slot.owner.lock_owned().await` before releasing the panic.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = spawn_queued_request(&manager, run_req).await?;
     backend.release_boot.notify_one();
 
     let first_err = first
         .await?
         .err()
         .ok_or("first run should return undetermined")?;
-    let second_err = second
-        .await?
-        .err()
-        .ok_or("queued waiter should return undetermined, not 70")?;
+    let DaemonResponse::Error(second_err) = second.await? else {
+        return Err("queued waiter should return undetermined, not 70 or ok".into());
+    };
     let first_receipt = first_err
         .receipt
         .as_deref()

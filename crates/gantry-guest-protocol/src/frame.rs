@@ -194,18 +194,28 @@ impl WindowTracker {
     }
 
     fn change(&self, amount: u32, op: fn(u32, u32) -> Option<u32>) -> Result<()> {
-        if amount == 0
-            || !self.0.send_if_modified(|credit| {
-                let Some(next) = credit.and_then(|v| op(v, amount)) else {
-                    return false;
-                };
-                *credit = Some(next);
-                true
-            })
-        {
+        if amount == 0 {
             return Err(ProtocolError::Credit);
         }
-        Ok(())
+        let mut closed = false;
+        let modified = self.0.send_if_modified(|credit| {
+            let Some(current) = *credit else {
+                closed = true;
+                return false;
+            };
+            let Some(next) = op(current, amount) else {
+                return false;
+            };
+            *credit = Some(next);
+            true
+        });
+        if modified {
+            Ok(())
+        } else if closed {
+            Err(ProtocolError::StreamClosed)
+        } else {
+            Err(ProtocolError::Credit)
+        }
     }
 
     pub fn update(&self, increment: u32) -> Result<()> {
