@@ -49,8 +49,8 @@ fn policy_plan_normalizes_capacity_and_repository_rules() -> TestResult {
     cfg.host.trust_tier = TrustTier::Trusted;
     let trusted = cfg.to_plan()?;
     assert!(!trusted.peer_guard_active);
-    assert!(trusted.peer_denied_events.is_empty());
-    assert!(trusted.peer_denied_workflow_keywords.is_empty());
+    assert_eq!(trusted.peer_denied_events, Vec::<String>::new());
+    assert_eq!(trusted.peer_denied_workflow_keywords, Vec::<String>::new());
     assert_eq!(trusted.repositories, plan.repositories);
     Ok(())
 }

@@ -152,10 +152,9 @@ async fn run_and_create_print_the_live_daemons_plan_without_booting() -> TestRes
     let error: DaemonError = refused.json()?;
     assert_eq!(error.exit_code, GantryExitCode::PolicyDenied);
     assert!(error.receipt.is_none());
-    assert!(
-        LeaseStore::open_read_only(dir.join("state"))
-            .list(None)?
-            .is_empty()
+    assert_eq!(
+        LeaseStore::open_read_only(dir.join("state")).list(None)?,
+        Vec::new()
     );
     assert!(!dir.join("out").exists() && !dir.join("state/artifacts").exists());
     finish(&mut command("daemon stop"), "").await?.exits(0);

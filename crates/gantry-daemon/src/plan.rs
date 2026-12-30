@@ -413,16 +413,16 @@ pub(crate) fn planned_steps<'a>(
 
 fn vmm_launch(config: &DaemonConfig, vm: &VmSpec) -> Result<PlannedVmmLaunch, DaemonError> {
     let dir = &vm.runtime_dir;
-    let (binary, args, cloud_hypervisor_config) = match &vm.boot {
+    let (binary, driver_args, cloud_hypervisor_config) = match &vm.boot {
         BootSpec::LinuxDirect { .. } => {
             let payload = build_vm_config(vm, &dir.join("rootfs.raw"))?;
-            let args = vec![
+            let api_args = vec![
                 "--api-socket".to_owned(),
                 dir.join("ch-api.sock").display().to_string(),
             ];
             (
                 "cloud-hypervisor",
-                args,
+                api_args,
                 Some(serde_json::to_value(payload).map_err(io::Error::from)?),
             )
         }
@@ -441,8 +441,12 @@ fn vmm_launch(config: &DaemonConfig, vm: &VmSpec) -> Result<PlannedVmmLaunch, Da
             return Err(DaemonError::infra("macOS guests are not supported yet"));
         }
     };
-    let (program, argv) =
-        build_vmm_launch_argv(&config.cede_bin, vm.admission, Path::new(binary), &args);
+    let (program, argv) = build_vmm_launch_argv(
+        &config.cede_bin,
+        vm.admission,
+        Path::new(binary),
+        &driver_args,
+    );
     Ok(PlannedVmmLaunch {
         program,
         argv,

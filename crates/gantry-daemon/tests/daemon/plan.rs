@@ -104,7 +104,7 @@ async fn daemon_plan_resolves_flags_environment_and_policy_without_starting() ->
                 .arg(&cede);
             let output = timeout(Duration::from_secs(10), cmd.output()).await??;
             assert!(output.status.success(), "{output:?}");
-            assert!(output.stderr.is_empty());
+            assert_eq!(output.stderr, [] as [u8; 0]);
             assert_eq!(String::from_utf8(output.stdout)?, expected);
         }
         assert_eq!(fs::read_dir(dir)?.count(), 2);
@@ -130,7 +130,7 @@ async fn invalid_daemon_config_is_usage_even_with_an_admission_override() -> Tes
             .output()
             .await?;
         assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(String::from_utf8(output.stderr)?.contains(file));
         assert!(!dir.path().join("state").exists());
     }
@@ -148,10 +148,9 @@ async fn planned(host: &Host, request: &Value) -> TestResult<Box<RunPlan>> {
         return Err("expected a run plan".into());
     };
     assert_eq!(plan.schema, "gantry.run-plan/v1");
-    assert!(
-        LeaseStore::open_read_only(&host.config.state_dir)
-            .list(None)?
-            .is_empty()
+    assert_eq!(
+        LeaseStore::open_read_only(&host.config.state_dir).list(None)?,
+        Vec::new()
     );
     assert!(!host.config.state_dir.join("leases/planned-vm").exists());
     assert!(!host.config.state_dir.join("artifacts").exists());
@@ -328,10 +327,9 @@ async fn plan_errors_use_the_live_validation_and_leave_no_lease() -> TestResult 
         json!({"kind":"mac-os-vz", "bundle_path":"/bundle", "auxiliary_storage_path":"/aux"});
     let err = host.refused(json!({"type":"plan_run", "spec":run})).await?;
     assert_eq!(err.exit_code, GantryExitCode::InfraFailed);
-    assert!(
-        LeaseStore::open_read_only(&host.config.state_dir)
-            .list(None)?
-            .is_empty()
+    assert_eq!(
+        LeaseStore::open_read_only(&host.config.state_dir).list(None)?,
+        Vec::new()
     );
     host.stop().await
 }
