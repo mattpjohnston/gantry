@@ -6,8 +6,8 @@ mod guard;
 mod pressure;
 
 pub use config::{
-    AdmissionMode, ConfigError, GantryConfig, HostConfig, PolitenessConfig, RepoPoolConfig,
-    TrustTier,
+    AdmissionMode, ConfigError, GantryConfig, HostConfig, NormalizedHostPolicy, NormalizedRepoPool,
+    POLICY_PLAN_SCHEMA_V1, PolicyPlan, PolitenessConfig, RepoPoolConfig, TrustTier,
 };
 pub use guard::{JobDescriptor, TrustDecision, evaluate_job_trust};
 pub use pressure::{

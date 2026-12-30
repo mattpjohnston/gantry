@@ -5,11 +5,11 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use gantry_daemon::{DaemonError, DaemonRequest, ExecRequest};
+use gantry_daemon::{DaemonError, DaemonRequest, ExecRequest, LeasePlanInput};
 use gantry_guest_protocol::SecretEnv;
 use gantry_vm::{BootSpec, GantryExitCode, NetworkSpec, RunSpec};
 
-use crate::args::{Connection, CreateArgs, LeaseCommand, Network, SyncAction};
+use crate::args::{Connection, CreateArgs, LeaseCommand, Network, RunArgs, SyncAction};
 
 const DEFAULT_IDLE_SECS: u64 = 600;
 
@@ -20,10 +20,7 @@ pub(crate) fn usage(message: impl Into<String>) -> DaemonError {
 impl LeaseCommand {
     pub(crate) fn into_request(self) -> Result<(Connection, DaemonRequest), DaemonError> {
         Ok(match self {
-            Self::Run(args) => {
-                let spec = Box::new(run_spec(&args.spec)?);
-                (args.connection, DaemonRequest::Run { spec })
-            }
+            Self::Run(args) => run(args)?,
             Self::Create(args) => create(args)?,
             Self::Inspect(args) => (
                 args.connection,
@@ -110,6 +107,20 @@ impl LeaseCommand {
     }
 }
 
+fn run(args: RunArgs) -> Result<(Connection, DaemonRequest), DaemonError> {
+    let mut spec = Box::new(run_spec(&args.spec)?);
+    let request = if args.print_plan {
+        // The daemon only needs the names to plan a run. Keep values off the wire too.
+        for value in spec.secret_env.values_mut() {
+            value.clear();
+        }
+        DaemonRequest::PlanRun { spec }
+    } else {
+        DaemonRequest::Run { spec }
+    };
+    Ok((args.connection, request))
+}
+
 fn create(args: CreateArgs) -> Result<(Connection, DaemonRequest), DaemonError> {
     let network = match (args.network, args.vsock_cid) {
         (Network::None, None) => NetworkSpec::None,
@@ -121,7 +132,7 @@ fn create(args: CreateArgs) -> Result<(Connection, DaemonRequest), DaemonError> 
         (Network::None, Some(_)) => return Err(usage("--vsock-cid needs --network mediated")),
     };
     let boot = args.boot_json.as_deref().map(boot_spec).transpose()?;
-    let request = DaemonRequest::CreateLease {
+    let input = LeasePlanInput {
         owner: args.owner,
         idempotency_key: args.key,
         os: args.os.into(),
@@ -137,6 +148,25 @@ fn create(args: CreateArgs) -> Result<(Connection, DaemonRequest), DaemonError> 
             .idle_secs
             .unwrap_or_else(|| args.ttl_secs.min(DEFAULT_IDLE_SECS)),
         keep_on_fail_secs: args.keep_on_fail_secs,
+    };
+    let request = if args.print_plan {
+        DaemonRequest::PlanLease(Box::new(input))
+    } else {
+        DaemonRequest::CreateLease {
+            owner: input.owner,
+            idempotency_key: input.idempotency_key,
+            os: input.os,
+            template: input.template,
+            boot: input.boot,
+            vcpus: input.vcpus,
+            memory_mib: input.memory_mib,
+            network: input.network,
+            display: input.display,
+            clone_policy: input.clone_policy,
+            ttl_secs: input.ttl_secs,
+            idle_timeout_secs: input.idle_timeout_secs,
+            keep_on_fail_secs: input.keep_on_fail_secs,
+        }
     };
     Ok((args.connection, request))
 }

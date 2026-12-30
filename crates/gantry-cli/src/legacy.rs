@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
-use gantry_daemon::{DaemonConfig, DaemonError, verify_template};
+use gantry_daemon::{DaemonConfig, DaemonError, resolve_daemon_target, verify_template};
 use gantry_policy::{
     GantryConfig, PolitenessConfig, TrustTier, evaluate_capacity, sample_linux_pressure,
 };
@@ -19,7 +19,7 @@ use gantry_vm::{
 };
 use serde::Serialize;
 
-use crate::args::{CliGuestOs, default_state_dir};
+use crate::args::CliGuestOs;
 use crate::format::{print, print_json};
 use crate::request::usage;
 
@@ -124,6 +124,9 @@ impl From<CliTrustTier> for TrustTier {
 pub(crate) enum ConfigAction {
     /// Parse and verify configuration invariants.
     Check {
+        /// Print the normalized policy as JSON.
+        #[arg(long, alias = "print-configure")]
+        print_plan: bool,
         /// Path to `gantry.toml`.
         #[arg(default_value = "gantry.toml")]
         path: PathBuf,
@@ -212,8 +215,13 @@ pub(crate) async fn run(command: HostCommand) -> Result<(), DaemonError> {
             force,
         } => run_init(&repos, host_name, trust_tier.into(), &output, force),
         HostCommand::Config {
-            action: ConfigAction::Check { path, json },
-        } => run_config_check(&path, json),
+            action:
+                ConfigAction::Check {
+                    path,
+                    json,
+                    print_plan,
+                },
+        } => run_config_check(&path, json, print_plan),
         HostCommand::Firewall {
             action:
                 FirewallAction::Preview {
@@ -236,8 +244,9 @@ pub(crate) async fn run(command: HostCommand) -> Result<(), DaemonError> {
                     json,
                 },
         } => {
-            let templates_dir = templates_dir
-                .unwrap_or_else(|| DaemonConfig::new(default_state_dir(state_dir)).templates_dir);
+            let templates_dir = templates_dir.unwrap_or_else(|| {
+                DaemonConfig::new(resolve_daemon_target(state_dir.as_deref(), None).0).templates_dir
+            });
             run_template_verify(name, templates_dir, json).await
         }
     };
@@ -512,11 +521,16 @@ fn run_init(
     Ok(print(&format!("Wrote {}\n", output.display()))?)
 }
 
-fn run_config_check(path: &Path, json: bool) -> Result<()> {
+fn run_config_check(path: &Path, json: bool, print_plan: bool) -> Result<()> {
     let shown = path.display();
     let raw = fs::read_to_string(path).map_err(|err| usage(format!("reading {shown}: {err}")))?;
     let cfg = GantryConfig::from_toml_str(&raw).map_err(|err| usage(format!("{shown}: {err}")))?;
-    if json {
+    if print_plan {
+        let plan = cfg
+            .to_plan()
+            .map_err(|err| usage(format!("{shown}: {err}")))?;
+        print_json(&plan)?;
+    } else if json {
         print_json(&cfg)?;
     } else {
         print(&format!(

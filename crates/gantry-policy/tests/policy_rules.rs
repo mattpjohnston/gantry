@@ -9,6 +9,64 @@ use gantry_policy::{
 type TestResult = Result<(), Box<dyn Error>>;
 
 #[test]
+fn policy_plan_normalizes_capacity_and_repository_rules() -> TestResult {
+    let mut cfg = GantryConfig::starter(
+        "  worker  ",
+        TrustTier::UnprivilegedPeer,
+        &["Z/b".into(), "a/b".into(), "A/b".into()],
+    )?;
+    cfg.host.vcpus_per_slot = u32::MAX;
+    cfg.repositories[1].label = "alpha".into();
+    cfg.repositories[2].label = "beta".into();
+    let pool = &mut cfg.repositories[1];
+    pool.allow_workflows = vec!["tests".into(), "ci".into(), "tests".into()];
+    pool.deny_workflows = vec!["release".into(), "deploy".into(), "deploy".into()];
+    pool.deny_events = vec!["push".into(), "push".into(), "fork".into()];
+    let plan = cfg.to_plan()?;
+    assert_eq!(plan.schema, "gantry.policy-plan/v1");
+    assert_eq!(plan.host.name, "worker");
+    assert_eq!(plan.host.total_vcpus, 2 * u64::from(u32::MAX));
+    assert_eq!(plan.host.total_memory_mib, 8192);
+    assert_eq!(plan.politeness, cfg.politeness);
+    let first = &plan.repositories[0];
+    assert_eq!(first.repo, "a/b");
+    assert_eq!(first.allow_workflows, ["ci", "tests"]);
+    assert_eq!(first.deny_workflows, ["deploy", "release"]);
+    assert_eq!(first.deny_events, ["fork", "push"]);
+    assert_eq!(plan.repositories[1].repo, "A/b");
+    assert_eq!(plan.repositories[2].repo, "Z/b");
+    cfg.repositories.reverse();
+    assert_eq!(cfg.to_plan()?, plan);
+    assert!(plan.peer_guard_active);
+    assert_eq!(
+        plan.peer_denied_events,
+        ["release", "deployment", "deployment_status"]
+    );
+    assert_eq!(
+        plan.peer_denied_workflow_keywords,
+        ["release", "deploy", "publish", "prod"]
+    );
+    cfg.host.trust_tier = TrustTier::Trusted;
+    let trusted = cfg.to_plan()?;
+    assert!(!trusted.peer_guard_active);
+    assert!(trusted.peer_denied_events.is_empty());
+    assert!(trusted.peer_denied_workflow_keywords.is_empty());
+    assert_eq!(trusted.repositories, plan.repositories);
+    Ok(())
+}
+
+#[test]
+fn policy_plan_rejects_invalid_or_overflowing_capacity() -> TestResult {
+    let mut cfg = GantryConfig::starter("worker", TrustTier::Trusted, &["a/b".into()])?;
+    cfg.host.max_slots = 0;
+    assert!(cfg.to_plan().is_err());
+    cfg.host.max_slots = 2;
+    cfg.host.memory_mib_per_slot = u64::MAX;
+    assert!(cfg.to_plan().is_err());
+    Ok(())
+}
+
+#[test]
 fn starter_config_roundtrips_and_rejects_invalid_values() -> TestResult {
     let cfg = GantryConfig::starter(
         "ws",

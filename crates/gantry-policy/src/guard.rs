@@ -2,8 +2,8 @@ use serde::Serialize;
 
 use crate::config::{RepoPoolConfig, TrustTier};
 
-const PEER_DENIED_EVENTS: &[&str] = &["release", "deployment", "deployment_status"];
-const PEER_DENIED_WORKFLOW_KEYWORDS: &[&str] = &["release", "deploy", "publish", "prod"];
+pub(crate) const PEER_DENIED_EVENTS: &[&str] = &["release", "deployment", "deployment_status"];
+pub(crate) const PEER_DENIED_WORKFLOW_KEYWORDS: &[&str] = &["release", "deploy", "publish", "prod"];
 
 /// Metadata extracted from a GitHub scale-set `JobAvailable` message prior to `AcquireJobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]

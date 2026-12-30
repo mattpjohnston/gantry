@@ -7,14 +7,15 @@ use std::sync::atomic::Ordering;
 
 use gantry_guest_protocol::{AgentRequest, DesktopState, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
-    GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
+    GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec,
     ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
 };
 use tokio::time::Instant;
 
 use crate::guest::{self, ExecResult};
 use crate::manager::{DesktopWait, Ending, Held, LeaseManager, new_receipt, save_receipt};
-use crate::ops::{AUTO_GUEST_LIMIT, ScreenshotCall, absolute, empty_dir};
+use crate::ops::{AUTO_GUEST_LIMIT, ScreenshotCall, empty_dir};
+use crate::plan::{self, PlannedRunStep};
 use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_output_bytes};
 use crate::server::spawn_contained;
 
@@ -53,12 +54,7 @@ impl LeaseManager {
         spec: &RunSpec,
     ) -> Result<DaemonResponse, DaemonError> {
         // Find mistakes in host paths before booting a VM.
-        for dir in [&spec.workspace_in, &spec.workspace_out]
-            .into_iter()
-            .flatten()
-        {
-            absolute(dir)?;
-        }
+        plan::validate_workspace_paths(spec)?;
         if let Some(dir) = spec.workspace_in.as_ref().filter(|dir| !dir.is_dir()) {
             let message = format!("workspace_in {} is not a directory", dir.display());
             return Err(DaemonError::usage(message));
@@ -213,16 +209,6 @@ impl LeaseManager {
         }
     }
 
-    fn guest_workspace(&self, os: GuestOs) -> String {
-        let default = if os == GuestOs::Windows {
-            r"C:\workspace"
-        } else {
-            "/workspace"
-        };
-        let configured = self.config.guest_workspace.clone();
-        configured.unwrap_or_else(|| default.to_owned())
-    }
-
     async fn steps(
         &self,
         held: &Held,
@@ -230,21 +216,16 @@ impl LeaseManager {
         evidence: &mut Evidence,
     ) -> Result<(), DaemonError> {
         let client = client(held)?;
-        let workspace = self.guest_workspace(spec.os);
+        let workspace = plan::guest_workspace(&self.config, spec.os);
         if let Some(host_dir) = &spec.workspace_in {
             guest::sync_in(&client, host_dir, &workspace).await?;
         }
-        // Steps start in the workspace if there is one.
-        let cwd = |cwd: &Option<PathBuf>| match cwd {
-            Some(dir) => Some(dir.to_string_lossy().into_owned()),
-            None => spec.workspace_in.as_ref().map(|_| workspace.clone()),
-        };
         let secret_env = SecretEnv(spec.secret_env.clone());
-        for (index, step) in spec.steps.iter().enumerate() {
+        for (index, step) in plan::planned_steps(spec, &workspace).enumerate() {
             let result = match step {
-                RunStep::Exec {
+                PlannedRunStep::Exec {
                     argv,
-                    cwd: dir,
+                    cwd,
                     env,
                     timeout_secs,
                     allow_nonzero,
@@ -252,11 +233,11 @@ impl LeaseManager {
                     let args = ExecRequest {
                         lease_id: held.lease.lease_id.clone(),
                         owner: spec.owner.clone(),
-                        argv: argv.clone(),
-                        cwd: cwd(dir),
-                        env: env.clone(),
+                        argv,
+                        cwd,
+                        env,
                         secret_env: secret_env.clone(),
-                        timeout_secs: *timeout_secs,
+                        timeout_secs,
                         session: ExecSession::Headless,
                         max_output_bytes: default_max_output_bytes(),
                     };
@@ -264,7 +245,7 @@ impl LeaseManager {
                     let recorded = evidence.record(held, index, &result);
                     match result.exit_code {
                         GantryExitCode::Ok => recorded,
-                        GantryExitCode::GuestNonZero if *allow_nonzero => recorded,
+                        GantryExitCode::GuestNonZero if allow_nonzero => recorded,
                         GantryExitCode::Undetermined => {
                             // The command may still run, also if its output cannot be saved.
                             client.close();
@@ -277,9 +258,9 @@ impl LeaseManager {
                         exit_code => recorded.and(Err(DaemonError::new(exit_code, result.detail))),
                     }
                 }
-                RunStep::GuiLaunch {
+                PlannedRunStep::GuiLaunch {
                     argv,
-                    cwd: dir,
+                    cwd,
                     env,
                     wait_ms,
                 } => {
@@ -291,13 +272,13 @@ impl LeaseManager {
                     )
                     .await?;
                     let request = AgentRequest::GuiLaunch {
-                        argv: argv.clone(),
-                        cwd: cwd(dir),
-                        env: env.clone(),
+                        argv,
+                        cwd,
+                        env,
                         secret_env: secret_env.clone(),
-                        wait_ms: *wait_ms,
+                        wait_ms,
                     };
-                    match guest::gui_launch(&client, request, *wait_ms).await {
+                    match guest::gui_launch(&client, request, wait_ms).await {
                         guest::GuiLaunchReply::Launched { desktop_state, .. } => {
                             evidence.desktop = Some(desktop_state);
                             Ok(())
@@ -313,8 +294,8 @@ impl LeaseManager {
                         }
                     }
                 }
-                RunStep::Screenshot { name, source } => {
-                    self.capture_step(held, &client, name, *source, evidence)
+                PlannedRunStep::Screenshot { name, source } => {
+                    self.capture_step(held, &client, &name, source, evidence)
                         .await
                 }
             };
@@ -390,7 +371,12 @@ impl LeaseManager {
             return Ok(());
         };
         fs::create_dir_all(host_dir)?;
-        guest::sync_out(&client(held)?, &self.guest_workspace(spec.os), host_dir).await?;
+        guest::sync_out(
+            &client(held)?,
+            &plan::guest_workspace(&self.config, spec.os),
+            host_dir,
+        )
+        .await?;
         if let Some(baseline) = spec.workspace_in.as_ref().filter(|_| spec.compute_diff) {
             let diff_path = artifact_dir(held)?.join("workspace.diff");
             guest::write_diff(baseline, host_dir, &diff_path, spec.os != GuestOs::Windows).await?;

@@ -14,8 +14,8 @@ use gantry_guest_protocol::{
 use gantry_policy::{AdmissionMode, PolitenessConfig, evaluate_capacity, sample_linux_pressure};
 use gantry_vm::{
     AdmissionWrapper, BootSpec, CreateLeaseRequest, DisplaySpec, GantryExitCode, GantryReceipt,
-    GuestOs, GuestWorkload, LaunchMode, LeaseRecord, LeaseState, LeaseStore, NetworkSpec, RunSpec,
-    VmBackend, VmError, VmHandle, VmRuntimeState, VmSpec, check_owner_permission, now_epoch_secs,
+    GuestOs, LaunchMode, LeaseRecord, LeaseState, LeaseStore, RunSpec, VmBackend, VmError,
+    VmHandle, VmRuntimeState, check_owner_permission, now_epoch_secs,
     preserve_runtime_files_for_forensics, remove_dir_if_exists, remove_kept_subdir_if_vacant,
     resolve_recorded_launch,
 };
@@ -27,13 +27,13 @@ use uuid::Uuid;
 
 use crate::cede_pause::{CedePauseStatus, PauseProbe};
 use crate::guest::{self, GuestConnector};
+use crate::plan::{self, LeasePlanInput, RunPlan};
 use crate::protocol::DaemonError;
 use crate::run::FinishedRun;
 use crate::server::private_dir;
-use crate::templates::load_template;
 
 /// Memory for the VMM itself on top of guest memory.
-const VMM_OVERHEAD_MIB: u32 = 512;
+pub(crate) const VMM_OVERHEAD_MIB: u32 = 512;
 /// Exit code of `cede run` when it refuses a job for lack of capacity.
 const CEDE_DEFERRED: i32 = 75;
 /// How long a guest may take to power off before its disk is kept.
@@ -589,59 +589,40 @@ impl LeaseManager {
 
     /// Resolves the image and the driver of `spec`.
     fn resolve(&self, spec: &RunSpec) -> Result<(BootSpec, VmConfig), DaemonError> {
-        spec.validate()?;
-        let egress_mode = match spec.network {
-            NetworkSpec::None => "none",
-            NetworkSpec::Mediated { .. } => "mediated",
-            NetworkSpec::Filtered(_) => {
-                return Err(DaemonError::new(
-                    GantryExitCode::PolicyDenied,
-                    "`filtered` networking is not enforced yet (Milestone 4), because \
-                     gantryd cannot install per-VM egress enforcement; use `none` or `mediated`",
-                ));
-            }
-        };
-        let (boot, image_digest) = if let Some(name) = &spec.template {
-            let (dir, ovmf) = (&self.config.templates_dir, &self.config.ovmf_code_path);
-            let template = load_template(dir, name, ovmf)?;
-            if template.os != spec.os {
-                let message = format!("template `{name}` is for {:?}", template.os);
-                return Err(DaemonError::usage(message));
-            }
-            (template.boot, Some(template.image_digest))
-        } else {
-            let boot = spec.boot.clone();
-            (
-                boot.ok_or_else(|| DaemonError::usage("boot is missing"))?,
-                None,
-            )
-        };
-        let backend = match boot {
-            BootSpec::LinuxDirect { .. } => &self.backends.linux_direct,
-            BootSpec::QemuUefi { .. } => &self.backends.qemu_uefi,
-            BootSpec::MacOsVz { .. } => {
-                return Err(DaemonError::infra("macOS guests are not supported yet"));
-            }
-        };
-        // With the fields of `VmConfig`, all that `start` puts in the `VmSpec` of this request.
-        let fingerprint = serde_json::to_string(&(
-            &spec.template,
-            &boot,
-            &spec.network,
-            &spec.display,
-            &spec.clone_policy,
-        ))
-        .map_err(io::Error::from)?;
+        let (boot, resolved) = plan::resolve_spec_plan(
+            &self.config,
+            self.backends.linux_direct.name(),
+            self.backends.qemu_uefi.name(),
+            spec,
+        )?;
         let config = VmConfig {
             os: spec.os,
             memory_mib: spec.memory_mib.get(),
             vcpus: spec.vcpus.get(),
-            backend: backend.name().to_owned(),
-            image_digest,
-            egress_mode: Some(egress_mode.to_owned()),
-            fingerprint: Some(fingerprint),
+            backend: resolved.backend,
+            image_digest: resolved.image_digest,
+            egress_mode: Some(resolved.egress_mode),
+            fingerprint: Some(resolved.config_fingerprint),
         };
         Ok((boot, config))
+    }
+
+    pub fn plan_run(&self, spec: &RunSpec) -> Result<RunPlan, DaemonError> {
+        plan::plan_run_with_backends(
+            &self.config,
+            self.backends.linux_direct.name(),
+            self.backends.qemu_uefi.name(),
+            spec,
+        )
+    }
+
+    pub fn plan_lease(&self, input: &LeasePlanInput) -> Result<RunPlan, DaemonError> {
+        plan::plan_lease_with_backends(
+            &self.config,
+            self.backends.linux_direct.name(),
+            self.backends.qemu_uefi.name(),
+            input,
+        )
     }
 
     /// Creates a lease, or waits for the active one with the same idempotency key.
@@ -757,29 +738,13 @@ impl LeaseManager {
             lease.state = LeaseState::Preparing;
             lease.artifact_dir = Some(artifact_dir);
         })?;
-        let memory_mib = spec.memory_mib.get().saturating_add(VMM_OVERHEAD_MIB);
-        let mut vm_spec = VmSpec {
-            vm_id: id.clone(),
-            os: spec.os,
-            vcpus: spec.vcpus,
-            memory_mib: spec.memory_mib,
-            runtime_dir: held.lease.runtime_dir.clone(),
-            boot: reservation.boot.clone(),
-            network: spec.network.clone(),
-            display: spec.display,
-            clone_policy: spec.clone_policy,
-            admission: match self.config.admission {
-                AdmissionMode::Cede => AdmissionWrapper::Cede {
-                    need_mib: memory_mib,
-                    limit_mib: memory_mib,
-                    wait_secs: self.config.admission_wait_secs,
-                },
-                AdmissionMode::FallbackHost => AdmissionWrapper::Direct,
-            },
-            boot_timeout: None,
-            virtio_fs_socket: None,
-            workload: GuestWorkload::default(),
-        };
+        let mut vm_spec = plan::vm_spec(
+            &self.config,
+            spec,
+            reservation.boot.clone(),
+            id.clone(),
+            held.lease.runtime_dir.clone(),
+        );
         let mut handle = backend.prepare(&vm_spec).await?;
         handle.boot_id = Some(Uuid::new_v4().to_string());
         held.vm.handle = Some(handle.clone());
