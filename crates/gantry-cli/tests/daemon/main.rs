@@ -7,3 +7,4 @@ mod leases;
 mod runs;
 mod serve;
 mod support;
+mod vm;

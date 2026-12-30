@@ -1,7 +1,7 @@
 //! The command line.
 
 use std::env;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -42,10 +42,112 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
+    /// Manage the named `linux-vm` and `windows-vm` convenience leases (replaces `scripts/vm`).
+    Vm {
+        #[command(subcommand)]
+        action: VmAction,
+    },
     #[command(flatten)]
     Lease(LeaseCommand),
     #[command(flatten)]
     Host(HostCommand),
+}
+
+/// Named convenience VMs managed by `gantry vm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum VmName {
+    #[value(name = "linux-vm", alias = "linux")]
+    Linux,
+    #[value(name = "windows-vm", alias = "windows")]
+    Windows,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum VmAction {
+    /// Show both named VMs.
+    List(Connection),
+    /// Start a named VM and wait until SSH answers.
+    Start(VmStartArgs),
+    /// Stop a named VM cleanly.
+    Stop(VmStopArgs),
+    /// Discard every change on a named VM and return to its clean template.
+    Reset(VmTargetArgs),
+    /// Save a PNG screenshot of a running named VM.
+    Screenshot(VmScreenshotArgs),
+    /// Auto-start a named VM if off and forward stdio to its guest TCP port.
+    Proxy(VmProxyArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct VmTargetArgs {
+    /// VM name (`linux-vm`/`linux` or `windows-vm`/`windows`).
+    pub(crate) vm: VmName,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct VmStartArgs {
+    /// VM name (`linux-vm`/`linux` or `windows-vm`/`windows`).
+    pub(crate) vm: VmName,
+    /// Override vCPUs when creating a new VM lease.
+    #[arg(long)]
+    pub(crate) vcpus: Option<NonZeroU32>,
+    /// Override guest memory in MiB when creating a new VM lease.
+    #[arg(long)]
+    pub(crate) memory_mib: Option<NonZeroU32>,
+    /// Hard TTL for the VM lease in seconds.
+    #[arg(long, default_value_t = 14_400)]
+    pub(crate) ttl_secs: u64,
+    /// Idle timeout for the VM lease in seconds (defaults to 1800, capped at `--ttl-secs`).
+    #[arg(long)]
+    pub(crate) idle_secs: Option<u64>,
+    /// Guest TCP port checked for an SSH banner.
+    #[arg(long, default_value = "22")]
+    pub(crate) port: NonZeroU16,
+    /// Maximum seconds to wait for an SSH banner.
+    #[arg(long, default_value = "240")]
+    pub(crate) ssh_timeout_secs: NonZeroU64,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct VmStopArgs {
+    /// VM name (`linux-vm`/`linux` or `windows-vm`/`windows`).
+    pub(crate) vm: VmName,
+    /// Interrupt any operation in progress and force-destroy the VM lease.
+    #[arg(long)]
+    pub(crate) force: bool,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct VmScreenshotArgs {
+    /// VM name (`linux-vm`/`linux` or `windows-vm`/`windows`).
+    pub(crate) vm: VmName,
+    /// Output PNG path.
+    pub(crate) output: PathBuf,
+    /// Who captures it. `auto` asks the guest first.
+    #[arg(long, default_value = "auto", value_parser = parse_name::<ScreenshotCaptureMode>, value_name = "auto|guest|host")]
+    pub(crate) source: ScreenshotCaptureMode,
+    #[command(flatten)]
+    pub(crate) connection: Connection,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct VmProxyArgs {
+    /// VM name (`linux-vm`/`linux` or `windows-vm`/`windows`).
+    pub(crate) vm: VmName,
+    /// Guest TCP port to tunnel over stdio.
+    #[arg(long, default_value = "22")]
+    pub(crate) port: NonZeroU16,
+    /// Maximum seconds to wait for an SSH banner when booting a fresh VM.
+    #[arg(long, default_value = "240")]
+    pub(crate) ssh_timeout_secs: NonZeroU64,
+    #[command(flatten)]
+    pub(crate) target: DaemonTarget,
 }
 
 /// Where gantryd is.

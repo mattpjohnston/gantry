@@ -103,8 +103,14 @@ for module in virtio_pci virtio_blk ext4 vsock vmw_vsock_virtio_transport; do
   printf '%s\n' "$module" >> /etc/initramfs-tools/modules
 done
 printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/zz-gantry-resume
-: > /etc/machine-id
+printf 'uninitialized\n' > /etc/machine-id
 rm -f /etc/ssh/ssh_host_*_key*
+mkdir -p /etc/systemd/system/ssh.service.d
+cat > /etc/systemd/system/ssh.service.d/10-gantry-hostkeys.conf <<'DROPIN'
+[Service]
+ExecStartPre=/bin/sh -c 'ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A'
+DROPIN
+chmod 0644 /etc/systemd/system/ssh.service.d/10-gantry-hostkeys.conf
 # Keep dracut from waiting for the boot partitions omitted from rootfs.raw.
 if [ -d /etc/dracut.conf.d ]; then
   printf 'hostonly="no"\nhostonly_cmdline="no"\n' > /etc/dracut.conf.d/zz-gantry.conf

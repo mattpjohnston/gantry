@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::num::NonZeroU16;
 use std::path::{Path, absolute};
 use std::sync::Arc;
 
@@ -25,16 +26,36 @@ pub(crate) async fn call(
 ) -> Result<DaemonResponse, DaemonError> {
     let socket = target.socket();
     let mut result = DaemonClient::new(&socket).request(request).await;
-    if let Err(err) = &mut result
-        && err.exit_code == GantryExitCode::InfraFailed
-        && UnixStream::connect(&socket).await.is_err()
-    {
+    if let Err(err) = &mut result {
+        add_daemon_hint(err, &socket).await;
+    }
+    result
+}
+
+/// Opens a raw byte stream forwarded to `guest_port` inside the guest.
+pub(crate) async fn tcp_forward(
+    target: &DaemonTarget,
+    lease_id: &str,
+    owner: &str,
+    guest_port: NonZeroU16,
+) -> Result<UnixStream, DaemonError> {
+    let socket = target.socket();
+    let mut result = DaemonClient::new(&socket)
+        .tcp_forward(lease_id, owner, guest_port)
+        .await;
+    if let Err(err) = &mut result {
+        add_daemon_hint(err, &socket).await;
+    }
+    result
+}
+
+async fn add_daemon_hint(err: &mut DaemonError, socket: &Path) {
+    if err.exit_code == GantryExitCode::InfraFailed && UnixStream::connect(socket).await.is_err() {
         err.message.push_str(
             "; if gantryd is not running, start it with `gantry daemon serve` and the same \
              --state-dir and --socket",
         );
     }
-    result
 }
 
 /// Does what the `gantryd` program does.
