@@ -27,7 +27,7 @@ Gantry replaces those ad-hoc scripts with one calm, agent-first control plane ba
 Gantry composes with adjacent tools through narrow contracts without a shared database, compulsory daemon, or coupled release cycle:
 
 - **Cede** (optional) decides whether the host can afford a workload and enforces Linux cgroup v2 memory limits and freeze protection. Gantry launches VMMs inside Cede scopes when configured/available rather than building a competing host governor, and falls back to `Direct` admission when Cede is absent.
-- **Open Agent Platform (OAP)** owns agent sessions, host credential proxies (`SecretBackstop`), host-extracted diffs, Orbs, and publishing. Future Orb/VM coupling between OAP and Gantry remains explicitly open and undecided until OAP reaches Orbs; Gantry stays a small composable `--json` CLI and local Unix-socket daemon in the meantime.
+- **Open Agent Platform (OAP)** owns agent sessions, host credential proxies (`SecretBackstop`), host-extracted diffs, Orbs, and publishing. OAP/Gantry Orb or VM coupling is not planned; Gantry stays a small independent composable `--json` CLI and local Unix-socket daemon.
 - **Baro** owns historical performance investigation and incident reports. Gantry does not build a telemetry dashboard.
 - **Pace** owns AI quota and spend tracking.
 - **Passdown** owns verified cross-agent lessons and handoff notes.

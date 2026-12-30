@@ -50,11 +50,11 @@ Acceptance criteria:
 - Same `gantry run --spec ... --json` workflow executes a headless macOS GUI test with screenshot and a Linux `arm64` test on Apple Silicon, enforcing the 2-VM macOS cap cleanly.
 - Conformance tests pass across all enabled drivers and reject unsupported knobs loudly.
 
-## Milestone 3: Mediated egress hardening and agent control-plane integration
+## Milestone 3: Mediated egress hardening
 
 Tracked in [gantry#21](https://github.com/mattpjohnston/gantry/issues/21).
 
-**Goal:** Harden NIC-less `NetworkSpec::Mediated` host proxies against SSRF and credential-reflection pitfalls while keeping future agent-orchestrator coupling clean and unpremature.
+**Goal:** Harden NIC-less `NetworkSpec::Mediated` host proxies against SSRF and credential-reflection pitfalls.
 
 Deliverables:
 - Hardened `NetworkSpec::Mediated` secret-placeholder substitution:
@@ -63,7 +63,7 @@ Deliverables:
   - Fail closed with actionable `403` errors on unknown secret placeholders, naming the missing secret and listing available secret *names* (never values) so agents ask for the credential instead of working around it.
   - Keep secret host scopes orthogonal to general egress allowlists.
 - IPv6-embedded IPv4 SSRF canonicalization before evaluating host-side allowlists/blocks: NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`, both server and client), and IPv4-mapped/compatible IPv6.
-- **Open Agent Platform (OAP) coupling explicitly open / undecided:** do not commit to or implement `oap.runner.v2` or any OAP-specific Orb/VM wire protocol until OAP reaches Orbs. Continue exposing Gantry's small composable `--json` CLI, `gantry.receipt/v1` artifacts, and mode `0600` local Unix socket.
+- **No OAP coupling:** OAP-specific Orb/VM wire protocols (such as `oap.runner.v2`) are not planned. Continue exposing Gantry's small composable `--json` CLI, `gantry.receipt/v1` artifacts, and mode `0600` local Unix socket.
 
 Acceptance criteria:
 - `Mediated` proxy tests cover `Authorization: Basic` substitution, opt-in query replacement, unknown-placeholder `403` responses, and all IPv6-embedded IPv4 SSRF encodings with zero credential leakage.
@@ -95,7 +95,7 @@ Acceptance criteria:
 - Live RAM forking of active agent or desktop VMs (deferred until disk cloning and clean standby slots are measured and proven insufficient).
 - Promoting untrusted PR or local-agent build overlays into shared caches.
 - Running private repos, secrets, signing keys, or required checks on borrowed peer hardware.
-- Re-implementing Cede's host cgroup governor or OAP's agent control plane inside Gantry.
+- Re-implementing Cede's host cgroup governor or coupling Gantry to OAP's agent control plane.
 
 ## Preserved hard invariants
 

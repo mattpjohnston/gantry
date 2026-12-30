@@ -8,7 +8,7 @@ Keep machine JSON on stdout and human diagnostics on stderr when `--json` is set
 
 ## Agent and terminal CLI
 
-- Make CLI plus `--json` the primary contract for agents with shell access, and expose the same schema over a mode `0600` local Unix socket for local callers and daemons (any future OAP Orb/VM coupling remains open and undecided until OAP reaches Orbs).
+- Make CLI plus `--json` the primary contract for agents with shell access, and expose the same schema over a mode `0600` local Unix socket for local callers and daemons (no OAP-specific coupling is planned).
 - Keep any optional MCP adapter thin (at most four tools: `run`, `exec`, `inspect`, `destroy`) and return artifact paths plus short tails instead of dumping full logs into model context.
 - Keep policy and launch configuration declarative-only (no embedded JS engine). Expose a normalized plan dump (`--print-plan` / `--print-configure` parity, post-M1 hardening) so CLI and `gantryd` share one verified normalization contract.
 - Make fail-closed errors actionable: name the missing flag, unsupported backend knob, or unknown secret placeholder (listing available secret *names*, never values) and state the next step.

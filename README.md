@@ -15,7 +15,7 @@ Gantry shares **one agent-native lease, policy, guest-RPC, and receipt control p
 ## Portfolio Boundaries
 
 - **Cede (optional)** owns whole-host memory/PSI admission, cgroup v2 enforcement, and freeze protection across sessions, builds, and VMs. Gantry launches foreground VMM processes inside Cede scopes when installed and enabled, and keeps `AdmissionWrapper::Direct` (`FallbackHost`) first-class with zero hard dependency on Cede.
-- **Open Agent Platform (OAP)** owns agent sessions, host credential proxies (`SecretBackstop`), host-extracted diffs, Orbs, and publishing. Future Orb/VM coupling between OAP and Gantry remains explicitly open and undecided until OAP reaches Orbs.
+- **Open Agent Platform (OAP)** owns agent sessions, host credential proxies (`SecretBackstop`), host-extracted diffs, Orbs, and publishing. OAP/Gantry Orb or VM coupling is not planned; Gantry stays an independent composable `--json` CLI and local Unix-socket daemon.
 - **Gantry** owns disposable multi-OS VM lifecycles, owner-scoped leases/TTL/reconciliation, guest execution/GUI/screenshots, strict egress boundaries, host-observed receipts (`gantry.receipt/v1`), and optional GitHub Actions CI dispatch.
 
 ## Current Status (Milestone 1 Complete & Verified)
@@ -32,7 +32,7 @@ Implemented across all 7 workspace crates and verified live on `ws` (Live Proofs
 Not yet implemented (tracked in roadmap & GitHub issues):
 - Post-M1 hardening pass ([gantry#18](https://github.com/mattpjohnston/gantry/issues/18), [gantry#19](https://github.com/mattpjohnston/gantry/issues/19)).
 - Signed Swift `gantry-vz-helper`, `docs/BACKENDS.md` parity matrix, optional PID-1 Linux template, and flow-control hardening (Milestone 2, [gantry#20](https://github.com/mattpjohnston/gantry/issues/20)).
-- Hardened `Mediated` secret/SSRF rules, open OAP coupling decision, `gantry daemon stdio`, unprivileged userspace egress evaluation, GitHub Actions CI listener, optional Cache v2, and public-only peer pilot (Milestones 3–4, [gantry#21](https://github.com/mattpjohnston/gantry/issues/21)).
+- Hardened `Mediated` secret/SSRF rules, `gantry daemon stdio`, unprivileged userspace egress evaluation, GitHub Actions CI listener, optional Cache v2, and public-only peer pilot (Milestones 3–4, [gantry#21](https://github.com/mattpjohnston/gantry/issues/21)).
 
 ## Documentation
 
@@ -51,7 +51,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for acceptance criteria and exclusions:
 1. **M1 — Multi-OS Lease Core + Linux & Windows 11 on Linux KVM (complete):** Verified live across Cede and `Direct` Linux boots, Windows 11 Session 0/1 GUI + dual screenshots, 29-cycle crash/reconciliation stress, and `dotfiles/scripts/vm` cutover.
 2. **Post-M1 — Hardening & verification pass ([#18](https://github.com/mattpjohnston/gantry/issues/18), [#19](https://github.com/mattpjohnston/gantry/issues/19)):** Out-of-workspace `cargo-fuzz`, `deps-budget` + `tokio` trimming, `gantry template verify`, per-lease unwind containment, SSH/extraction confinement audit, interleaved `boot`/`exec`/`diff` + peak-RSS benchmarks, and normalized plan dump.
 3. **M2 — Apple Silicon Driver & Fast Headless Linux ([#20](https://github.com/mattpjohnston/gantry/issues/20)):** Signed Swift `gantry-vz-helper`, `DiskImageKit`, 2-VM macOS cap, `docs/BACKENDS.md` parity matrix + conformance tests, optional `<1 s` PID-1 Linux template, and guest-protocol flow-control hardening.
-4. **M3 — Mediated Egress Hardening & Agent Control-Plane Boundary ([#21](https://github.com/mattpjohnston/gantry/issues/21)):** `Authorization: Basic` substitution, opt-in query replacement, actionable unknown-secret `403`, IPv6-embedded IPv4 SSRF canonicalization, keeping OAP coupling open/undecided until OAP reaches Orbs.
+4. **M3 — Mediated Egress Hardening ([#21](https://github.com/mattpjohnston/gantry/issues/21)):** `Authorization: Basic` substitution, opt-in query replacement, actionable unknown-secret `403`, and IPv6-embedded IPv4 SSRF canonicalization.
 5. **M4 — Remote `stdio`, Cross-OS Filtered Egress & GitHub Actions CI ([#21](https://github.com/mattpjohnston/gantry/issues/21)):** `gantry daemon stdio`, userspace egress evaluation (`smoltcp` + synthetic DNS) vs. `CAP_NET_ADMIN` TAP+`nftables`, Rust vs. Go `actions/scaleset` live spike, trust-tier-separated scale sets, optional Cache v2, and public-only peer pilot.
 
 ## Verification
