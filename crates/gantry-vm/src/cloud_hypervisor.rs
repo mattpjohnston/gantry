@@ -27,6 +27,9 @@ use crate::lease::{has_exited, open_recorded_process};
 use crate::probe::{HostReadiness, probe_host_readiness};
 
 const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// `vm.create` and `vm.boot` synchronously read kernel/initrd, open cloned disks, and map guest
+/// memory; allow headroom for shared-host disk IO contention or brief Cede throttling.
+const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Cloud Hypervisor REST `vm.create` JSON configuration payload (v54+ compatible).
@@ -315,17 +318,31 @@ pub async fn clone_rootfs_cow(
 /// Sends an HTTP/1.1 `PUT` over a Unix socket without waiting for server EOF (safe against
 /// persistent `Connection: keep-alive` servers such as Cloud Hypervisor's `micro_http`).
 pub async fn unix_http_put(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
-    tokio::time::timeout(
-        HTTP_CONTROL_TIMEOUT,
-        unix_http_put_inner(socket, path, body),
-    )
-    .await
-    .map_err(|_| {
-        VmError::ControlProtocol(format!(
-            "PUT {path} timed out after {}s",
-            HTTP_CONTROL_TIMEOUT.as_secs()
-        ))
-    })?
+    unix_http_put_with_timeout(socket, path, body, HTTP_CONTROL_TIMEOUT, false).await
+}
+
+async fn unix_http_put_with_timeout(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    lease_capped: bool,
+) -> Result<(), VmError> {
+    let make_err = |msg: String| {
+        if lease_capped {
+            VmError::BootTimedOut(msg)
+        } else {
+            VmError::ControlProtocol(msg)
+        }
+    };
+    if timeout.is_zero() {
+        return Err(make_err(format!(
+            "PUT {path} skipped: boot timeout exceeded"
+        )));
+    }
+    tokio::time::timeout(timeout, unix_http_put_inner(socket, path, body))
+        .await
+        .map_err(|_| make_err(format!("PUT {path} timed out after {}s", timeout.as_secs())))?
 }
 
 async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
@@ -583,6 +600,9 @@ impl VmBackend for CloudHypervisorBackend {
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
+        let lease_deadline = spec
+            .boot_timeout
+            .and_then(|t| tokio::time::Instant::now().checked_add(t));
         let (program, args) = build_vmm_launch_argv(
             self.cede.binary(),
             spec.admission,
@@ -602,24 +622,48 @@ impl VmBackend for CloudHypervisorBackend {
                     source,
                 })?;
             let cede = self.cede.for_admission(spec.admission);
+            ensure_boot_deadline(lease_deadline, "launching cloud-hypervisor")?;
             let (children, boot_id) = (&self.children, handle.next_boot_id());
-            let vmm = launch_vmm(children, lock, handle, boot_id, &program, &args, cede).await?;
+            let cmd = LaunchCommand {
+                program: &program,
+                args: &args,
+                cede,
+                lease_deadline,
+            };
+            let vmm = launch_vmm(children, lock, handle, boot_id, &cmd).await?;
             started.push((children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
             held = None;
-            record_cede_job(handle, &vmm).await?;
+            record_cede_job(handle, &vmm, lease_deadline).await?;
 
-            let timeout = socket_wait_timeout(spec.admission);
-            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
-            unix_http_put(
+            ensure_boot_deadline(lease_deadline, "waiting for cloud-hypervisor socket")?;
+            wait_for_unix_socket_or_exit(
+                &handle.control_socket_path,
+                &vmm,
+                socket_wait_timeout(spec.admission),
+                lease_deadline,
+            )
+            .await?;
+            let (http_deadline, http_lease_capped) =
+                earlier_deadline(VM_BOOT_TIMEOUT, lease_deadline);
+            unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.create",
                 &config_bytes,
+                capped_timeout(VM_BOOT_TIMEOUT, http_deadline),
+                http_lease_capped,
             )
             .await?;
-            unix_http_put(&handle.control_socket_path, "/api/v1/vm.boot", b"").await
+            unix_http_put_with_timeout(
+                &handle.control_socket_path,
+                "/api/v1/vm.boot",
+                b"",
+                capped_timeout(VM_BOOT_TIMEOUT, http_deadline),
+                http_lease_capped,
+            )
+            .await
         }
         .await;
         match booted {
@@ -690,6 +734,30 @@ pub(crate) async fn run_to_completion<T: Send + 'static>(
         .map_err(|err| VmError::ControlProtocol(format!("background task: {err}")))?
 }
 
+/// Returns the earlier of `now + default` and `lease_deadline`, along with whether
+/// `lease_deadline` is the binding limit.
+fn earlier_deadline(
+    default: Duration,
+    lease_deadline: Option<tokio::time::Instant>,
+) -> (Option<tokio::time::Instant>, bool) {
+    match (
+        tokio::time::Instant::now().checked_add(default),
+        lease_deadline,
+    ) {
+        (Some(op), Some(lease)) if lease <= op => (Some(lease), true),
+        (Some(op), _) => (Some(op), false),
+        (None, Some(lease)) => (Some(lease), true),
+        (None, None) => (None, false),
+    }
+}
+
+fn capped_timeout(default: Duration, deadline: Option<tokio::time::Instant>) -> Duration {
+    match deadline {
+        Some(end) => default.min(end.saturating_duration_since(tokio::time::Instant::now())),
+        None => default,
+    }
+}
+
 pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {
     match admission {
         AdmissionWrapper::Direct => Duration::from_secs(10),
@@ -699,14 +767,48 @@ pub(crate) fn socket_wait_timeout(admission: AdmissionWrapper) -> Duration {
     }
 }
 
+pub(crate) fn ensure_boot_deadline(
+    deadline: Option<tokio::time::Instant>,
+    step: &str,
+) -> Result<(), VmError> {
+    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        return Err(VmError::BootTimedOut(format!(
+            "boot deadline exceeded before {step}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn wait_for_unix_socket_or_exit(
     path: &Path,
     owned: &OwnedChild,
-    timeout: Duration,
+    default_timeout: Duration,
+    lease_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), VmError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let now = tokio::time::Instant::now();
+    let (deadline, lease_capped) = earlier_deadline(default_timeout, lease_deadline);
+    let wait_secs = deadline
+        .map_or(default_timeout, |end| end.saturating_duration_since(now))
+        .as_secs();
+    let timed_out = || {
+        let message = format!(
+            "timed out after {wait_secs}s waiting for control socket {}",
+            path.display()
+        );
+        if lease_capped {
+            VmError::BootTimedOut(message)
+        } else {
+            VmError::ControlProtocol(message)
+        }
+    };
     loop {
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(timed_out());
+        }
         if path.exists() && UnixStream::connect(path).await.is_ok() {
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return Err(timed_out());
+            }
             return Ok(());
         }
         let exited = owned.child.lock().await.try_wait();
@@ -724,14 +826,15 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
                 ),
             });
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(VmError::ControlProtocol(format!(
-                "timed out after {}s waiting for control socket {}",
-                timeout.as_secs(),
-                path.display()
-            )));
+        let sleep_dur = match deadline {
+            Some(end) => Duration::from_millis(25)
+                .min(end.saturating_duration_since(tokio::time::Instant::now())),
+            None => Duration::from_millis(25),
+        };
+        if sleep_dur.is_zero() {
+            return Err(timed_out());
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 
@@ -1225,13 +1328,21 @@ fn announce_cede_job(line: &[u8], found: &watch::Sender<Option<String>>) {
 pub(crate) async fn record_cede_job(
     handle: &mut VmHandle,
     vmm: &OwnedChild,
+    lease_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), VmError> {
     let Some(client) = &vmm.cede else {
         return Ok(());
     };
-    handle.cede_job_id = client.job_id_within(CEDE_RECEIPT_TIMEOUT).await;
+    let (receipt_deadline, lease_capped) = earlier_deadline(CEDE_RECEIPT_TIMEOUT, lease_deadline);
+    let receipt_timeout = capped_timeout(CEDE_RECEIPT_TIMEOUT, receipt_deadline);
+    handle.cede_job_id = client.job_id_within(receipt_timeout).await;
     if handle.cede_job_id.is_none() {
-        let exited = vmm.exited_within(Duration::from_millis(250)).await?;
+        // Capture lease expiry before exit polling and stderr draining so diagnostic waits cannot
+        // turn an infrastructure failure into a timeout.
+        let lease_expired =
+            lease_capped && receipt_deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
+        let exit_wait = capped_timeout(Duration::from_millis(250), lease_deadline);
+        let exited = vmm.exited_within(exit_wait).await?;
         let detail = client.stderr_detail().await;
         return Err(match exited {
             Some(status) => VmError::CommandFailed {
@@ -1239,6 +1350,9 @@ pub(crate) async fn record_cede_job(
                 code: status.code().unwrap_or(-1),
                 stderr: format!("exited without a receipt ID{detail}"),
             },
+            None if lease_expired => VmError::BootTimedOut(format!(
+                "cede run printed no receipt ID before boot deadline{detail}"
+            )),
             None => VmError::ControlProtocol(format!("cede run printed no receipt ID{detail}")),
         });
     }
@@ -1380,8 +1494,16 @@ impl From<SpawnError> for VmError {
     }
 }
 
-/// Starts the VMM of `handle` and sets its launch mode and boot ID. Pass `cede` if `program` is
-/// `cede run`.
+/// Process invocation parameters shared by `launch_vmm` and `OwnedChildren::spawn`.
+pub(crate) struct LaunchCommand<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) args: &'a [String],
+    pub(crate) cede: Option<&'a CedeCli>,
+    pub(crate) lease_deadline: Option<tokio::time::Instant>,
+}
+
+/// Starts the VMM of `handle` and sets its launch mode and boot ID. Set `cmd.cede` if `cmd.program`
+/// is `cede run`.
 ///
 /// The VMM can run before anything about it is recorded. So the marker first reserves the launch,
 /// which protects the disk if this daemon dies or cannot write the marker again. The reservation
@@ -1392,9 +1514,7 @@ pub(crate) async fn launch_vmm(
     lock: &RuntimeDirLock,
     handle: &mut VmHandle,
     boot_id: String,
-    program: &Path,
-    args: &[String],
-    cede: Option<&CedeCli>,
+    cmd: &LaunchCommand<'_>,
 ) -> Result<Arc<OwnedChild>, VmError> {
     children.ensure_vacant(&handle.vm_id).await?;
     // Forget an earlier boot, or a retry after a failure below would use its ID again. A copy of the
@@ -1407,16 +1527,14 @@ pub(crate) async fn launch_vmm(
     }
     (handle.pid, handle.pid_start_ticks, handle.cede_job_id) = (None, None, None);
     handle.launch_mode = LaunchMode::Unknown;
-    let launch_mode = match cede {
+    let launch_mode = match cmd.cede {
         Some(_) => LaunchMode::Cede,
         None => LaunchMode::Direct,
     };
     lock.reserve_launch(handle, &boot_id, launch_mode)?;
     let socket = &handle.control_socket_path;
     let boot = Some(boot_id.clone());
-    let spawned = children
-        .spawn(handle, socket, program, args, cede, boot)
-        .await;
+    let spawned = children.spawn(handle, socket, boot, cmd).await;
     match spawned {
         Ok(vmm) => {
             (handle.boot_id, handle.launch_mode) = (Some(boot_id), launch_mode);
@@ -1441,8 +1559,8 @@ impl OwnedChildren {
         check_vacant(&*self.0.lock().await, vm_id)
     }
 
-    /// Starts `program` for `handle`, after removing a stale file at `socket`. Pass `cede` if
-    /// `program` is `cede run`.
+    /// Starts `cmd.program` for `handle`, after removing a stale file at `socket`. Set `cmd.cede`
+    /// if `cmd.program` is `cede run`.
     ///
     /// Does not use Tokio's `Command::spawn`, which can also fail after it created the process and
     /// does not say so. Here only the stderr pipe of a `cede run` client can fail after that.
@@ -1450,10 +1568,8 @@ impl OwnedChildren {
         &self,
         handle: &VmHandle,
         socket: &Path,
-        program: &Path,
-        args: &[String],
-        cede: Option<&CedeCli>,
         boot_id: Option<String>,
+        cmd: &LaunchCommand<'_>,
     ) -> Result<Arc<OwnedChild>, SpawnError> {
         let mut children = self.0.lock().await;
         check_vacant(&children, &handle.vm_id).map_err(SpawnError::NotStarted)?;
@@ -1466,9 +1582,12 @@ impl OwnedChildren {
                 source,
             }));
         }
-        let stderr = cede.map_or_else(Stdio::null, |_| Stdio::piped());
-        let mut child = std::process::Command::new(program)
-            .args(args)
+        // Recheck after locking and socket cleanup so contention cannot launch past the deadline.
+        ensure_boot_deadline(cmd.lease_deadline, "spawning process")
+            .map_err(SpawnError::NotStarted)?;
+        let stderr = cmd.cede.map_or_else(Stdio::null, |_| Stdio::piped());
+        let mut child = std::process::Command::new(cmd.program)
+            .args(cmd.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr)
@@ -1476,7 +1595,7 @@ impl OwnedChildren {
             .map_err(|err| {
                 SpawnError::NotStarted(VmError::MissingCapability(format!(
                     "failed to spawn `{}`: {err}",
-                    program.display()
+                    cmd.program.display()
                 )))
             })?;
         // Only a `cede run` child has a stderr pipe.
@@ -1490,7 +1609,7 @@ impl OwnedChildren {
                 tokio::task::spawn_blocking(move || child.wait());
                 return Err(SpawnError::LostClient(VmError::ControlProtocol(format!(
                     "lost the output of `{}`, so the VMM may still be running: {err}",
-                    program.display()
+                    cmd.program.display()
                 ))));
             }
         };
@@ -1502,7 +1621,8 @@ impl OwnedChildren {
             boot_id,
             runtime_dir: handle.runtime_dir.clone(),
             child: Mutex::new(child),
-            cede: cede
+            cede: cmd
+                .cede
                 .zip(stderr)
                 .map(|(cli, stderr)| CedeClient::attach(cli.clone(), stderr)),
         });
@@ -2428,6 +2548,24 @@ fn check_vacant(children: &HashMap<String, Arc<OwnedChild>>, vm_id: &str) -> Res
 /// stopped. If it fails or a child may still be running, the handle and the marker keep the PIDs and
 /// the Cede job so that `destroy` can clean up.
 pub(crate) async fn abort_boot(
+    handle: &mut VmHandle,
+    held: Option<RuntimeDirLock>,
+    started: &[(&OwnedChildren, Arc<OwnedChild>)],
+    err: VmError,
+) -> VmError {
+    let timed_out = matches!(err, VmError::BootTimedOut(_));
+    let err = abort_boot_cleanup(handle, held, started, err).await;
+    if timed_out {
+        match err {
+            VmError::BootTimedOut(_) => err,
+            other => VmError::BootTimedOut(other.to_string()),
+        }
+    } else {
+        err
+    }
+}
+
+async fn abort_boot_cleanup(
     handle: &mut VmHandle,
     held: Option<RuntimeDirLock>,
     started: &[(&OwnedChildren, Arc<OwnedChild>)],

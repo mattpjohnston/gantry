@@ -13,9 +13,10 @@ use crate::backend::{
     VmHandle, VmRuntimeState, VmSpec,
 };
 use crate::cloud_hypervisor::{
-    CedeCli, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
-    build_vmm_launch_argv, launch_vmm, record_cede_job, remove_path, run_to_completion,
-    socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm, wait_for_unix_socket_or_exit,
+    CedeCli, LaunchCommand, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
+    build_vmm_launch_argv, ensure_boot_deadline, launch_vmm, record_cede_job, remove_path,
+    run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
+    wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
 
@@ -499,6 +500,9 @@ impl VmBackend for QemuDesktopBackend {
     }
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
+        let lease_deadline = spec
+            .boot_timeout
+            .and_then(|t| tokio::time::Instant::now().checked_add(t));
         let (mut started, mut held) = (Vec::new(), None);
         let booted = async {
             let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle, &self.cede).await?);
@@ -527,44 +531,58 @@ impl VmBackend for QemuDesktopBackend {
                     format!("type=unixio,path={}", socket.display()),
                 ];
                 handle.clear_pids();
+                ensure_boot_deadline(lease_deadline, "launching swtpm")?;
                 lock.reserve_launch(handle, &boot_id, LaunchMode::Unknown)?;
                 // Never through Cede, whose job covers only the VMM.
-                let (swtpm_bin, boot) = (&self.swtpm, Some(boot_id.clone()));
-                let spawned = self
-                    .aux_children
-                    .spawn(handle, &socket, swtpm_bin, &swtpm_args, None, boot)
-                    .await;
+                let boot = Some(boot_id.clone());
+                let cmd = LaunchCommand {
+                    program: &self.swtpm,
+                    args: &swtpm_args,
+                    cede: None,
+                    lease_deadline,
+                };
+                let spawned = self.aux_children.spawn(handle, &socket, boot, &cmd).await;
                 let swtpm = spawned.map_err(|err| lock.give_up_reservation(handle, err.into()))?;
                 started.push((&self.aux_children, Arc::clone(&swtpm)));
                 handle.boot_id = Some(boot_id.clone());
                 (handle.aux_pid, handle.aux_pid_start_ticks) = (swtpm.pid, swtpm.start_ticks);
                 // This also ends the reservation: the VMM gets its own.
                 lock.write_marker(handle)?;
-                wait_for_unix_socket_or_exit(&socket, &swtpm, Duration::from_secs(5)).await?;
+                wait_for_unix_socket_or_exit(
+                    &socket,
+                    &swtpm,
+                    Duration::from_secs(5),
+                    lease_deadline,
+                )
+                .await?;
             }
 
             let (program, launch_args) =
                 build_vmm_launch_argv(self.cede.binary(), spec.admission, &self.qemu, &argv);
             let cede = self.cede.for_admission(spec.admission);
-            let vmm = launch_vmm(
-                &self.children,
-                lock,
-                handle,
-                boot_id,
-                &program,
-                &launch_args,
+            ensure_boot_deadline(lease_deadline, "launching qemu")?;
+            let cmd = LaunchCommand {
+                program: &program,
+                args: &launch_args,
                 cede,
-            )
-            .await?;
+                lease_deadline,
+            };
+            let vmm = launch_vmm(&self.children, lock, handle, boot_id, &cmd).await?;
             started.push((&self.children, Arc::clone(&vmm)));
             (handle.pid, handle.pid_start_ticks) = (vmm.pid, vmm.start_ticks);
             lock.write_launch_marker(handle, &vmm)?;
             // Cede can queue the VMM for minutes. Do not block other teardowns meanwhile.
             held = None;
-            record_cede_job(handle, &vmm).await?;
+            record_cede_job(handle, &vmm, lease_deadline).await?;
 
-            let timeout = socket_wait_timeout(spec.admission);
-            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
+            ensure_boot_deadline(lease_deadline, "waiting for qemu qmp socket")?;
+            wait_for_unix_socket_or_exit(
+                &handle.control_socket_path,
+                &vmm,
+                socket_wait_timeout(spec.admission),
+                lease_deadline,
+            )
+            .await
         }
         .await;
         match booted {

@@ -47,6 +47,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct FakeBackend {
     children: Mutex<HashMap<String, Child>>,
     pub(crate) boots: Mutex<Vec<AdmissionWrapper>>,
+    pub(crate) boot_timeouts: Mutex<Vec<Option<Duration>>>,
     /// `boot` fails with this exit code.
     pub(crate) refuse: Mutex<Option<i32>>,
     pub(crate) fail_destroy: AtomicBool,
@@ -57,6 +58,9 @@ pub(crate) struct FakeBackend {
     pub(crate) lose_ledger: Mutex<Option<PathBuf>>,
     pub(crate) no_display: AtomicBool,
     pub(crate) screenshot_delay: Mutex<Option<Duration>>,
+    pub(crate) prepare_delay: Mutex<Option<Duration>>,
+    pub(crate) lock_ledger_on_boot: Mutex<Option<(PathBuf, Duration)>>,
+    pub(crate) fail_boot_timed_out: AtomicBool,
 }
 
 #[async_trait]
@@ -74,6 +78,10 @@ impl VmBackend for FakeBackend {
     }
 
     async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+        let delay = *lock(&self.prepare_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let disk = spec.runtime_dir.join("rootfs.raw");
         let write = || {
             fs::create_dir_all(&spec.runtime_dir)?;
@@ -105,6 +113,7 @@ impl VmBackend for FakeBackend {
 
     async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
         lock(&self.boots).push(spec.admission);
+        lock(&self.boot_timeouts).push(spec.boot_timeout);
         let lose = || {
             let ledger = lock(&self.lose_ledger).take();
             ledger
@@ -114,6 +123,15 @@ impl VmBackend for FakeBackend {
                     source,
                 })
         };
+        if let Some((state_dir, time)) = lock(&self.lock_ledger_on_boot).take() {
+            lock_ledger(&state_dir, time).map_err(|source| VmError::Io {
+                op: "lock ledger",
+                source,
+            })?;
+        }
+        if self.fail_boot_timed_out.load(Ordering::Relaxed) {
+            return Err(VmError::BootTimedOut("boot deadline exceeded".to_owned()));
+        }
         if let Some(code) = *lock(&self.refuse) {
             lose()?;
             return Err(VmError::CommandFailed {

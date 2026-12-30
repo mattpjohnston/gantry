@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,9 @@ pub enum VmError {
 
     #[error("hypervisor control protocol error: {0}")]
     ControlProtocol(String),
+
+    #[error("VM boot timed out: {0}")]
+    BootTimedOut(String),
 }
 
 /// Guest operating system targeted by a VM lease.
@@ -177,6 +181,8 @@ pub struct VmSpec {
     pub display: DisplaySpec,
     pub clone_policy: ClonePolicy,
     pub admission: AdmissionWrapper,
+    /// Optional remaining startup budget (e.g. from a lease's hard TTL).
+    pub boot_timeout: Option<Duration>,
     pub virtio_fs_socket: Option<PathBuf>,
     pub workload: GuestWorkload,
 }
@@ -194,6 +200,7 @@ impl fmt::Debug for VmSpec {
             .field("display", &self.display)
             .field("clone_policy", &self.clone_policy)
             .field("admission", &self.admission)
+            .field("boot_timeout", &self.boot_timeout)
             .field("virtio_fs_socket", &self.virtio_fs_socket)
             .field("workload", &self.workload)
             .finish()

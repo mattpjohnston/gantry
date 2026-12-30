@@ -890,6 +890,106 @@ async fn the_hard_ttl_ends_a_run() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn boot_is_bounded_by_the_remaining_lease_ttl() -> TestResult {
+    let host = Host::start().await?;
+    *host
+        .backend
+        .prepare_delay
+        .lock()
+        .map_err(|err| err.to_string())? = Some(Duration::from_millis(600));
+    let changes = json!({"ttl_secs": 5, "idle_timeout_secs": 5});
+    let (receipt, _) = host.run(spec(json!([sh("true")]), changes)).await?;
+    assert_eq!(receipt.exit_code, 0);
+    let timeouts = host
+        .backend
+        .boot_timeouts
+        .lock()
+        .map_err(|err| err.to_string())?;
+    let [Some(timeout)] = timeouts.as_slice() else {
+        return Err(format!("expected one boot timeout, got {timeouts:?}").into());
+    };
+    assert!(
+        *timeout > Duration::ZERO && *timeout <= Duration::from_millis(4500),
+        "expected sub-second capped boot timeout <= 4.5s, got {timeout:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_error_is_not_reclassified_as_timed_out_by_slow_ledger_lock() -> TestResult {
+    let host = Host::start().await?;
+    *host.backend.refuse.lock().map_err(|err| err.to_string())? = Some(1);
+    *host
+        .backend
+        .lock_ledger_on_boot
+        .lock()
+        .map_err(|err| err.to_string())? =
+        Some((host.config.state_dir.clone(), Duration::from_millis(2500)));
+    let changes = json!({"ttl_secs": 2, "idle_timeout_secs": 2});
+    let err = host
+        .refused(json!({"type": "run", "spec": spec(json!([sh("true")]), changes)}))
+        .await?;
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (70, true)
+    );
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Released);
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_timed_out_error_exits_124_and_releases_lease() -> TestResult {
+    let host = Host::start().await?;
+    host.backend
+        .fail_boot_timed_out
+        .store(true, Ordering::Relaxed);
+    let err = host
+        .refused(json!({"type": "run", "spec": spec(json!([sh("true")]), json!({}))}))
+        .await?;
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (124, true)
+    );
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Released);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hard_ttl_during_prepare_cleans_up_prepared_disk() -> TestResult {
+    let host = Host::start().await?;
+    *host
+        .backend
+        .prepare_delay
+        .lock()
+        .map_err(|err| err.to_string())? = Some(Duration::from_millis(1200));
+    let changes = json!({"ttl_secs": 1, "idle_timeout_secs": 1});
+    let err = host
+        .refused(json!({"type": "run", "spec": spec(json!([sh("true")]), changes)}))
+        .await?;
+    let receipt = err.receipt.ok_or("no receipt")?;
+    assert_eq!(
+        (receipt.exit_code, receipt.host_observed.destroyed),
+        (124, true)
+    );
+    assert_eq!(
+        host.backend
+            .boots
+            .lock()
+            .map_err(|err| err.to_string())?
+            .len(),
+        0
+    );
+    let lease = host.only_lease()?;
+    assert_eq!(lease.state, LeaseState::Released);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
+    Ok(())
+}
+
 /// A kept disk has its own time limit, which starts when the VM ends.
 #[tokio::test]
 async fn a_disk_kept_after_the_hard_ttl_is_not_reaped_with_the_vm() -> TestResult {

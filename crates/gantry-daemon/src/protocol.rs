@@ -258,6 +258,7 @@ impl From<VmError> for DaemonError {
         let exit_code = match err {
             VmError::InvalidSpec(_) => GantryExitCode::Usage,
             VmError::PermissionDenied(_) => GantryExitCode::PolicyDenied,
+            VmError::BootTimedOut(_) => GantryExitCode::TimedOut,
             _ => GantryExitCode::InfraFailed,
         };
         Self::new(exit_code, err.to_string())
