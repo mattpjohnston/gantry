@@ -1,0 +1,49 @@
+[package]
+name = "gantry-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+gantry-daemon = { path = "../crates/gantry-daemon" }
+gantry-guest-protocol = { path = "../crates/gantry-guest-protocol" }
+gantry-scaleset = { path = "../crates/gantry-scaleset" }
+gantry-vm = { path = "../crates/gantry-vm" }
+libfuzzer-sys = "0.4"
+serde_json = "1.0"
+tempfile = "3.20"
+tokio = { version = "1.44", default-features = false, features = ["rt", "io-util"] }
+
+[[bin]]
+name = "guest_protocol_frame"
+path = "fuzz_targets/guest_protocol_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "workspace_extract"
+path = "fuzz_targets/workspace_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vmm_parsers"
+path = "fuzz_targets/vmm_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scaleset_messages"
+path = "fuzz_targets/scaleset_messages.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

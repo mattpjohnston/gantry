@@ -1,0 +1,4 @@
+{"QMP":{"version":{"qemu":{"major":10,"minor":0,"micro":0}},"capabilities":[]}}
+{"event":"RESUME","timestamp":{"seconds":1,"microseconds":0}}
+{"return":{}}
+{"error":{"class":"GenericError","desc":"command rejected"}}

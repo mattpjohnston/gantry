@@ -1,0 +1,1 @@
+{"sessionId": "11111111-2222-3333-4444-555555555555", "ownerName": "ws-host", "runnerScaleSet": {"id": 10, "name": "gantry-linux-x64", "runnerGroupId": 1, "labels": [{"type": "System", "name": "gantry-linux-x64"}]}, "messageQueueUrl": "https://pipelines.example.invalid/queue/messages?sig=canary", "messageQueueAccessToken": "canary"}

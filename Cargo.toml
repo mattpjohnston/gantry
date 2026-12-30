@@ -9,6 +9,7 @@ members = [
     "crates/gantry-vm",
     "crates/gantry-cli",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
