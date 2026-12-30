@@ -1048,7 +1048,7 @@ async fn boot_reports_a_stale_socket_that_it_cannot_remove() -> TestResult {
         fs::create_dir(&handle.control_socket_path)?;
         let error = host.backend.boot(&mut handle, &host.spec).await;
         assert!(
-            matches!(error, Err(VmError::Io { op, .. }) if op == "remove stale control socket"),
+            matches!(error, Err(VmError::Io { ref op, .. }) if op == "remove stale control socket"),
             "{error:?}"
         );
         assert_eq!(handle, unbooted(&handle));
@@ -1278,7 +1278,7 @@ async fn fail_second_marker_write(legacy: bool) -> TestResult {
 
     let error = host.backend.boot(&mut handle, &host.spec).await;
     assert!(
-        matches!(error, Err(VmError::Io { op, .. }) if op == "write .instance.json"),
+        matches!(error, Err(VmError::Io { ref op, .. }) if op == "write .instance.json"),
         "{error:?}; swtpm: {}",
         fs::read_to_string(swtpm.with_extension("err")).unwrap_or_default()
     );
@@ -1433,7 +1433,7 @@ async fn failed_marker_write_reaps_the_children() -> TestResult {
         fs::create_dir(handle.runtime_dir.join(".instance.json.tmp"))?;
         let error = host.backend.boot(&mut handle, &host.spec).await;
         assert!(
-            matches!(error, Err(VmError::Io { op, .. }) if op.contains(".instance.json")),
+            matches!(error, Err(VmError::Io { ref op, .. }) if op.contains(".instance.json")),
             "{error:?}"
         );
         assert_eq!(handle, unbooted(&handle));

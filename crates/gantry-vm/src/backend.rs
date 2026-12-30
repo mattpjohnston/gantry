@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -26,7 +27,7 @@ pub enum VmError {
 
     #[error("I/O error during `{op}`: {source}")]
     Io {
-        op: &'static str,
+        op: Cow<'static, str>,
         #[source]
         source: std::io::Error,
     },
@@ -43,6 +44,15 @@ pub enum VmError {
 
     #[error("VM boot timed out: {0}")]
     BootTimedOut(String),
+}
+
+impl VmError {
+    pub fn io(op: impl Into<Cow<'static, str>>, source: std::io::Error) -> Self {
+        Self::Io {
+            op: op.into(),
+            source,
+        }
+    }
 }
 
 /// Guest operating system targeted by a VM lease.

@@ -384,10 +384,7 @@ impl LeaseManager {
             store.save(&lease)
         });
         saved.map_err(|err| match err {
-            VmError::InvalidSpec(problem) => VmError::Io {
-                op: "update lease",
-                source: io::Error::other(problem),
-            },
+            VmError::InvalidSpec(problem) => VmError::io("update lease", io::Error::other(problem)),
             err => err,
         })
     }

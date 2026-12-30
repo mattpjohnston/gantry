@@ -275,10 +275,7 @@ pub async fn clone_rootfs_cow(
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|source| VmError::Io {
-                op: "create_dir_all(rootfs parent)",
-                source,
-            })?;
+            .map_err(|source| VmError::io("create_dir_all(rootfs parent)", source))?;
     }
 
     let reflink = Command::new("cp")
@@ -287,10 +284,7 @@ pub async fn clone_rootfs_cow(
         .arg(destination)
         .output()
         .await
-        .map_err(|source| VmError::Io {
-            op: "cp --reflink=always",
-            source,
-        })?;
+        .map_err(|source| VmError::io("cp --reflink=always", source))?;
 
     if reflink.status.success() {
         return Ok(true);
@@ -306,10 +300,7 @@ pub async fn clone_rootfs_cow(
         ClonePolicy::AllowFullCopy => {
             tokio::fs::copy(base_image, destination)
                 .await
-                .map_err(|source| VmError::Io {
-                    op: "copy base rootfs fallback",
-                    source,
-                })?;
+                .map_err(|source| VmError::io("copy base rootfs fallback", source))?;
             Ok(false)
         }
     }
@@ -348,10 +339,7 @@ async fn unix_http_put_with_timeout(
 async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
     let stream = UnixStream::connect(socket)
         .await
-        .map_err(|source| VmError::Io {
-            op: "connect cloud-hypervisor api socket",
-            source,
-        })?;
+        .map_err(|source| VmError::io("connect cloud-hypervisor api socket", source))?;
     let (reader, mut writer) = stream.into_split();
     let header = format!(
         "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -360,30 +348,24 @@ async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(
     writer
         .write_all(header.as_bytes())
         .await
-        .map_err(|source| VmError::Io {
-            op: "write cloud-hypervisor HTTP header",
-            source,
-        })?;
+        .map_err(|source| VmError::io("write cloud-hypervisor HTTP header", source))?;
     if !body.is_empty() {
-        writer.write_all(body).await.map_err(|source| VmError::Io {
-            op: "write cloud-hypervisor HTTP body",
-            source,
-        })?;
+        writer
+            .write_all(body)
+            .await
+            .map_err(|source| VmError::io("write cloud-hypervisor HTTP body", source))?;
     }
-    writer.flush().await.map_err(|source| VmError::Io {
-        op: "flush cloud-hypervisor HTTP request",
-        source,
-    })?;
+    writer
+        .flush()
+        .await
+        .map_err(|source| VmError::io("flush cloud-hypervisor HTTP request", source))?;
 
     let mut buf_reader = BufReader::new(reader);
     let mut status_line = String::new();
     let n = buf_reader
         .read_line(&mut status_line)
         .await
-        .map_err(|source| VmError::Io {
-            op: "read cloud-hypervisor HTTP status",
-            source,
-        })?;
+        .map_err(|source| VmError::io("read cloud-hypervisor HTTP status", source))?;
     if n == 0 {
         return Err(VmError::ControlProtocol(format!(
             "PUT {path} closed without HTTP status"
@@ -396,10 +378,7 @@ async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(
         let read = buf_reader
             .read_line(&mut line)
             .await
-            .map_err(|source| VmError::Io {
-                op: "read cloud-hypervisor HTTP header",
-                source,
-            })?;
+            .map_err(|source| VmError::io("read cloud-hypervisor HTTP header", source))?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -425,10 +404,7 @@ async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(
         buf_reader
             .read_exact(&mut resp_body)
             .await
-            .map_err(|source| VmError::Io {
-                op: "read cloud-hypervisor HTTP body",
-                source,
-            })?;
+            .map_err(|source| VmError::io("read cloud-hypervisor HTTP body", source))?;
     }
 
     if (200..300).contains(&status_code) {
@@ -538,10 +514,7 @@ impl CloudHypervisorBackend {
 
         tokio::fs::create_dir_all(&spec.runtime_dir)
             .await
-            .map_err(|source| VmError::Io {
-                op: "create_dir_all(runtime_dir)",
-                source,
-            })?;
+            .map_err(|source| VmError::io("create_dir_all(runtime_dir)", source))?;
 
         let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
@@ -554,10 +527,7 @@ impl CloudHypervisorBackend {
 
         tokio::fs::write(config_path, config_json)
             .await
-            .map_err(|source| VmError::Io {
-                op: "write vm-config.json",
-                source,
-            })?;
+            .map_err(|source| VmError::io("write vm-config.json", source))?;
 
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
@@ -617,10 +587,7 @@ impl VmBackend for CloudHypervisorBackend {
             let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle, &self.cede).await?);
             let config_bytes = tokio::fs::read(handle.runtime_dir.join("vm-config.json"))
                 .await
-                .map_err(|source| VmError::Io {
-                    op: "read vm-config.json",
-                    source,
-                })?;
+                .map_err(|source| VmError::io("read vm-config.json", source))?;
             let cede = self.cede.for_admission(spec.admission);
             ensure_boot_deadline(lease_deadline, "launching cloud-hypervisor")?;
             let (children, boot_id) = (&self.children, handle.next_boot_id());
@@ -812,10 +779,9 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
             return Ok(());
         }
         let exited = owned.child.lock().await.try_wait();
-        if let Some(status) = exited.map_err(|source| VmError::Io {
-            op: "try_wait vmm/admission launcher",
-            source,
-        })? {
+        if let Some(status) =
+            exited.map_err(|source| VmError::io("try_wait vmm/admission launcher", source))?
+        {
             return Err(VmError::CommandFailed {
                 cmd: "vmm/admission launcher".to_owned(),
                 code: status.code().unwrap_or(-1),
@@ -975,10 +941,7 @@ impl OwnedChild {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let exited = self.child.lock().await.try_wait();
-            let exited = exited.map_err(|source| VmError::Io {
-                op: "try_wait child process",
-                source,
-            })?;
+            let exited = exited.map_err(|source| VmError::io("try_wait child process", source))?;
             if exited.is_some() || tokio::time::Instant::now() >= deadline {
                 return Ok(exited);
             }
@@ -1073,10 +1036,7 @@ impl CedeCli {
         let output = tokio::time::timeout(CEDE_COMMAND_TIMEOUT, running)
             .await
             .unwrap_or_else(|elapsed| Err(elapsed.into()))
-            .map_err(|source| VmError::Io {
-                op: "run cede",
-                source,
-            })?;
+            .map_err(|source| VmError::io("run cede", source))?;
         if !output.status.success() {
             return Err(VmError::CommandFailed {
                 cmd: format!("cede {}", args.join(" ")),
@@ -1577,10 +1537,10 @@ impl OwnedChildren {
         if let Err(source) = std::fs::remove_file(socket)
             && source.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(SpawnError::NotStarted(VmError::Io {
-                op: "remove stale control socket",
+            return Err(SpawnError::NotStarted(VmError::io(
+                "remove stale control socket",
                 source,
-            }));
+            )));
         }
         // Recheck after locking and socket cleanup so contention cannot launch past the deadline.
         ensure_boot_deadline(cmd.lease_deadline, "spawning process")
@@ -1749,10 +1709,7 @@ impl OwnedChildren {
         // Poll, so that inspect and destroy can use the child while this waits.
         loop {
             let exited = owned.child.lock().await.try_wait();
-            if let Some(status) = exited.map_err(|source| VmError::Io {
-                op: "wait vmm child",
-                source,
-            })? {
+            if let Some(status) = exited.map_err(|source| VmError::io("wait vmm child", source))? {
                 if let Some(client) = &owned.cede {
                     client.confirm_stopped(status).await?;
                 }
@@ -2032,10 +1989,9 @@ impl RuntimeDirLock {
 
     /// Locks the directory, or returns `None` if it does not exist. Fails if that cannot be told.
     pub(crate) async fn acquire_existing(runtime_dir: &Path) -> Result<Option<Self>, VmError> {
-        let exists = runtime_dir.try_exists().map_err(|source| VmError::Io {
-            op: "find runtime directory",
-            source,
-        })?;
+        let exists = runtime_dir
+            .try_exists()
+            .map_err(|source| VmError::io("find runtime directory", source))?;
         if !exists {
             return Ok(None);
         }
@@ -2226,10 +2182,7 @@ impl RuntimeDirLock {
             .map_err(std::io::Error::from)
             .and_then(|raw| std::fs::write(&partial, raw))
             .and_then(|()| std::fs::rename(&partial, &self.marker_path))
-            .map_err(|source| VmError::Io {
-                op: "write .instance.json",
-                source,
-            })
+            .map_err(|source| VmError::io("write .instance.json", source))
     }
 
     /// See [`preserve_runtime_files_for_forensics`].
@@ -2292,10 +2245,7 @@ impl RuntimeDirLock {
         let partial = dir.join(partial_name(subdir));
         remove_path(&partial)?;
         let copy = || {
-            let failed = |source| VmError::Io {
-                op: "keep runtime files",
-                source,
-            };
+            let failed = |source| VmError::io("keep runtime files", source);
             copy_tree(dir, &partial, &[&kept, &partial]).map_err(failed)?;
             let copy = partial.join(disk_name);
             let kept_disk = regular_file(&copy)?
@@ -2357,10 +2307,8 @@ impl KeptProvenance {
         if regular_file(&path)?.is_none() {
             return Ok(None);
         }
-        let raw = std::fs::read(path).map_err(|source| VmError::Io {
-            op: "read .gantry-kept.json",
-            source,
-        })?;
+        let raw =
+            std::fs::read(path).map_err(|source| VmError::io("read .gantry-kept.json", source))?;
         Ok(serde_json::from_slice(&raw).ok())
     }
 
@@ -2373,10 +2321,7 @@ fn metadata_if_exists(path: &Path) -> Result<Option<std::fs::Metadata>, VmError>
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(VmError::Io {
-            op: "read metadata of runtime file",
-            source,
-        }),
+        Err(source) => Err(VmError::io("read metadata of runtime file", source)),
     }
 }
 
@@ -2510,10 +2455,7 @@ fn read_marker_file(path: &Path) -> Result<Option<InstanceMarker>, VmError> {
             .map(Some)
             .map_err(|err| VmError::ControlProtocol(format!("parse {}: {err}", path.display()))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(VmError::Io {
-            op: "read .instance.json",
-            source,
-        }),
+        Err(source) => Err(VmError::io("read .instance.json", source)),
     }
 }
 
@@ -2525,10 +2467,9 @@ pub(crate) fn remove_path(path: &Path) -> Result<(), VmError> {
         Err(err) => Err(err),
     };
     match removed {
-        Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(VmError::Io {
-            op: "remove runtime file",
-            source,
-        }),
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            Err(VmError::io("remove runtime file", source))
+        }
         _ => Ok(()),
     }
 }
@@ -2660,10 +2601,7 @@ async fn reap(owned: &OwnedChild, grace: Duration) -> Result<(), VmError> {
     #[cfg(not(target_os = "linux"))]
     let _ = grace;
     let killed = owned.child.lock().await.kill();
-    killed.map_err(|source| VmError::Io {
-        op: "kill child process",
-        source,
-    })?;
+    killed.map_err(|source| VmError::io("kill child process", source))?;
     match owned.exited_within(STOP_GRACE).await? {
         Some(_) => Ok(()),
         None => Err(VmError::ControlProtocol(format!(

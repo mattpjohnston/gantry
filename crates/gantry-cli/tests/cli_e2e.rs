@@ -842,7 +842,54 @@ fn assert_template_unreadable_exit_70(
         70,
     );
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(orig_mode))?;
-    assert_eq!(result?["outcome_kind"], "infra_failed");
+    let err = result?;
+    assert_eq!(err["outcome_kind"], "infra_failed");
+    let message = err["message"].as_str().unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("expected UTF-8 filename")?;
+    assert!(
+        message.contains(&format!("(linux-vm: {file_name})")),
+        "{err}"
+    );
+    Ok(())
+}
+
+fn assert_template_verify_dir(
+    args: &[&str],
+    extra_arg: Option<&std::path::Path>,
+    env_state: Option<&std::path::Path>,
+    expected_dir: &std::path::Path,
+) -> TestResult {
+    let mut cmd = Command::new(gantry_bin());
+    cmd.args(args);
+    if let Some(path) = extra_arg {
+        cmd.arg(path);
+    }
+    cmd.arg("--json");
+    match env_state {
+        None => {
+            cmd.env_remove("GANTRY_STATE_DIR");
+        }
+        Some(dir) => {
+            cmd.env("GANTRY_STATE_DIR", dir);
+        }
+    }
+    let out = cmd.output()?;
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(
+        parsed["dir"],
+        std::fs::canonicalize(expected_dir)?
+            .to_string_lossy()
+            .as_ref()
+    );
     Ok(())
 }
 
@@ -872,64 +919,84 @@ fn template_verify_resolves_state_dir_and_templates_dir_precedence() -> TestResu
         assert_eq!(err["outcome_kind"], "usage", "{err}");
     }
 
-    let env_out = Command::new(gantry_bin())
-        .args(["template", "verify", "linux-vm", "--json"])
-        .env("GANTRY_STATE_DIR", &env_state)
-        .output()?;
-    assert!(
-        env_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&env_out.stderr)
-    );
-    let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout)?;
-    assert_eq!(env_json["ok"], true);
-    assert_eq!(
-        env_json["dir"],
-        std::fs::canonicalize(env_state.join("templates/linux-vm"))?
-            .to_string_lossy()
-            .as_ref()
-    );
+    assert_template_verify_dir(
+        &["template", "verify", "linux-vm"],
+        None,
+        Some(&env_state),
+        &env_state.join("templates/linux-vm"),
+    )?;
+    assert_template_verify_dir(
+        &["template", "verify", "linux-vm", "--state-dir"],
+        Some(&flag_state),
+        Some(&absent),
+        &flag_state.join("templates/linux-vm"),
+    )?;
+    assert_template_verify_dir(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--state-dir",
+            absent.to_str().ok_or("non-UTF-8 temp path")?,
+            "--templates-dir",
+        ],
+        Some(&override_templates),
+        Some(&absent),
+        &override_templates.join("linux-vm"),
+    )?;
 
-    let flag_out = Command::new(gantry_bin())
-        .args(["template", "verify", "linux-vm", "--state-dir"])
-        .arg(&flag_state)
-        .arg("--json")
-        .env("GANTRY_STATE_DIR", &absent)
-        .output()?;
-    assert!(
-        flag_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&flag_out.stderr)
-    );
-    let flag_json: serde_json::Value = serde_json::from_slice(&flag_out.stdout)?;
-    assert_eq!(flag_json["ok"], true);
-    assert_eq!(
-        flag_json["dir"],
-        std::fs::canonicalize(flag_state.join("templates/linux-vm"))?
-            .to_string_lossy()
-            .as_ref()
-    );
+    assert_template_verify_default_fallback()
+}
 
-    let override_out = Command::new(gantry_bin())
-        .args(["template", "verify", "linux-vm", "--state-dir"])
-        .arg(&absent)
-        .arg("--templates-dir")
-        .arg(&override_templates)
-        .arg("--json")
-        .env("GANTRY_STATE_DIR", &absent)
+fn assert_template_verify_default_fallback() -> TestResult {
+    let probe = format!("nonexistent-fallback-probe-{}", std::process::id());
+    let expected = std::path::Path::new("/var/tmp/gantry")
+        .join("templates")
+        .join(&probe)
+        .display()
+        .to_string();
+    let baseline = Command::new(gantry_bin())
+        .args([
+            "template",
+            "verify",
+            &probe,
+            "--state-dir",
+            "/var/tmp/gantry",
+            "--json",
+        ])
+        .env_remove("GANTRY_STATE_DIR")
         .output()?;
+    let baseline_code = baseline.status.code();
     assert!(
-        override_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&override_out.stderr)
+        matches!(baseline_code, Some(2 | 70)),
+        "baseline status={baseline_code:?} stderr={}",
+        String::from_utf8_lossy(&baseline.stderr)
     );
-    let override_json: serde_json::Value = serde_json::from_slice(&override_out.stdout)?;
-    assert_eq!(override_json["ok"], true);
-    assert_eq!(
-        override_json["dir"],
-        std::fs::canonicalize(override_templates.join("linux-vm"))?
-            .to_string_lossy()
-            .as_ref()
-    );
+    let baseline_json: serde_json::Value = serde_json::from_slice(&baseline.stdout)?;
+    for env_value in [None, Some("")] {
+        let mut cmd = Command::new(gantry_bin());
+        cmd.args(["template", "verify", &probe, "--json"]);
+        match env_value {
+            None => {
+                cmd.env_remove("GANTRY_STATE_DIR");
+            }
+            Some(val) => {
+                cmd.env("GANTRY_STATE_DIR", val);
+            }
+        }
+        let out = cmd.output()?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(
+            out.status.code(),
+            baseline_code,
+            "env={env_value:?} {stderr}"
+        );
+        let err: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(err["outcome_kind"], baseline_json["outcome_kind"], "{err}");
+        assert_eq!(err["message"], baseline_json["message"], "{err}");
+        let message = err["message"].as_str().unwrap_or_default();
+        assert!(message.contains(&expected), "env={env_value:?} {err}");
+        assert!(stderr.contains(&expected), "env={env_value:?} {stderr}");
+    }
     Ok(())
 }

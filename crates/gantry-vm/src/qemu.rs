@@ -216,20 +216,14 @@ pub async fn qmp_execute(qmp_socket: &Path, command_json: &str) -> Result<String
 async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<String, VmError> {
     let stream = UnixStream::connect(qmp_socket)
         .await
-        .map_err(|source| VmError::Io {
-            op: "connect QMP socket",
-            source,
-        })?;
+        .map_err(|source| VmError::io("connect QMP socket", source))?;
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
     let greeting = lines
         .next_line()
         .await
-        .map_err(|source| VmError::Io {
-            op: "read QMP greeting",
-            source,
-        })?
+        .map_err(|source| VmError::io("read QMP greeting", source))?
         .ok_or_else(|| VmError::ControlProtocol("QMP socket closed before greeting".to_owned()))?;
     if !greeting.contains("\"QMP\"") {
         return Err(VmError::ControlProtocol(format!(
@@ -240,10 +234,7 @@ async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<Stri
     writer
         .write_all(b"{\"execute\":\"qmp_capabilities\"}\r\n")
         .await
-        .map_err(|source| VmError::Io {
-            op: "write qmp_capabilities",
-            source,
-        })?;
+        .map_err(|source| VmError::io("write qmp_capabilities", source))?;
     let cap_reply = read_qmp_response(&mut lines).await?;
     if cap_reply.contains("\"error\"") {
         return Err(VmError::ControlProtocol(format!(
@@ -254,10 +245,7 @@ async fn qmp_execute_inner(qmp_socket: &Path, command_json: &str) -> Result<Stri
     writer
         .write_all(format!("{command_json}\r\n").as_bytes())
         .await
-        .map_err(|source| VmError::Io {
-            op: "write QMP command",
-            source,
-        })?;
+        .map_err(|source| VmError::io("write QMP command", source))?;
     let reply = read_qmp_response(&mut lines).await?;
     if reply.contains("\"error\"") {
         return Err(VmError::ControlProtocol(format!(
@@ -298,10 +286,10 @@ async fn read_qmp_response<R: AsyncBufReadExt + Unpin>(
     lines: &mut tokio::io::Lines<R>,
 ) -> Result<String, VmError> {
     for _ in 0..32 {
-        let Some(line) = lines.next_line().await.map_err(|source| VmError::Io {
-            op: "read QMP line",
-            source,
-        })?
+        let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|source| VmError::io("read QMP line", source))?
         else {
             return Err(VmError::ControlProtocol(
                 "QMP closed before returning response".to_owned(),
@@ -387,10 +375,7 @@ impl QemuDesktopBackend {
 
         tokio::fs::create_dir_all(&spec.runtime_dir)
             .await
-            .map_err(|source| VmError::Io {
-                op: "create_dir_all(qemu runtime_dir)",
-                source,
-            })?;
+            .map_err(|source| VmError::io("create_dir_all(qemu runtime_dir)", source))?;
 
         let lock = RuntimeDirLock::acquire_vacant(&spec.runtime_dir, &self.cede).await?;
 
@@ -415,10 +400,7 @@ impl QemuDesktopBackend {
             .arg(&disk_overlay)
             .output()
             .await
-            .map_err(|source| VmError::Io {
-                op: "qemu-img create overlay",
-                source,
-            })?;
+            .map_err(|source| VmError::io("qemu-img create overlay", source))?;
         if !overlay_out.status.success() {
             return Err(VmError::CommandFailed {
                 cmd: self.qemu_img.display().to_string(),
@@ -429,10 +411,7 @@ impl QemuDesktopBackend {
 
         tokio::fs::copy(base_nvram_path, &nvram_clone)
             .await
-            .map_err(|source| VmError::Io {
-                op: "copy base nvram",
-                source,
-            })?;
+            .map_err(|source| VmError::io("copy base nvram", source))?;
 
         let (tpm_dir, swtpm_socket) = if let Some(src_tpm) = base_tpm_dir {
             copy_dir_recursive(src_tpm, &tpm_path).await?;
@@ -454,10 +433,7 @@ impl QemuDesktopBackend {
             .map_err(|err| VmError::InvalidSpec(err.to_string()))?;
         tokio::fs::write(argv_path, argv_bytes)
             .await
-            .map_err(|source| VmError::Io {
-                op: "write qemu-argv.json",
-                source,
-            })?;
+            .map_err(|source| VmError::io("write qemu-argv.json", source))?;
 
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
@@ -508,10 +484,7 @@ impl VmBackend for QemuDesktopBackend {
             let lock = held.insert(RuntimeDirLock::acquire_for_boot(handle, &self.cede).await?);
             let argv_raw = tokio::fs::read(handle.runtime_dir.join("qemu-argv.json"))
                 .await
-                .map_err(|source| VmError::Io {
-                    op: "read qemu-argv.json",
-                    source,
-                })?;
+                .map_err(|source| VmError::io("read qemu-argv.json", source))?;
             let argv: Vec<String> = serde_json::from_slice(&argv_raw)
                 .map_err(|err| VmError::ControlProtocol(format!("parse qemu-argv.json: {err}")))?;
             // Check before starting swtpm, which has its own entry, and before the handle forgets one
@@ -665,43 +638,32 @@ fn pflash_format(path: &Path) -> &'static str {
 async fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), VmError> {
     tokio::fs::create_dir_all(dst)
         .await
-        .map_err(|source| VmError::Io {
-            op: "create_dir_all(tpm dst)",
-            source,
-        })?;
+        .map_err(|source| VmError::io("create_dir_all(tpm dst)", source))?;
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
         let mut entries = tokio::fs::read_dir(&from)
             .await
-            .map_err(|source| VmError::Io {
-                op: "read_dir(tpm)",
-                source,
-            })?;
-        while let Some(entry) = entries.next_entry().await.map_err(|source| VmError::Io {
-            op: "next_entry(tpm)",
-            source,
-        })? {
+            .map_err(|source| VmError::io("read_dir(tpm)", source))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|source| VmError::io("next_entry(tpm)", source))?
+        {
             let src_path = entry.path();
             let dst_path = to.join(entry.file_name());
-            let file_type = entry.file_type().await.map_err(|source| VmError::Io {
-                op: "file_type(tpm)",
-                source,
-            })?;
+            let file_type = entry
+                .file_type()
+                .await
+                .map_err(|source| VmError::io("file_type(tpm)", source))?;
             if file_type.is_dir() {
                 tokio::fs::create_dir_all(&dst_path)
                     .await
-                    .map_err(|source| VmError::Io {
-                        op: "create_dir_all(tpm sub)",
-                        source,
-                    })?;
+                    .map_err(|source| VmError::io("create_dir_all(tpm sub)", source))?;
                 stack.push((src_path, dst_path));
             } else if file_type.is_file() {
                 tokio::fs::copy(&src_path, &dst_path)
                     .await
-                    .map_err(|source| VmError::Io {
-                        op: "copy tpm file",
-                        source,
-                    })?;
+                    .map_err(|source| VmError::io("copy tpm file", source))?;
             }
         }
     }

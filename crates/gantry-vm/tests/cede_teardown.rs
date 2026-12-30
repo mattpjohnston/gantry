@@ -907,7 +907,7 @@ async fn nothing_is_started_before_its_launch_is_reserved() -> TestResult {
         fs::create_dir(&blocker)?;
         let error = host.backend.boot(&mut handle, &host.spec).await;
         assert!(
-            matches!(error, Err(VmError::Io { op, .. }) if op == "write .instance.json"),
+            matches!(error, Err(VmError::Io { ref op, .. }) if op == "write .instance.json"),
             "{error:?}"
         );
         assert_eq!(host.events()?, "");
@@ -988,8 +988,8 @@ async fn reboot_after_failure(
     }
     let error = backend.boot(&mut handle, &host.spec).await;
     let expected = match &error {
-        Err(VmError::Io { op, .. }) if failure == "marker" => *op == "write .instance.json",
-        Err(VmError::Io { op, .. }) => *op == "remove stale control socket",
+        Err(VmError::Io { op, .. }) if failure == "marker" => op == "write .instance.json",
+        Err(VmError::Io { op, .. }) => op == "remove stale control socket",
         Err(VmError::MissingCapability(_)) => failure == "missing VMM",
         _ => false,
     };

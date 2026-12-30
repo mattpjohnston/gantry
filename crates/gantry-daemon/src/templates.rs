@@ -106,6 +106,10 @@ fn invalid(name: &str, problem: impl std::fmt::Display) -> VmError {
     VmError::InvalidSpec(format!("template `{name}`: {problem}"))
 }
 
+fn template_io_error(name: &str, subject: &str, op: &'static str, source: io::Error) -> VmError {
+    VmError::io(format!("{op} ({name}: {subject})"), source)
+}
+
 fn classify_io_error(name: &str, subject: &str, op: &'static str, err: io::Error) -> VmError {
     // cap-std reports confinement escapes as synthetic PermissionDenied (no OS errno),
     // whereas real OS EACCES/EPERM always carries a raw_os_error.
@@ -139,7 +143,7 @@ fn classify_io_error(name: &str, subject: &str, op: &'static str, err: io::Error
     if structural {
         invalid(name, format!("{subject}: {err}"))
     } else {
-        VmError::Io { op, source: err }
+        template_io_error(name, subject, op, err)
     }
 }
 
@@ -160,6 +164,7 @@ fn digest_key(relative: &Path) -> Option<String> {
 fn open_template_root(dir: &Path, name: &str) -> Result<(Dir, PathBuf), VmError> {
     // A trailing slash or "/." would make the kernel follow a final symlink.
     let clean: PathBuf = dir.components().collect();
+    let subject = format!("directory {}", clean.display());
     let root_dir = {
         #[cfg(unix)]
         {
@@ -169,26 +174,23 @@ fn open_template_root(dir: &Path, name: &str) -> Result<(Dir, PathBuf), VmError>
                 | OFlags::NOFOLLOW
                 | OFlags::NONBLOCK;
             let fd = rustix::fs::open(&clean, flags, Mode::empty()).map_err(|err| {
-                classify_io_error(name, "directory", "open template directory", err.into())
+                classify_io_error(name, &subject, "open template directory", err.into())
             })?;
             Dir::from_std_file(fd.into())
         }
         #[cfg(not(unix))]
         {
-            let meta = fs::symlink_metadata(&clean).map_err(|err| {
-                classify_io_error(name, "directory", "stat template directory", err)
-            })?;
+            let meta = fs::symlink_metadata(&clean)
+                .map_err(|err| classify_io_error(name, &subject, "stat template directory", err))?;
             if !meta.is_dir() {
                 return Err(invalid(name, "it is not a directory"));
             }
-            Dir::open_ambient_dir(&clean, cap_std::ambient_authority()).map_err(|err| {
-                classify_io_error(name, "directory", "open template directory", err)
-            })?
+            Dir::open_ambient_dir(&clean, cap_std::ambient_authority())
+                .map_err(|err| classify_io_error(name, &subject, "open template directory", err))?
         }
     };
-    let root = fs::canonicalize(&clean).map_err(|err| {
-        classify_io_error(name, "directory", "canonicalize template directory", err)
-    })?;
+    let root = fs::canonicalize(&clean)
+        .map_err(|err| classify_io_error(name, &subject, "canonicalize template directory", err))?;
     Ok((root_dir, root))
 }
 
@@ -243,9 +245,8 @@ fn open_manifest_file(root_dir: &Dir, name: &str) -> Result<File, VmError> {
                 })?
         }
     };
-    let meta = file.metadata().map_err(|source| VmError::Io {
-        op: "stat template manifest",
-        source,
+    let meta = file.metadata().map_err(|source| {
+        template_io_error(name, "manifest.json", "stat template manifest", source)
     })?;
     if !meta.is_file() {
         return Err(invalid(name, "manifest.json: it is not a regular file"));
@@ -282,10 +283,9 @@ fn open_confined_regular_file(root_dir: &Dir, name: &str, key: &str) -> Result<F
                 .map_err(|err| classify_io_error(name, key, "open template file", err))?
         }
     };
-    let meta = file.metadata().map_err(|source| VmError::Io {
-        op: "stat template file",
-        source,
-    })?;
+    let meta = file
+        .metadata()
+        .map_err(|source| template_io_error(name, key, "stat template file", source))?;
     if !meta.is_file() {
         return Err(invalid(name, format!("{key} is not a regular file")));
     }
@@ -391,12 +391,9 @@ fn load_validated_manifest(templates_dir: &Path, name: &str) -> Result<Validated
     let (root_dir, root) = open_template_root(&templates_dir.join(name), name)?;
     let mut manifest_file = open_manifest_file(&root_dir, name)?;
     let mut raw = Vec::new();
-    manifest_file
-        .read_to_end(&mut raw)
-        .map_err(|source| VmError::Io {
-            op: "read template manifest",
-            source,
-        })?;
+    manifest_file.read_to_end(&mut raw).map_err(|source| {
+        template_io_error(name, "manifest.json", "read template manifest", source)
+    })?;
     let manifest: Manifest = serde_json::from_slice(&raw)
         .map_err(|err| invalid(name, format!("manifest.json: {err}")))?;
     if manifest.schema != SCHEMA_V1 {
@@ -541,10 +538,8 @@ pub fn verify_template(templates_dir: &Path, name: &str) -> Result<TemplateVerif
     let mut all_ok = true;
     for (key, expected_hex) in &manifest.sha256 {
         let file = open_confined_regular_file(&root_dir, name, key)?;
-        let (actual_sha256, bytes) = sha256_file(file).map_err(|source| VmError::Io {
-            op: "read template file",
-            source,
-        })?;
+        let (actual_sha256, bytes) = sha256_file(file)
+            .map_err(|source| template_io_error(name, key, "read template file", source))?;
         let expected_sha256 = expected_hex.to_ascii_lowercase();
         let ok = actual_sha256 == expected_sha256;
         all_ok &= ok;
