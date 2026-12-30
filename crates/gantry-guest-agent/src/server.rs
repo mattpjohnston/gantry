@@ -5,7 +5,14 @@ use gantry_guest_protocol::{
     FrameKind, PROTOCOL_VERSION, ProtocolError as Error, ProtocolErrorCode as Code, RECEIVE_WINDOW,
     RpcRequest, RpcResponse, WindowTracker, write_frame,
 };
-use std::{collections::HashMap, env, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env, io,
+    net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU16,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     net::TcpStream,
@@ -470,6 +477,17 @@ impl Session {
     }
 }
 
+/// Connects strictly to IPv4 loopback (`127.0.0.1:port`) with no name resolution
+/// and verifies the connected peer address is loopback.
+async fn connect_loopback(port: NonZeroU16) -> Result<TcpStream> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port.get()));
+    let socket = TcpStream::connect(addr).await?;
+    if !socket.peer_addr()?.ip().is_loopback() {
+        return Err(Error::Invalid);
+    }
+    Ok(socket)
+}
+
 /// Never completes while the peer can still send, or if there is no peer to watch.
 async fn half_close_idle(peer_closed: &mut Option<watch::Receiver<bool>>) {
     match peer_closed {
@@ -536,7 +554,7 @@ impl Stream {
             result = async {
                 match body {
                     Request::TcpForwardStart { port } => {
-                        let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?;
+                        let socket = connect_loopback(port).await?;
                         self.forward(input, socket).await.map(|()| None)
                     }
                     Request::CopyOutStart { src_path, max_bytes } => {

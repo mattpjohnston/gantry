@@ -213,9 +213,14 @@ fn classify(err: anyhow::Error) -> DaemonError {
 
 fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
     let readiness = probe_host_readiness(data_dir);
-    let committed_memory_mib = LeaseStore::open(data_dir)
-        .and_then(|store| store.total_committed_memory_mib())
-        .unwrap_or(0);
+    // Keep `doctor` read-only on fresh paths so it never creates state directories as a side effect.
+    let committed_memory_mib = if data_dir.join("leases").is_dir() {
+        LeaseStore::open(data_dir)
+            .and_then(|store| store.total_committed_memory_mib())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let pressure = sample_linux_pressure();
     let fallback_capacity = pressure.as_ref().map(|sample| {
         evaluate_capacity(

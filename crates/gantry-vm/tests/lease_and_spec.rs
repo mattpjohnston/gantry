@@ -906,3 +906,17 @@ fn run_spec_rejects_each_invalid_field() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn lease_store_open_creates_private_0700_directories() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("state");
+    let _store = LeaseStore::open(&root)?;
+    for path in [root.as_path(), &root.join("leases"), &root.join("runtime")] {
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", path.display());
+    }
+    Ok(())
+}

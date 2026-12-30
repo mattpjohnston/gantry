@@ -3,22 +3,32 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use gantry_daemon::{Backends, DaemonConfig, DaemonRequest, DaemonResponse, LeaseManager};
+use async_trait::async_trait;
+use gantry_daemon::{
+    Backends, DaemonClient, DaemonConfig, DaemonRequest, DaemonResponse, DaemonServer,
+    GuestConnector, LeaseManager,
+};
+use gantry_guest_protocol::{
+    AgentRequest, AgentResponse, AsyncIo, DesktopState, Frame, FrameKind, PROTOCOL_VERSION,
+    ProtocolError, RpcRequest, RpcResponse, read_frame, write_frame,
+};
 use gantry_policy::{AdmissionMode, PolitenessConfig};
 use gantry_vm::{
-    CloudHypervisorBackend, GantryExitCode, LaunchMode, LeaseRecord, LeaseState, LeaseStore,
-    QemuDesktopBackend, pid_matches_live_process, read_linux_pid_start_ticks,
+    CloudHypervisorBackend, GantryExitCode, GuestOs, HostReadiness, LaunchMode, LeaseRecord,
+    LeaseState, LeaseStore, QemuDesktopBackend, VmBackend, VmError, VmExitStatus, VmHandle,
+    VmRuntimeState, VmSpec, pid_matches_live_process, read_linux_pid_start_ticks,
     terminate_verified_pid,
 };
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use crate::support::{
-    FakeGuest, Host, JOB, NO_FILES, OWNER, TestResult, boot_spec, eventually, install, lock_ledger,
-    restore_ledger, runtime_files, sh, spec,
+    FakeBackend, FakeGuest, Host, JOB, NO_FILES, OWNER, TestResult, boot_spec, eventually, exec,
+    install, lock_ledger, restore_ledger, runtime_files, sh, spec,
 };
 
 fn is_running(lease: &LeaseRecord) -> bool {
@@ -693,4 +703,317 @@ async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResu
     assert_eq!(state(&booting)?, LeaseState::Released);
     assert_eq!(runtime_files(&booting)?, NO_FILES);
     Ok(())
+}
+
+struct FaultyBackend {
+    inner: Arc<FakeBackend>,
+    panic_screenshot_for: Mutex<Option<String>>,
+    panic_destroy_for: Mutex<Option<String>>,
+}
+
+impl FaultyBackend {
+    fn new(inner: Arc<FakeBackend>) -> Self {
+        Self {
+            inner,
+            panic_screenshot_for: Mutex::new(None),
+            panic_destroy_for: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl VmBackend for FaultyBackend {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn supported_os(&self) -> GuestOs {
+        self.inner.supported_os()
+    }
+
+    fn probe(&self, data_dir: &Path) -> HostReadiness {
+        self.inner.probe(data_dir)
+    }
+
+    async fn prepare(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
+        self.inner.prepare(spec).await
+    }
+
+    async fn boot(&self, handle: &mut VmHandle, spec: &VmSpec) -> Result<(), VmError> {
+        self.inner.boot(handle, spec).await
+    }
+
+    async fn inspect(&self, handle: &VmHandle) -> Result<VmRuntimeState, VmError> {
+        self.inner.inspect(handle).await
+    }
+
+    async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
+        self.inner.wait(handle).await
+    }
+
+    async fn screenshot(&self, handle: &VmHandle, output_path: &Path) -> Result<(), VmError> {
+        let should_panic = self
+            .panic_screenshot_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            == Some(handle.vm_id.as_str());
+        if should_panic {
+            std::panic::resume_unwind(Box::new("injected screenshot panic"));
+        }
+        self.inner.screenshot(handle, output_path).await
+    }
+
+    async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
+        let should_panic = self
+            .panic_destroy_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            == Some(handle.vm_id.as_str());
+        if should_panic {
+            std::panic::resume_unwind(Box::new("injected destroy panic"));
+        }
+        self.inner.destroy(handle).await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MalformedFrame {
+    InvalidMagic,
+    OversizedLength,
+    InvalidJson,
+}
+
+struct MalformedGuest {
+    inner: Arc<FakeGuest>,
+}
+
+#[async_trait]
+impl GuestConnector for MalformedGuest {
+    async fn connect(&self, lease: &LeaseRecord) -> Result<Box<dyn AsyncIo>, ProtocolError> {
+        let kind = match lease.idempotency_key.as_deref() {
+            Some("bad-magic") => Some(MalformedFrame::InvalidMagic),
+            Some("bad-oversized") => Some(MalformedFrame::OversizedLength),
+            Some("bad-json") => Some(MalformedFrame::InvalidJson),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            return self.inner.connect(lease).await;
+        };
+        let (host, mut guest) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let Ok(frame) = read_frame(&mut guest).await else {
+                return;
+            };
+            let Ok(RpcRequest {
+                id,
+                body: AgentRequest::Ping,
+            }) = serde_json::from_slice(&frame.payload)
+            else {
+                return;
+            };
+            let ready = AgentResponse::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                agent_version: "rogue".to_owned(),
+                desktop_state: DesktopState::ServiceReady,
+                capabilities: Vec::new(),
+            };
+            if let Ok(reply) = Frame::control(&RpcResponse { id, body: ready }) {
+                let _ = write_frame(&mut guest, &reply).await;
+            }
+            if read_frame(&mut guest).await.is_err() {
+                return;
+            }
+            match kind {
+                MalformedFrame::InvalidMagic => {
+                    let _ = guest
+                        .write_all(b"NOPE\x01\x00\x00\x00\x00\x00\x00\x00")
+                        .await;
+                }
+                MalformedFrame::OversizedLength => {
+                    let mut hdr = b"GNTR\x01\x01\x00\x00\x00\x00".to_vec();
+                    hdr.extend_from_slice(&u32::MAX.to_be_bytes());
+                    let _ = guest.write_all(&hdr).await;
+                }
+                MalformedFrame::InvalidJson => {
+                    let frame = Frame::new(FrameKind::Control, 0, b"{not json".to_vec());
+                    let _ = write_frame(&mut guest, &frame).await;
+                }
+            }
+        });
+        Ok(Box::new(host))
+    }
+}
+
+async fn start_containment_server(
+    dir: &Path,
+    backend: Arc<FaultyBackend>,
+    connector: Arc<dyn GuestConnector>,
+) -> TestResult<(DaemonClient, tokio::task::JoinHandle<()>, Arc<LeaseManager>)> {
+    let mut config = DaemonConfig::new(dir.join("state"));
+    config.admission = AdmissionMode::FallbackHost;
+    config.politeness = PolitenessConfig {
+        max_cpu_some_avg10: f64::MAX,
+        max_io_some_avg10: f64::MAX,
+        max_memory_some_avg10: f64::MAX,
+        min_free_memory_mib: 0,
+    };
+    config.cede_bin = dir.join("no-cede-here");
+    config.ready_timeout = Duration::from_secs(2);
+    let backends = Backends {
+        linux_direct: Arc::clone(&backend) as Arc<dyn VmBackend>,
+        qemu_uefi: backend as Arc<dyn VmBackend>,
+    };
+    let manager = LeaseManager::open(config.clone(), backends, connector).await?;
+    let socket = config.state_dir.join("gantryd.sock");
+    let server = DaemonServer::bind(&socket, Arc::clone(&manager)).await?;
+    let handle = tokio::spawn(server.run());
+    Ok((DaemonClient::new(socket), handle, manager))
+}
+
+async fn create_via_client(client: &DaemonClient, key: Option<&str>) -> TestResult<LeaseRecord> {
+    let request: DaemonRequest = serde_json::from_value(json!({
+        "type": "create_lease", "owner": OWNER, "os": "linux", "boot": crate::support::boot(),
+        "idempotency_key": key, "vcpus": 1, "memory_mib": 64, "ttl_secs": 600,
+        "idle_timeout_secs": 300,
+    }))?;
+    match client.request(&request).await? {
+        DaemonResponse::LeaseCreated { lease, .. } => Ok(*lease),
+        other => Err(format!("unexpected response: {other:?}").into()),
+    }
+}
+
+async fn stop_containment_server(
+    client: &DaemonClient,
+    handle: tokio::task::JoinHandle<()>,
+) -> TestResult {
+    let _ = client.request(&DaemonRequest::Shutdown).await;
+    Ok(tokio::time::timeout(Duration::from_secs(10), handle).await??)
+}
+
+#[tokio::test]
+async fn a_panicking_lease_request_does_not_abort_sibling_leases() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(FaultyBackend::new(Arc::default()));
+    let guest = Arc::new(FakeGuest::default());
+    let (client, server, _) =
+        start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
+
+    let lease_a = create_via_client(&client, None).await?;
+    let lease_b = create_via_client(&client, None).await?;
+    *backend
+        .panic_screenshot_for
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(lease_a.lease_id.clone());
+
+    let shot_a: DaemonRequest = serde_json::from_value(json!({
+        "type": "screenshot", "lease_id": lease_a.lease_id, "owner": OWNER,
+        "name": "boom", "source": "host",
+    }))?;
+    let err = client
+        .request(&shot_a)
+        .await
+        .err()
+        .ok_or("expected panicked request to return undetermined error")?;
+    assert_eq!(err.exit_code, GantryExitCode::Undetermined);
+
+    assert!(matches!(
+        client.request(&DaemonRequest::Ping).await?,
+        DaemonResponse::Pong { .. }
+    ));
+    let exec_b: DaemonRequest = serde_json::from_value(exec(&lease_b, "echo ok", json!({})))?;
+    match client.request(&exec_b).await? {
+        DaemonResponse::ExecFinished(res) => {
+            assert_eq!(res.exit_code, GantryExitCode::Ok);
+            assert_eq!(res.stdout, "ok\n");
+        }
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    }
+
+    stop_containment_server(&client, server).await
+}
+
+#[tokio::test]
+async fn a_panicking_reap_task_reports_pending_and_still_reaps_siblings() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(FaultyBackend::new(Arc::default()));
+    let guest = Arc::new(FakeGuest::default());
+    let (client, server, _) =
+        start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
+
+    let lease_a = create_via_client(&client, None).await?;
+    let lease_b = create_via_client(&client, None).await?;
+    let store = LeaseStore::open(tmp.path().join("state"))?;
+    for id in [&lease_a.lease_id, &lease_b.lease_id] {
+        let mut lease = store.get(id)?.ok_or("missing lease")?;
+        lease.last_active_epoch_s -= 1000;
+        store.save(&lease)?;
+    }
+    *backend
+        .panic_destroy_for
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(lease_a.lease_id.clone());
+
+    match client.request(&DaemonRequest::Reconcile).await? {
+        DaemonResponse::Reconciled { released, pending } => {
+            assert!(released.contains(&lease_b.lease_id), "{released:?}");
+            assert!(pending.contains(&lease_a.lease_id), "{pending:?}");
+        }
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    }
+    assert!(matches!(
+        client.request(&DaemonRequest::Ping).await?,
+        DaemonResponse::Pong { .. }
+    ));
+
+    *backend
+        .panic_destroy_for
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    match client.request(&DaemonRequest::Reconcile).await? {
+        DaemonResponse::Reconciled { released, pending } => {
+            assert!(released.contains(&lease_a.lease_id), "{released:?}");
+            assert!(pending.is_empty(), "{pending:?}");
+        }
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    }
+
+    stop_containment_server(&client, server).await
+}
+
+#[tokio::test]
+async fn malformed_guest_frames_on_one_lease_do_not_affect_sibling_leases() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(FaultyBackend::new(Arc::default()));
+    let guest = Arc::new(MalformedGuest {
+        inner: Arc::default(),
+    });
+    let (client, server, _) =
+        start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
+
+    let sibling = create_via_client(&client, Some("healthy")).await?;
+    for key in ["bad-magic", "bad-oversized", "bad-json"] {
+        let bad = create_via_client(&client, Some(key)).await?;
+        let req: DaemonRequest = serde_json::from_value(exec(&bad, "true", json!({})))?;
+        let exit_code = match client.request(&req).await {
+            Ok(DaemonResponse::ExecFinished(res)) => res.exit_code,
+            Err(err) => err.exit_code,
+            Ok(other) => return Err(format!("{key}: unexpected response: {other:?}").into()),
+        };
+        assert_eq!(exit_code, GantryExitCode::Undetermined, "{key}");
+    }
+
+    let exec_b: DaemonRequest = serde_json::from_value(exec(&sibling, "echo alive", json!({})))?;
+    match client.request(&exec_b).await? {
+        DaemonResponse::ExecFinished(res) => {
+            assert_eq!(res.exit_code, GantryExitCode::Ok);
+            assert_eq!(res.stdout, "alive\n");
+        }
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    }
+
+    stop_containment_server(&client, server).await
 }

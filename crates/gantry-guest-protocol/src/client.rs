@@ -437,7 +437,10 @@ impl GuestClient {
                 }
                 FrameKind::StreamClose if route.accepts_close && frame.payload.is_empty() => {
                     if let Some(route) = routes.remove(&id) {
+                        // A receiver waker can run inline and re-enter `pending()`.
+                        drop(guard);
                         route.finish(StreamEvent::Closed);
+                        return Ok(());
                     }
                 }
                 kind if kind == route.kind
@@ -475,6 +478,8 @@ impl GuestClient {
             && routes.get(&stream_id).is_some_and(|r| r.request == id)
             && let Some(route) = routes.remove(&stream_id)
         {
+            // A receiver waker can run inline and re-enter `pending()`.
+            drop(guard);
             route.finish(StreamEvent::Finished(body));
         }
         Ok(())

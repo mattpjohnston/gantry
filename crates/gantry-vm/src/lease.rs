@@ -504,11 +504,11 @@ impl LeaseStore {
     /// Opens or initializes a lease store at `root_dir`.
     pub fn open(root_dir: impl Into<PathBuf>) -> Result<Self, VmError> {
         let root_dir = root_dir.into();
-        fs::create_dir_all(root_dir.join("leases")).map_err(|source| VmError::Io {
+        create_private_dir_all(&root_dir.join("leases")).map_err(|source| VmError::Io {
             op: "create_dir_all(leases)",
             source,
         })?;
-        fs::create_dir_all(root_dir.join("runtime")).map_err(|source| VmError::Io {
+        create_private_dir_all(&root_dir.join("runtime")).map_err(|source| VmError::Io {
             op: "create_dir_all(runtime)",
             source,
         })?;
@@ -1124,6 +1124,14 @@ pub fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }
 
 /// Removes a directory recursively if it exists. Fails if that cannot be told.

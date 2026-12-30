@@ -98,7 +98,7 @@ impl Latch {
         self.0.send_replace(true);
     }
 
-    fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         *self.0.borrow()
     }
 
@@ -560,8 +560,8 @@ impl LeaseManager {
             NetworkSpec::Filtered(_) => {
                 return Err(DaemonError::new(
                     GantryExitCode::PolicyDenied,
-                    "`filtered` networking requires `gantry-net-helper` (Milestone 2), because \
-                     gantryd cannot install its firewall rules; use `none` or `mediated`",
+                    "`filtered` networking is not enforced yet (Milestone 4), because \
+                     gantryd cannot install per-VM egress enforcement; use `none` or `mediated`",
                 ));
             }
         };
@@ -716,7 +716,7 @@ impl LeaseManager {
         let id = held.lease.lease_id.clone();
         let backend = self.backend(&held.lease.backend)?;
         let artifact_dir = self.config.state_dir.join("artifacts").join(&id);
-        fs::create_dir_all(&artifact_dir)?;
+        private_dir(&artifact_dir)?;
         held.lease = self.update(&id, |lease| {
             lease.state = LeaseState::Preparing;
             lease.artifact_dir = Some(artifact_dir);
@@ -976,6 +976,7 @@ impl LeaseManager {
     pub async fn sweep(self: &Arc<Self>) -> Result<(Vec<String>, Vec<String>), DaemonError> {
         let leases = self.store().list(None)?;
         let mut jobs = JoinSet::new();
+        let mut task_leases = HashMap::new();
         for lease in leases {
             if lease.state == LeaseState::Released {
                 continue;
@@ -983,16 +984,19 @@ impl LeaseManager {
             let slot = self.slot(&lease.lease_id);
             let manager = Arc::clone(self);
             if let Ok(vm) = Arc::clone(&slot.vm).try_lock_owned() {
-                jobs.spawn(async move {
+                let lease_id = lease.lease_id.clone();
+                let handle = jobs.spawn(async move {
                     let result = manager.reap(slot, vm, &lease.lease_id).await;
                     (lease.lease_id, result)
                 });
+                task_leases.insert(handle.id(), lease_id);
                 continue;
             }
             // An operation is using it, and enforces the hard TTL itself, or waits for admission.
             let idle_secs = now_epoch_secs().saturating_sub(lease.last_active_epoch_s);
             if holds_vm(&lease) && idle_secs > lease.idle_timeout_secs / 2 {
-                jobs.spawn(async move {
+                let lease_id = lease.lease_id.clone();
+                let handle = jobs.spawn(async move {
                     let pause = manager.probe(&lease).status().await;
                     let renewed = manager.update(&lease.lease_id, |lease| {
                         // Checked last: the operation may have ended while Cede was asked, or the
@@ -1005,18 +1009,26 @@ impl LeaseManager {
                     });
                     (lease.lease_id, renewed.map(|_| false).map_err(Into::into))
                 });
+                task_leases.insert(handle.id(), lease_id);
             }
         }
         let (mut released, mut pending) = (Vec::new(), Vec::new());
-        while let Some(done) = jobs.join_next().await {
+        while let Some(done) = jobs.join_next_with_id().await {
             match done {
-                Ok((id, Ok(true))) => released.push(id),
-                Ok((_, Ok(false))) => {}
-                Ok((id, Err(err))) => {
+                Ok((_, (id, Ok(true)))) => released.push(id),
+                Ok((_, (_, Ok(false)))) => {}
+                Ok((_, (id, Err(err)))) => {
                     eprintln!("gantryd: lease {id}: {err}");
                     pending.push(id);
                 }
-                Err(err) => eprintln!("gantryd: reaping a lease: {err}"),
+                Err(err) => {
+                    if let Some(id) = task_leases.remove(&err.id()) {
+                        eprintln!("gantryd: reaping lease {id} panicked: {err}");
+                        pending.push(id);
+                    } else {
+                        eprintln!("gantryd: reaping a lease: {err}");
+                    }
+                }
             }
         }
         Ok((released, pending))

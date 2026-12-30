@@ -1,7 +1,12 @@
 use gantry_vm::{
     WorkspaceOptions, compute_host_diff, extract_workspace_confined, pack_workspace_tar,
 };
-use std::{fs, io, path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 use tar::{Archive, Builder, EntryType, Header};
 use tempfile::tempdir;
 
@@ -288,6 +293,132 @@ Binary files a/binary and b/binary differ
 --- /dev/null
 +++ b/return
 Binary files /dev/null and b/return differ
+"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_ensures_owner_rw_and_strips_sticky_bit() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let baseline = tempdir()?;
+    let dest = tempdir()?;
+    let tar = archive(&[
+        ("locked", EntryType::Regular, 0o000, b"hidden\n"),
+        ("readonly", EntryType::Regular, 0o444, b"read\n"),
+        ("sticky", EntryType::Regular, 0o1755, b"exec\n"),
+    ])?;
+    extract_workspace_confined(&tar, dest.path(), options())?;
+
+    let mode = |name: &str| -> Result<u32> {
+        Ok(fs::metadata(dest.path().join(name))?.permissions().mode() & 0o7777)
+    };
+    assert_eq!(mode("locked")? & 0o600, 0o600);
+    assert_eq!(mode("readonly")? & 0o600, 0o600);
+    let sticky = mode("sticky")?;
+    assert_eq!(sticky & 0o7000, 0);
+    assert_eq!(sticky & 0o100, 0o100);
+
+    fs::write(baseline.path().join("locked"), b"hidden\n")?;
+    fs::write(baseline.path().join("readonly"), b"read\n")?;
+    fs::write(baseline.path().join("sticky"), b"exec\n")?;
+    fs::set_permissions(
+        baseline.path().join("readonly"),
+        fs::Permissions::from_mode(0o444),
+    )?;
+    fs::set_permissions(
+        baseline.path().join("sticky"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    assert_eq!(
+        compute_host_diff(baseline.path(), dest.path(), options())?,
+        ""
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_pax_sparse_expansion_headers() -> Result {
+    let dest = tempdir()?;
+    for record in [
+        b"20 GNU.sparse.major=1\n".as_slice(),
+        b"26 GNU.sparse.realsize=9999\n".as_slice(),
+    ] {
+        let tar = archive(&[("ext", EntryType::XHeader, 0o644, record), file("payload")])?;
+        assert!(extract_workspace_confined(&tar, dest.path(), options()).is_err());
+        assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_timeout_bounds_large_line_diffs() -> Result {
+    let old = tempdir()?;
+    let new = tempdir()?;
+    let mut left = String::new();
+    let mut right = String::new();
+    for i in 0..4000 {
+        use std::fmt::Write;
+        let _ = writeln!(left, "old line {i}");
+        let _ = writeln!(right, "new line {}", 4000 - i);
+    }
+    fs::write(old.path().join("big.txt"), left)?;
+    fs::write(new.path().join("big.txt"), right)?;
+    let limits = WorkspaceOptions {
+        diff_timeout: Duration::ZERO,
+        ..options()
+    };
+    let start = Instant::now();
+    let diff = compute_host_diff(old.path(), new.path(), limits)?;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        diff.starts_with("--- a/big.txt\n+++ b/big.txt\n"),
+        "{diff:.200}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_diff_reports_executable_mode_changes_only() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let old = tempdir()?;
+    let new = tempdir()?;
+    let write_with_mode = |dir: &std::path::Path, name: &str, data: &[u8], mode: u32| -> Result {
+        let path = dir.join(name);
+        fs::write(&path, data)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+    };
+
+    write_with_mode(old.path(), "script.sh", b"#!/bin/sh\n", 0o644)?;
+    write_with_mode(new.path(), "script.sh", b"#!/bin/sh\n", 0o755)?;
+    write_with_mode(old.path(), "bin", b"\0old", 0o644)?;
+    write_with_mode(new.path(), "bin", b"\0old", 0o755)?;
+    write_with_mode(old.path(), "both.sh", b"a\n", 0o644)?;
+    write_with_mode(new.path(), "both.sh", b"b\n", 0o755)?;
+    write_with_mode(old.path(), "perms.txt", b"same\n", 0o444)?;
+    write_with_mode(new.path(), "perms.txt", b"same\n", 0o644)?;
+
+    let diff = compute_host_diff(old.path(), new.path(), options())?;
+    assert_eq!(
+        diff,
+        "\
+--- a/bin
++++ b/bin
+old mode 100644
+new mode 100755
+--- a/both.sh
++++ b/both.sh
+old mode 100644
+new mode 100755
+@@ -1 +1 @@
+-a
++b
+--- a/script.sh
++++ b/script.sh
+old mode 100644
+new mode 100755
 "
     );
     Ok(())

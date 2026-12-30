@@ -56,3 +56,5 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = "symbols"
+# gantryd relies on unwinding per-lease/per-connection tasks so one panicked lease cannot abort siblings.
+panic = "unwind"

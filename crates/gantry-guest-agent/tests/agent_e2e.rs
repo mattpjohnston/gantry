@@ -1650,3 +1650,35 @@ async fn exhausted_output_credit_allows_ping_and_cancel() -> Result<()> {
     timeout(LIMIT, task).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn tcp_forward_enforces_loopback_targets_and_rejects_host_override() -> Result<()> {
+    for raw in [
+        r#"{"id":1,"body":{"type":"tcp_forward_start","port":22,"host":"169.254.169.254"}}"#,
+        r#"{"id":1,"body":{"type":"tcp_forward_start","port":0}}"#,
+    ] {
+        let (mut host, guest) = duplex(4096);
+        let server = AgentServer::new(RecordingShutdown::default());
+        let task = tokio::spawn(async move { server.serve(guest).await });
+        let frame = Frame::new(FrameKind::Control, 0, raw.as_bytes().to_vec());
+        write_frame(&mut host, &frame).await?;
+        let result = timeout(LIMIT, task).await??;
+        assert!(
+            matches!(result, Err(ProtocolError::Invalid)),
+            "{raw}: {result:?}"
+        );
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port().try_into()?;
+    let agent = Agent::start()?;
+    let client = agent.connect().await?;
+    let (_, handle) = open(&client, Request::TcpForwardStart { port }).await?;
+    let (peer, _) = timeout(LIMIT, listener.accept()).await??;
+    assert_eq!(
+        peer.local_addr()?.ip(),
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+    drop(handle);
+    Ok(())
+}

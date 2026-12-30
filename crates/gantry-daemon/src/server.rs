@@ -79,11 +79,21 @@ impl DaemonServer {
     /// requests in progress, whose operations are interrupted.
     pub async fn run(self) {
         let mut tasks = JoinSet::new();
-        tasks.spawn(reap(Arc::clone(&self.manager)));
+        // Keep the reaper in a JoinSet so dropping `run()` aborts it and releases `state_lock`.
+        let mut reaper = JoinSet::new();
+        reaper.spawn(reap(Arc::clone(&self.manager)));
         loop {
             tokio::select! {
                 biased;
                 () = self.manager.shutdown.wait() => break,
+                Some(done) = reaper.join_next() => {
+                    match done {
+                        Ok(()) if self.manager.shutdown.is_set() => break,
+                        Ok(()) => eprintln!("gantryd: reaper exited unexpectedly; restarting"),
+                        Err(err) => eprintln!("gantryd: reaper task panicked: {err}; restarting"),
+                    }
+                    reaper.spawn(reap(Arc::clone(&self.manager)));
+                }
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) => {
                         tasks.spawn(serve(Arc::clone(&self.manager), stream));
@@ -93,13 +103,28 @@ impl DaemonServer {
                         sleep(Duration::from_millis(100)).await;
                     }
                 },
-                Some(_) = tasks.join_next() => {}
+                Some(done) = tasks.join_next() => {
+                    if let Err(err) = done {
+                        eprintln!("gantryd: connection task failed: {err}");
+                    }
+                }
             }
         }
         // New callers fail at once instead of waiting in the backlog.
         drop(self.listener);
         let _ = fs::remove_file(&self.socket);
-        let drained = async { while tasks.join_next().await.is_some() {} };
+        let drained = async {
+            while let Some(done) = reaper.join_next().await {
+                if let Err(err) = done {
+                    eprintln!("gantryd: reaper task failed during shutdown: {err}");
+                }
+            }
+            while let Some(done) = tasks.join_next().await {
+                if let Err(err) = done {
+                    eprintln!("gantryd: connection task failed during shutdown: {err}");
+                }
+            }
+        };
         if timeout(SHUTDOWN_GRACE, drained).await.is_err() {
             eprintln!("gantryd: gave up on unfinished requests; the next start cleans up");
         }
@@ -121,26 +146,69 @@ async fn reap(manager: Arc<LeaseManager>) {
     }
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `fut` in its own task so a panic unwinds cleanly without crashing the daemon,
+/// while aborting the task if this future is cancelled (e.g., on server abort/shutdown timeout).
+async fn spawn_contained<T: Send + 'static>(
+    fut: impl Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let mut task = AbortOnDrop(tokio::spawn(fut));
+    (&mut task.0).await
+}
+
 async fn serve(manager: Arc<LeaseManager>, mut stream: UnixStream) {
     let response = match read_request(&mut stream).await {
         Ok(DaemonRequest::TcpForward {
             lease_id,
             owner,
             guest_port,
-        }) => match manager.open_forward(&lease_id, &owner, guest_port).await {
-            Ok((slot, lease, guest)) => {
-                if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
-                    .await
-                    .is_ok()
-                {
-                    // The caller sees the connection close, whatever the reason.
-                    let _ = relay(&manager, &lease, &slot, guest, stream).await;
+        }) => {
+            let opened = spawn_contained({
+                let manager = Arc::clone(&manager);
+                async move { manager.open_forward(&lease_id, &owner, guest_port).await }
+            })
+            .await;
+            match opened {
+                Ok(Ok((slot, lease, guest))) => {
+                    if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
+                        .await
+                        .is_ok()
+                    {
+                        // The caller sees the connection close, whatever the reason.
+                        let _ = relay(&manager, &lease, &slot, guest, stream).await;
+                    }
+                    return;
                 }
-                return;
+                Ok(Err(err)) => DaemonResponse::Error(err),
+                Err(err) => {
+                    eprintln!("gantryd: tcp_forward task panicked: {err}");
+                    DaemonResponse::Error(DaemonError::undetermined(
+                        "internal error while handling request",
+                    ))
+                }
             }
-            Err(err) => DaemonResponse::Error(err),
+        }
+        Ok(request) => match spawn_contained({
+            let manager = Arc::clone(&manager);
+            async move { manager.handle(request).await }
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                eprintln!("gantryd: request task panicked: {err}");
+                DaemonResponse::Error(DaemonError::undetermined(
+                    "internal error while handling request",
+                ))
+            }
         },
-        Ok(request) => manager.handle(request).await,
         Err(err) => DaemonResponse::Error(err),
     };
     if let Err(err) = write_message(&mut stream, &response).await
