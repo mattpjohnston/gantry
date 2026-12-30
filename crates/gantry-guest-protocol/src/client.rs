@@ -382,6 +382,9 @@ impl GuestClient {
             if let Some(client) = weak.upgrade() {
                 if let Err(error) = result {
                     let _ = client.failure.set(error);
+                    // Mark disconnected before closing the queue so stream sends fail at once
+                    // while the reader drains any in-flight reply.
+                    client.disconnected.store(true, Ordering::Release);
                     // A peer can close its input while the final reply is in flight.
                     queue.close();
                     let _ = timeout(DRAIN_TIMEOUT, read).await;

@@ -1475,3 +1475,67 @@ async fn stream_drop_cancel_overflow_wakes_call_without_holding_pending_lock() -
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn writer_error_rejects_stream_send_during_read_drain() -> Result {
+    let (read, mut to_host) = duplex(1024);
+    let (write, mut from_host) = duplex(1024);
+    let client = GuestClient::new(tokio::io::join(read, write));
+    let open_server = async {
+        let id = request(&mut from_host).await?.id;
+        reply(
+            &mut to_host,
+            id,
+            Response::ExecStarted {
+                stream_id: 5,
+                initial_window: 0,
+            },
+        )
+        .await
+    };
+    let (opened, call_res) = timeout(LIMIT, async {
+        tokio::join!(open_server, client.call(exec_start(), LIMIT))
+    })
+    .await?;
+    opened?;
+    let ExecHandle {
+        mut input,
+        output: _output,
+    } = call_res?.stream.ok_or("missing stream")?;
+
+    let server = async {
+        let id = request(&mut from_host).await?.id;
+        drop(from_host);
+        // Force a broken pipe on a concurrent RPC before delivering the first reply.
+        let other = client.call(Request::Ping, Duration::from_millis(10)).await;
+        assert!(matches!(
+            other,
+            Err(ProtocolError::Timeout | ProtocolError::Io(_))
+        ));
+        assert!(matches!(
+            client.call(Request::Ping, LIMIT).await,
+            Err(ProtocolError::Io(_))
+        ));
+        let noop = Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        assert!(matches!(
+            pin!(input.send(b"")).poll(&mut cx),
+            Poll::Ready(Err(ProtocolError::Io(_)))
+        ));
+        assert!(matches!(
+            pin!(input.send(b"x")).poll(&mut cx),
+            Poll::Ready(Err(ProtocolError::Io(_)))
+        ));
+        reply(&mut to_host, id, Response::ShutdownReply { accepted: true }).await
+    };
+    let (done, result) = timeout(LIMIT, async {
+        tokio::join!(
+            server,
+            client.call(Request::ShutdownRequest { force: false }, LIMIT)
+        )
+    })
+    .await?;
+    done?;
+    assert_eq!(result?.body, Response::ShutdownReply { accepted: true });
+    Ok(())
+}
