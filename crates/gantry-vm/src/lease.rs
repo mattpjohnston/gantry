@@ -504,14 +504,10 @@ impl LeaseStore {
     /// Opens or initializes a lease store at `root_dir`.
     pub fn open(root_dir: impl Into<PathBuf>) -> Result<Self, VmError> {
         let root_dir = root_dir.into();
-        create_private_dir_all(&root_dir.join("leases")).map_err(|source| VmError::Io {
-            op: "create_dir_all(leases)",
-            source,
-        })?;
-        create_private_dir_all(&root_dir.join("runtime")).map_err(|source| VmError::Io {
-            op: "create_dir_all(runtime)",
-            source,
-        })?;
+        create_private_dir_all(&root_dir.join("leases"))
+            .map_err(|source| VmError::io("create_dir_all(leases)", source))?;
+        create_private_dir_all(&root_dir.join("runtime"))
+            .map_err(|source| VmError::io("create_dir_all(runtime)", source))?;
         Ok(Self {
             root_dir,
             proc_root: PathBuf::from("/proc"),
@@ -616,10 +612,7 @@ impl LeaseStore {
             Ok(raw) => raw,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {
-                return Err(VmError::Io {
-                    op: "read lease record",
-                    source,
-                });
+                return Err(VmError::io("read lease record", source));
             }
         };
         let parsed = serde_json::from_slice(&raw).map_err(|err| {
@@ -666,14 +659,8 @@ impl LeaseStore {
         ));
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|err| VmError::ControlProtocol(format!("serialize lease: {err}")))?;
-        fs::write(&tmp, bytes).map_err(|source| VmError::Io {
-            op: "write lease temp file",
-            source,
-        })?;
-        fs::rename(&tmp, &path).map_err(|source| VmError::Io {
-            op: "rename lease file",
-            source,
-        })?;
+        fs::write(&tmp, bytes).map_err(|source| VmError::io("write lease temp file", source))?;
+        fs::rename(&tmp, &path).map_err(|source| VmError::io("rename lease file", source))?;
         Ok(record)
     }
 
@@ -685,22 +672,13 @@ impl LeaseStore {
     fn list_unlocked(&self, owner: Option<&str>) -> Result<Vec<LeaseRecord>, VmError> {
         let dir = self.root_dir.join("leases");
         let mut records = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|source| VmError::Io {
-            op: "read_dir(leases)",
-            source,
-        })? {
-            let entry = entry.map_err(|source| VmError::Io {
-                op: "read_dir entry",
-                source,
-            })?;
+        for entry in fs::read_dir(&dir).map_err(|source| VmError::io("read_dir(leases)", source))? {
+            let entry = entry.map_err(|source| VmError::io("read_dir entry", source))?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read(&path).map_err(|source| VmError::Io {
-                op: "read lease file",
-                source,
-            })?;
+            let raw = fs::read(&path).map_err(|source| VmError::io("read lease file", source))?;
             let record: LeaseRecord = serde_json::from_slice(&raw).map_err(|err| {
                 VmError::ControlProtocol(format!("corrupt lease {}: {err}", path.display()))
             })?;
@@ -930,10 +908,7 @@ impl FileLock {
             .create(true)
             .truncate(false)
             .open(path)
-            .map_err(|source| VmError::Io {
-                op: "open lock file",
-                source,
-            })?;
+            .map_err(|source| VmError::io("open lock file", source))?;
         let deadline = Instant::now() + timeout;
         loop {
             match file.try_lock() {
@@ -946,10 +921,7 @@ impl FileLock {
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
                 Err(TryLockError::Error(source)) => {
-                    return Err(VmError::Io {
-                        op: "acquire lock file",
-                        source,
-                    });
+                    return Err(VmError::io("acquire lock file", source));
                 }
             }
         }
@@ -1145,10 +1117,9 @@ fn create_private_dir_all(path: &Path) -> io::Result<()> {
 /// Removes a directory recursively if it exists. Fails if that cannot be told.
 pub fn remove_dir_if_exists(path: &Path) -> Result<(), VmError> {
     match fs::remove_dir_all(path) {
-        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(VmError::Io {
-            op: "remove_dir_all",
-            source,
-        }),
+        Err(source) if source.kind() != io::ErrorKind::NotFound => {
+            Err(VmError::io("remove_dir_all", source))
+        }
         _ => Ok(()),
     }
 }

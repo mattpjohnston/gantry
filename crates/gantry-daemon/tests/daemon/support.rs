@@ -87,10 +87,7 @@ impl VmBackend for FakeBackend {
             fs::create_dir_all(&spec.runtime_dir)?;
             fs::write(&disk, "guest disk")
         };
-        write().map_err(|source| VmError::Io {
-            op: "prepare",
-            source,
-        })?;
+        write().map_err(|source| VmError::io("prepare", source))?;
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             instance_id: Some(format!("instance of {}", spec.vm_id)),
@@ -118,16 +115,10 @@ impl VmBackend for FakeBackend {
             let ledger = lock(&self.lose_ledger).take();
             ledger
                 .map_or(Ok(()), |state_dir| lose_ledger(&state_dir))
-                .map_err(|source| VmError::Io {
-                    op: "lose ledger",
-                    source,
-                })
+                .map_err(|source| VmError::io("lose ledger", source))
         };
         if let Some((state_dir, time)) = lock(&self.lock_ledger_on_boot).take() {
-            lock_ledger(&state_dir, time).map_err(|source| VmError::Io {
-                op: "lock ledger",
-                source,
-            })?;
+            lock_ledger(&state_dir, time).map_err(|source| VmError::io("lock ledger", source))?;
         }
         if self.fail_boot_timed_out.load(Ordering::Relaxed) {
             return Err(VmError::BootTimedOut("boot deadline exceeded".to_owned()));
@@ -144,10 +135,7 @@ impl VmBackend for FakeBackend {
             .arg("300")
             .kill_on_drop(true)
             .spawn()
-            .map_err(|source| VmError::Io {
-                op: "spawn",
-                source,
-            })?;
+            .map_err(|source| VmError::io("spawn", source))?;
         handle.pid = child.id();
         handle.pid_start_ticks = child.id().and_then(read_linux_pid_start_ticks);
         (handle.launch_mode, handle.cede_job_id) = match spec.admission {
@@ -184,10 +172,7 @@ impl VmBackend for FakeBackend {
         if self.no_display.load(Ordering::Relaxed) {
             return Err(VmError::MissingCapability("no display".to_owned()));
         }
-        fs::write(output_path, "P6 host frame").map_err(|source| VmError::Io {
-            op: "screendump",
-            source,
-        })
+        fs::write(output_path, "P6 host frame").map_err(|source| VmError::io("screendump", source))
     }
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmError> {
@@ -212,10 +197,9 @@ impl VmBackend for FakeBackend {
             }
             Ok(())
         };
-        result.await.map_err(|source| VmError::Io {
-            op: "destroy",
-            source,
-        })
+        result
+            .await
+            .map_err(|source| VmError::io("destroy", source))
     }
 }
 
@@ -227,10 +211,7 @@ fn write_marker(handle: &VmHandle) -> Result<(), VmError> {
     serde_json::to_vec(handle)
         .map_err(io::Error::from)
         .and_then(|marker| fs::write(handle.runtime_dir.join(MARKER), marker))
-        .map_err(|source| VmError::Io {
-            op: "write marker",
-            source,
-        })
+        .map_err(|source| VmError::io("write marker", source))
 }
 
 fn remove_if_exists(path: &Path) -> io::Result<()> {

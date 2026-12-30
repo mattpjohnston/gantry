@@ -140,7 +140,7 @@ async fn desktop() -> io::Result<SessionBroker> {
 }
 
 fn io_error(op: &'static str) -> impl FnOnce(io::Error) -> VmError {
-    move |source| VmError::Io { op, source }
+    move |source| VmError::io(op, source)
 }
 
 impl VmBackend for FakeVmm {

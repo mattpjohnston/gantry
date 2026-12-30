@@ -382,7 +382,7 @@ fn verify_and_load_reject_bad_non_boot_keys_missing_and_special_files() -> TestR
             fs::set_permissions(&kernel, fs::Permissions::from_mode(0o000))?;
             let result = verify_template(root, "t");
             fs::set_permissions(&kernel, fs::Permissions::from_mode(orig_mode))?;
-            assert!(matches!(result, Err(VmError::Io { .. })), "{result:?}");
+            assert_io_context(result.map(|_| ()), "t", "vmlinuz")?;
         }
     }
     Ok(())
@@ -410,6 +410,22 @@ fn verify_template_streams_files_larger_than_chunk_size() -> TestResult {
 }
 
 #[cfg(unix)]
+fn assert_io_context(result: Result<(), VmError>, name: &str, subject: &str) -> TestResult {
+    let Err(VmError::Io { op, source }) = result else {
+        return Err(format!("expected VmError::Io for {name}/{subject}, got {result:?}").into());
+    };
+    assert!(
+        op.contains(name) && op.contains(subject),
+        "expected template `{name}` and `{subject}` in `{op}`"
+    );
+    assert!(
+        source.raw_os_error().is_some(),
+        "expected raw OS errno to be preserved, got {source:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn unreadable_manifest_and_tpm_dir_report_io_errors() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
@@ -430,11 +446,8 @@ fn unreadable_manifest_and_tpm_dir_report_io_errors() -> TestResult {
     let load_res = load_template(root, "t", Path::new(OVMF));
     let verify_res = verify_template(root, "t");
     fs::set_permissions(&manifest_path, fs::Permissions::from_mode(orig_mode))?;
-    assert!(matches!(load_res, Err(VmError::Io { .. })), "{load_res:?}");
-    assert!(
-        matches!(verify_res, Err(VmError::Io { .. })),
-        "{verify_res:?}"
-    );
+    assert_io_context(load_res.map(|_| ()), "t", "manifest.json")?;
+    assert_io_context(verify_res.map(|_| ()), "t", "manifest.json")?;
 
     let win = root.join("win");
     let tpm = win.join("base-tpm/state");
@@ -464,11 +477,8 @@ fn unreadable_manifest_and_tpm_dir_report_io_errors() -> TestResult {
     let tpm_load = load_template(root, "win", Path::new(OVMF));
     let tpm_verify = verify_template(root, "win");
     fs::set_permissions(&tpm, fs::Permissions::from_mode(orig_tpm_mode))?;
-    assert!(matches!(tpm_load, Err(VmError::Io { .. })), "{tpm_load:?}");
-    assert!(
-        matches!(tpm_verify, Err(VmError::Io { .. })),
-        "{tpm_verify:?}"
-    );
+    assert_io_context(tpm_load.map(|_| ()), "win", "base-tpm/state")?;
+    assert_io_context(tpm_verify.map(|_| ()), "win", "base-tpm/state")?;
     Ok(())
 }
 
