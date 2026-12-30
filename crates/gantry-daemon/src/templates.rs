@@ -107,13 +107,17 @@ fn invalid(name: &str, problem: impl std::fmt::Display) -> VmError {
 }
 
 fn classify_io_error(name: &str, subject: &str, op: &'static str, err: io::Error) -> VmError {
-    let structural = matches!(
-        err.kind(),
-        io::ErrorKind::NotFound
-            | io::ErrorKind::NotADirectory
-            | io::ErrorKind::IsADirectory
-            | io::ErrorKind::InvalidInput
-    );
+    // cap-std reports confinement escapes as synthetic PermissionDenied (no OS errno),
+    // whereas real OS EACCES/EPERM always carries a raw_os_error.
+    let cap_escape = err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none();
+    let structural = cap_escape
+        || matches!(
+            err.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory
+                | io::ErrorKind::InvalidInput
+        );
     #[cfg(unix)]
     let structural = structural
         || matches!(
@@ -122,7 +126,16 @@ fn classify_io_error(name: &str, subject: &str, op: &'static str, err: io::Error
                 if code == Errno::LOOP.raw_os_error()
                     || code == Errno::XDEV.raw_os_error()
                     || code == Errno::NAMETOOLONG.raw_os_error()
+                    // Opening a Unix domain socket fails with ENXIO before stat runs.
+                    || code == Errno::NXIO.raw_os_error()
         );
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    let structural = structural || err.raw_os_error() == Some(Errno::OPNOTSUPP.raw_os_error());
     if structural {
         invalid(name, format!("{subject}: {err}"))
     } else {
@@ -310,7 +323,13 @@ fn files_below(dir: &Dir, name: &str, key: &str, files: &mut Vec<String>) -> Res
         let entry = entry
             .map_err(|err| classify_io_error(name, key, "read template subdirectory entry", err))?;
         let file_name = entry.file_name();
-        let child_key = format!("{key}/{}", file_name.to_string_lossy());
+        let Some(file_name_utf8) = file_name.to_str() else {
+            return Err(invalid(
+                name,
+                format!("{key} contains a non-UTF-8 filename"),
+            ));
+        };
+        let child_key = format!("{key}/{file_name_utf8}");
         let kind = entry
             .file_type()
             .map_err(|err| classify_io_error(name, &child_key, "stat template entry", err))?;

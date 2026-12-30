@@ -471,3 +471,86 @@ fn unreadable_manifest_and_tpm_dir_report_io_errors() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn rejects_unix_domain_sockets_and_non_utf8_filenames() -> TestResult {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::net::UnixListener;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("t");
+    let good = linux_with_real_hashes(&dir, false)?;
+    let _sock = UnixListener::bind(dir.join("sock"))?;
+
+    let mut extra = good["sha256"].clone();
+    extra["sock"] = json!("d".repeat(64));
+    fs::write(
+        dir.join("manifest.json"),
+        merge(good.clone(), json!({"sha256": extra})).to_string(),
+    )?;
+    assert!(matches!(
+        verify_template(root, "t"),
+        Err(VmError::InvalidSpec(_))
+    ));
+
+    let mut sock_boot = good.clone();
+    sock_boot["boot"]["kernel_path"] = json!("sock");
+    sock_boot["sha256"]["sock"] = json!("d".repeat(64));
+    fs::write(dir.join("manifest.json"), sock_boot.to_string())?;
+    assert!(matches!(
+        load_template(root, "t", Path::new(OVMF)),
+        Err(VmError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        verify_template(root, "t"),
+        Err(VmError::InvalidSpec(_))
+    ));
+
+    let sock_dir = root.join("msock");
+    fs::create_dir_all(&sock_dir)?;
+    let _manifest_sock = UnixListener::bind(sock_dir.join("manifest.json"))?;
+    assert!(matches!(
+        load_template(root, "msock", Path::new(OVMF)),
+        Err(VmError::InvalidSpec(_))
+    ));
+    assert!(matches!(
+        verify_template(root, "msock"),
+        Err(VmError::InvalidSpec(_))
+    ));
+
+    let win = root.join("win");
+    let tpm = win.join("base-tpm/state");
+    fs::create_dir_all(&tpm)?;
+    for name in ["base.qcow2", "base-nvram.qcow2"] {
+        fs::write(win.join(name), name)?;
+    }
+    fs::write(tpm.join("a\u{fffd}"), b"ok")?;
+    fs::write(tpm.join(OsString::from_vec(vec![b'a', 0xff])), b"bad")?;
+    let win_manifest = json!({
+        "schema": "gantry.template/v1",
+        "os": "windows",
+        "boot": {"kind": "qemu-uefi", "base_disk_path": "base.qcow2",
+                 "base_nvram_path": "base-nvram.qcow2", "base_tpm_dir": "base-tpm/state",
+                 "secure_boot": true},
+        "sha256": {
+            "base.qcow2": WIN_DISK_SHA,
+            "base-nvram.qcow2": WIN_NVRAM_SHA,
+            "base-tpm/state/a\u{fffd}":
+                "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+        },
+    });
+    fs::write(win.join("manifest.json"), win_manifest.to_string())?;
+    for res in [
+        load_template(root, "win", Path::new(OVMF)).map(|_| ()),
+        verify_template(root, "win").map(|_| ()),
+    ] {
+        let Err(VmError::InvalidSpec(msg)) = res else {
+            return Err(format!("expected InvalidSpec for non-UTF-8 file, got {res:?}").into());
+        };
+        assert!(msg.contains("non-UTF-8"), "{msg}");
+    }
+    Ok(())
+}
