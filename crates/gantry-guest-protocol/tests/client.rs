@@ -1030,16 +1030,47 @@ async fn full_cancel_queue_fails_pending_call() -> Result {
     Ok(())
 }
 
+struct ReentryProbe {
+    completed: Arc<AtomicBool>,
+    done: oneshot::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReentryProbe {
+    async fn finish(mut self) -> Result {
+        // Leave headroom over the probe's own synchronous `LIMIT` so a lock-held regression
+        // surfaces the assertion below instead of a generic timeout error.
+        timeout(LIMIT + Duration::from_secs(1), &mut self.done).await??;
+        assert!(
+            self.completed.load(Ordering::Acquire),
+            "reentrant probe timed out waiting for pending lock"
+        );
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+        Ok(())
+    }
+}
+
 struct ReentrantWaker {
-    action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    start: Mutex<Option<mpsc::Sender<()>>>,
+    finished: Mutex<mpsc::Receiver<()>>,
+    completed: Arc<AtomicBool>,
     done: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Wake for ReentrantWaker {
     fn wake(self: Arc<Self>) {
-        let action = self.action.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(action) = action {
-            action();
+        // Run the reentrant call on a helper thread with a synchronous deadline so a lock-held
+        // wake regression fails loudly instead of deadlocking the Tokio test thread forever.
+        let start = self.start.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(start) = start {
+            let _ = start.send(());
+            if let Ok(finished) = self.finished.lock()
+                && finished.recv_timeout(LIMIT).is_ok()
+            {
+                self.completed.store(true, Ordering::Release);
+            }
             if let Ok(mut done) = self.done.lock()
                 && let Some(tx) = done.take()
             {
@@ -1049,13 +1080,31 @@ impl Wake for ReentrantWaker {
     }
 }
 
-fn reentrant_waker(action: impl FnOnce() + Send + 'static) -> (Waker, oneshot::Receiver<()>) {
-    let (tx, rx) = oneshot::channel();
+fn reentrant_waker(action: impl FnOnce() + Send + 'static) -> (Waker, ReentryProbe) {
+    let (start_tx, start_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let completed = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn(move || {
+        if start_rx.recv_timeout(LIMIT).is_ok() {
+            action();
+            let _ = finished_tx.send(());
+        }
+    });
     let waker = Waker::from(Arc::new(ReentrantWaker {
-        action: Mutex::new(Some(Box::new(action))),
-        done: Mutex::new(Some(tx)),
+        start: Mutex::new(Some(start_tx)),
+        finished: Mutex::new(finished_rx),
+        completed: Arc::clone(&completed),
+        done: Mutex::new(Some(done_tx)),
     }));
-    (waker, rx)
+    (
+        waker,
+        ReentryProbe {
+            completed,
+            done: done_rx,
+            thread: Some(thread),
+        },
+    )
 }
 
 async fn open_on(
@@ -1174,9 +1223,9 @@ async fn close_wakes_call_recv_and_send_without_holding_pending_lock() -> Result
 
     client.close();
 
-    timeout(LIMIT, call_done).await??;
-    timeout(LIMIT, recv_done).await??;
-    timeout(LIMIT, send_done).await??;
+    call_done.finish().await?;
+    recv_done.finish().await?;
+    send_done.finish().await?;
     assert!(matches!(
         timeout(LIMIT, ping).await?,
         Err(ProtocolError::Disconnected)
@@ -1187,6 +1236,43 @@ async fn close_wakes_call_recv_and_send_without_holding_pending_lock() -> Result
     ));
     assert!(matches!(
         timeout(LIMIT, send).await?,
+        Err(ProtocolError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_after_nested_close_returns_disconnected() -> Result {
+    let (io, mut peer) = duplex(1024);
+    let client = GuestClient::new(io);
+    let ExecHandle { mut input, .. } = open_on(&client, &mut peer, 5, 1).await?;
+    let mut ping = pin!(client.call(Request::Ping, LIMIT));
+    let (send_result_tx, send_result_rx) = oneshot::channel();
+    let runtime = Handle::current();
+    let (waker, done) = reentrant_waker({
+        let c = client.clone();
+        move || {
+            c.close();
+            let result = runtime.block_on(input.send(b"x"));
+            let _ = send_result_tx.send(result);
+        }
+    });
+    assert!(
+        ping.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    client.close();
+
+    done.finish().await?;
+    let nested_send = timeout(LIMIT, send_result_rx).await??;
+    assert!(
+        matches!(nested_send, Err(ProtocolError::Disconnected)),
+        "expected Disconnected after nested close, got {nested_send:?}"
+    );
+    assert!(matches!(
+        timeout(LIMIT, ping).await?,
         Err(ProtocolError::Disconnected)
     ));
     Ok(())
@@ -1226,8 +1312,8 @@ async fn reader_eof_wakes_recv_and_send_without_holding_pending_lock() -> Result
 
     drop(peer);
 
-    timeout(LIMIT, recv_done).await??;
-    timeout(LIMIT, send_done).await??;
+    recv_done.finish().await?;
+    send_done.finish().await?;
     assert!(matches!(
         timeout(LIMIT, recv).await?,
         Err(ProtocolError::Disconnected)
@@ -1257,7 +1343,7 @@ async fn writer_error_wakes_call_without_holding_pending_lock() -> Result {
             .is_pending()
     );
 
-    timeout(LIMIT, done).await??;
+    done.finish().await?;
     assert!(matches!(
         timeout(LIMIT, ping).await?,
         Err(ProtocolError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
@@ -1281,7 +1367,7 @@ async fn window_update_wakes_send_without_holding_pending_lock() -> Result {
     );
 
     write_frame(&mut peer, &Frame::window_update(5, 2)).await?;
-    timeout(LIMIT, done).await??;
+    done.finish().await?;
     assert_eq!(timeout(LIMIT, send).await??, 2);
 
     let mut saw_data = false;
@@ -1326,7 +1412,7 @@ async fn data_delivery_wakes_recv_without_holding_pending_lock() -> Result {
 
     let data = Frame::new(FrameKind::ExecStdout, 5, b"hello".to_vec());
     write_frame(&mut peer, &data).await?;
-    timeout(LIMIT, done).await??;
+    done.finish().await?;
     match timeout(LIMIT, recv).await?? {
         StreamEvent::Data(frame) => {
             assert_eq!(frame.stream_id, 5);
@@ -1382,7 +1468,7 @@ async fn stream_drop_cancel_overflow_wakes_call_without_holding_pending_lock() -
     );
 
     drop(extra);
-    timeout(LIMIT, done).await??;
+    done.finish().await?;
     assert!(matches!(
         timeout(LIMIT, ping).await?,
         Err(ProtocolError::Invalid)

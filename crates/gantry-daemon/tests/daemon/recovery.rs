@@ -1136,6 +1136,9 @@ async fn a_panicking_screenshot_inside_a_run_destroys_its_vm_and_saves_an_undete
     stop_containment_server(&client, server).await
 }
 
+/// Relies on the caller parking the active lease in `Running` or `Booting` (skipping
+/// `credit_pauses`) with `admission` uncontended, so `slot.owner.lock_owned().await` is the first
+/// await reached during the initial poll of `manager.handle(request)`.
 async fn spawn_queued_request(
     manager: &Arc<LeaseManager>,
     request: DaemonRequest,
@@ -1194,16 +1197,22 @@ async fn concurrent_waiter_during_panicking_execute_gets_exit_3_receipt() -> Tes
         let run_req = run_req.clone();
         tokio::spawn(async move { client.request(&run_req).await })
     };
-    backend.entered_screenshot.notified().await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        backend.entered_screenshot.notified(),
+    )
+    .await?;
 
     let second = spawn_queued_request(&manager, run_req).await?;
     backend.release_screenshot.notify_one();
 
-    let first_err = first
-        .await?
+    let first_err = tokio::time::timeout(Duration::from_secs(10), first)
+        .await??
         .err()
         .ok_or("first run should return undetermined")?;
-    let DaemonResponse::Error(second_err) = second.await? else {
+    let DaemonResponse::Error(second_err) =
+        tokio::time::timeout(Duration::from_secs(10), second).await??
+    else {
         return Err("queued waiter should return undetermined, not 70 or ok".into());
     };
     let first_receipt = first_err
@@ -1250,16 +1259,18 @@ async fn concurrent_waiter_during_panicking_start_gets_exit_3_receipt() -> TestR
         let run_req = run_req.clone();
         tokio::spawn(async move { client.request(&run_req).await })
     };
-    backend.entered_boot.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), backend.entered_boot.notified()).await?;
 
     let second = spawn_queued_request(&manager, run_req).await?;
     backend.release_boot.notify_one();
 
-    let first_err = first
-        .await?
+    let first_err = tokio::time::timeout(Duration::from_secs(10), first)
+        .await??
         .err()
         .ok_or("first run should return undetermined")?;
-    let DaemonResponse::Error(second_err) = second.await? else {
+    let DaemonResponse::Error(second_err) =
+        tokio::time::timeout(Duration::from_secs(10), second).await??
+    else {
         return Err("queued waiter should return undetermined, not 70 or ok".into());
     };
     let first_receipt = first_err

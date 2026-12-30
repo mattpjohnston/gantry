@@ -48,10 +48,14 @@ struct Connection {
     failure: OnceLock<ProtocolError>,
     // Set by `close`. Shared with the driver, which can outlive the last client.
     closed: Arc<AtomicBool>,
+    // Set before dropping `Pending` so reentrant or concurrent stream ops fail immediately
+    // even while `calls` drops ahead of `routes`.
+    disconnected: AtomicBool,
 }
 
 impl Connection {
     fn clear_pending(&self) {
+        self.disconnected.store(true, Ordering::Release);
         // Drop `Pending` outside the mutex: dropping calls and routes wakes waiters inline.
         let dropped = {
             let Ok(mut guard) = self.pending.lock() else {
@@ -110,10 +114,20 @@ struct Stream {
 impl Stream {
     /// Why the send window closed: this stream ended, or the connection did.
     fn failure(&self) -> ProtocolError {
+        if self.client.0.disconnected.load(Ordering::Acquire) {
+            return self.client.failure();
+        }
         match self.client.pending() {
             Ok(pending) if pending.is_some() => ProtocolError::StreamClosed,
             _ => self.client.failure(),
         }
+    }
+
+    fn ensure_connected(&self) -> Result<()> {
+        if self.client.0.disconnected.load(Ordering::Acquire) {
+            return Err(self.client.failure());
+        }
+        Ok(())
     }
 
     fn eof(&self) -> Frame {
@@ -141,6 +155,7 @@ impl Drop for Stream {
             let route = pending.routes.remove(&self.id);
             let taken = if let Err(error) = self.client.enqueue_cancel(pending, self.id) {
                 let _ = self.client.0.failure.set(error);
+                self.client.0.disconnected.store(true, Ordering::Release);
                 guard.take()
             } else {
                 None
@@ -169,6 +184,7 @@ impl StreamInput {
             return Err(ProtocolError::StreamClosed);
         }
         let kind = self.kind.ok_or(Invalid)?;
+        self.stream.ensure_connected()?;
         if self.stream.send.is_closed() {
             return Err(self.stream.failure());
         }
@@ -181,11 +197,13 @@ impl StreamInput {
             .available()
             .await
             .map_err(|_| self.stream.failure())?;
+        self.stream.ensure_connected()?;
         let count = bytes
             .len()
             .min(available as usize)
             .min(crate::MAX_FRAME_BYTES);
         let slot = self.stream.reserve().await?;
+        self.stream.ensure_connected()?;
         // Only this half consumes credit. It can shrink here only on close.
         self.stream
             .send
@@ -198,7 +216,10 @@ impl StreamInput {
     /// Sends EOF. Closing again does nothing.
     pub async fn close(&mut self) -> Result<()> {
         if !self.closed {
-            self.stream.reserve().await?.send(self.stream.eof());
+            self.stream.ensure_connected()?;
+            let slot = self.stream.reserve().await?;
+            self.stream.ensure_connected()?;
+            slot.send(self.stream.eof());
             self.closed = true;
         }
         Ok(())
@@ -307,6 +328,7 @@ impl GuestClient {
             })),
             failure: OnceLock::new(),
             closed: Arc::clone(&closed),
+            disconnected: AtomicBool::new(false),
         }));
         let weak = Arc::downgrade(&client.0);
         tokio::spawn(async move {

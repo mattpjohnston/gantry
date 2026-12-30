@@ -510,6 +510,14 @@ fn doctor_is_read_only_and_lease_creates_private_0700_dirs() -> TestResult {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!fresh_doctor.exists(), "doctor must not create data_dir");
+    let fresh_parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(fresh_parsed["committed_memory_mib"].as_u64(), Some(0));
+    assert!(
+        fresh_parsed
+            .as_object()
+            .is_some_and(|obj| !obj.contains_key("committed_memory_error")),
+        "{fresh_parsed}"
+    );
 
     let lease_dir = tmp.path().join("lease-state");
     let list = Command::new(gantry_bin())
@@ -567,6 +575,37 @@ fn doctor_is_read_only_and_lease_creates_private_0700_dirs() -> TestResult {
     Ok(())
 }
 
+fn assert_doctor_ledger_error(dir: &std::path::Path, expected_substr: &str) -> TestResult {
+    let out = Command::new(gantry_bin())
+        .args(["doctor", "--data-dir"])
+        .arg(dir)
+        .arg("--json")
+        .output()?;
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        parsed.get("committed_memory_mib"),
+        Some(&serde_json::Value::Null),
+        "{parsed}"
+    );
+    assert_eq!(
+        parsed.get("fallback_capacity"),
+        Some(&serde_json::Value::Null),
+        "{parsed}"
+    );
+    assert!(
+        parsed["committed_memory_error"]
+            .as_str()
+            .is_some_and(|err| !err.is_empty() && err.contains(expected_substr)),
+        "{parsed}"
+    );
+    Ok(())
+}
+
 #[test]
 fn doctor_reports_corrupt_or_unreadable_lease_ledger() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -574,25 +613,7 @@ fn doctor_reports_corrupt_or_unreadable_lease_ledger() -> TestResult {
     let corrupt_dir = tmp.path().join("corrupt");
     std::fs::create_dir_all(corrupt_dir.join("leases"))?;
     std::fs::write(corrupt_dir.join("leases/l_bad.json"), "{not json")?;
-    let corrupt_json = Command::new(gantry_bin())
-        .args(["doctor", "--data-dir"])
-        .arg(&corrupt_dir)
-        .arg("--json")
-        .output()?;
-    assert!(
-        corrupt_json.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&corrupt_json.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&corrupt_json.stdout)?;
-    assert!(parsed["committed_memory_mib"].is_null(), "{parsed}");
-    assert!(parsed["fallback_capacity"].is_null(), "{parsed}");
-    assert!(
-        parsed["committed_memory_error"]
-            .as_str()
-            .is_some_and(|err| err.contains("corrupt lease")),
-        "{parsed}"
-    );
+    assert_doctor_ledger_error(&corrupt_dir, "corrupt lease")?;
 
     let corrupt_text = Command::new(gantry_bin())
         .args(["doctor", "--data-dir"])
@@ -609,21 +630,7 @@ fn doctor_reports_corrupt_or_unreadable_lease_ledger() -> TestResult {
     let file_leases_dir = tmp.path().join("file-leases");
     std::fs::create_dir_all(&file_leases_dir)?;
     std::fs::write(file_leases_dir.join("leases"), "not a directory")?;
-    let file_json = Command::new(gantry_bin())
-        .args(["doctor", "--data-dir"])
-        .arg(&file_leases_dir)
-        .arg("--json")
-        .output()?;
-    assert!(file_json.status.success());
-    let parsed: serde_json::Value = serde_json::from_slice(&file_json.stdout)?;
-    assert!(parsed["committed_memory_mib"].is_null(), "{parsed}");
-    assert!(parsed["fallback_capacity"].is_null(), "{parsed}");
-    assert!(
-        parsed["committed_memory_error"]
-            .as_str()
-            .is_some_and(|err| !err.is_empty()),
-        "{parsed}"
-    );
+    assert_doctor_ledger_error(&file_leases_dir, "")?;
 
     #[cfg(unix)]
     {
@@ -637,23 +644,9 @@ fn doctor_reports_corrupt_or_unreadable_lease_ledger() -> TestResult {
             let leases = unreadable_dir.join("leases");
             std::fs::create_dir_all(&leases)?;
             std::fs::set_permissions(&leases, std::fs::Permissions::from_mode(0o000))?;
-            let unreadable_json = Command::new(gantry_bin())
-                .args(["doctor", "--data-dir"])
-                .arg(&unreadable_dir)
-                .arg("--json")
-                .output();
+            let result = assert_doctor_ledger_error(&unreadable_dir, "");
             let _ = std::fs::set_permissions(&leases, std::fs::Permissions::from_mode(0o700));
-            let unreadable_json = unreadable_json?;
-            assert!(unreadable_json.status.success());
-            let parsed: serde_json::Value = serde_json::from_slice(&unreadable_json.stdout)?;
-            assert!(parsed["committed_memory_mib"].is_null(), "{parsed}");
-            assert!(parsed["fallback_capacity"].is_null(), "{parsed}");
-            assert!(
-                parsed["committed_memory_error"]
-                    .as_str()
-                    .is_some_and(|err| !err.is_empty()),
-                "{parsed}"
-            );
+            result?;
         }
     }
     Ok(())
