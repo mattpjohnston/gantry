@@ -3,7 +3,9 @@
 use std::fmt::{Display, Write as _};
 use std::io::{self, Write as _};
 
-use gantry_daemon::{DaemonError, DaemonRequest, DaemonResponse, ExecResult};
+use gantry_daemon::{
+    DaemonError, DaemonRequest, DaemonResponse, ExecResult, PlanKind, RUN_PLAN_SCHEMA_V1,
+};
 use gantry_vm::{
     GantryExitCode, GantryReceipt, LeaseRecord, LeaseState, ScreenshotEvidence, now_epoch_secs,
 };
@@ -39,6 +41,10 @@ pub(crate) fn respond(
         return Err(unexpected());
     }
     match response {
+        DaemonResponse::RunPlanned { plan } => {
+            print_json(&plan)?;
+            Ok(GantryExitCode::Ok as u8)
+        }
         DaemonResponse::RunFinished { receipt, message } => {
             if let Some(message) = message {
                 diagnose(message);
@@ -87,6 +93,13 @@ pub(crate) fn respond(
 /// Whether the response is of the kind that the request asks for.
 fn answers(request: &DaemonRequest, response: &DaemonResponse) -> bool {
     use {DaemonRequest as Req, DaemonResponse as Res};
+    if let Res::RunPlanned { plan } = response {
+        return plan.schema == RUN_PLAN_SCHEMA_V1
+            && matches!(
+                (request, plan.kind),
+                (Req::PlanRun { .. }, PlanKind::Run) | (Req::PlanLease(_), PlanKind::Lease)
+            );
+    }
     matches!(
         (request, response),
         (Req::Ping, Res::Pong { .. })

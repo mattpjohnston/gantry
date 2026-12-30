@@ -1,10 +1,10 @@
 //! The command line.
 
-use std::env;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use gantry_daemon::resolve_daemon_target;
 use gantry_guest_protocol::ExecSession;
 use gantry_vm::{ClonePolicy, DisplaySpec, GuestOs, ScreenshotCaptureMode};
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -196,34 +196,17 @@ pub(crate) struct DaemonTarget {
 // Clap's `env` would hide whether a value was typed or inherited, and only a typed `--state-dir` may
 // win over `GANTRY_SOCKET`.
 impl DaemonTarget {
+    pub(crate) fn resolve(&self) -> (PathBuf, PathBuf) {
+        resolve_daemon_target(self.state_dir.as_deref(), self.socket.as_deref())
+    }
+
     pub(crate) fn state_dir(&self) -> PathBuf {
-        default_state_dir(self.state_dir.clone())
+        self.resolve().0
     }
 
     pub(crate) fn socket(&self) -> PathBuf {
-        if let Some(socket) = &self.socket {
-            return socket.clone();
-        }
-        let from_env = if self.state_dir.is_none() {
-            inherited("GANTRY_SOCKET")
-        } else {
-            None
-        };
-        from_env.unwrap_or_else(|| self.state_dir().join("gantryd.sock"))
+        self.resolve().1
     }
-}
-
-pub(crate) fn default_state_dir(explicit: Option<PathBuf>) -> PathBuf {
-    explicit
-        .or_else(|| inherited("GANTRY_STATE_DIR"))
-        .unwrap_or_else(|| PathBuf::from("/var/tmp/gantry"))
-}
-
-/// A path from the environment. An empty variable counts as unset.
-fn inherited(variable: &str) -> Option<PathBuf> {
-    env::var_os(variable)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
 }
 
 #[derive(Debug, Args)]
@@ -249,6 +232,9 @@ pub(crate) enum DaemonAction {
 
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
+    /// Print the resolved daemon settings as JSON and exit without starting gantryd.
+    #[arg(long, alias = "print-configure")]
+    pub(crate) print_plan: bool,
     #[command(flatten)]
     pub(crate) target: DaemonTarget,
     /// Directory of VM templates. Defaults to `templates` in the state directory.
@@ -331,6 +317,9 @@ pub(crate) struct OnLease {
 
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
+    /// Ask gantryd for the resolved JSON plan without running the workload.
+    #[arg(long, alias = "print-configure")]
+    pub(crate) print_plan: bool,
     /// JSON file with the run spec, or `-` for stdin. Relative host paths in it start from the
     /// current directory.
     #[arg(long)]
@@ -341,6 +330,9 @@ pub(crate) struct RunArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct CreateArgs {
+    /// Ask gantryd for the resolved JSON plan without creating a lease.
+    #[arg(long, alias = "print-configure")]
+    pub(crate) print_plan: bool,
     /// Logical run ID that owns the lease.
     #[arg(long)]
     pub(crate) owner: String,

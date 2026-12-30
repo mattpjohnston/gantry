@@ -20,6 +20,7 @@ use tokio::time::timeout;
 
 use crate::cede_pause::CedePauseStatus;
 use crate::guest::ExecResult;
+use crate::plan::{LeasePlanInput, RunPlan};
 
 pub const SCHEMA_V1: &str = "gantry.daemon/v1";
 pub const MAX_MESSAGE_BYTES: u32 = 64 << 20;
@@ -39,6 +40,10 @@ pub enum DaemonRequest {
     Run {
         spec: Box<RunSpec>,
     },
+    PlanRun {
+        spec: Box<RunSpec>,
+    },
+    PlanLease(Box<LeasePlanInput>),
     CreateLease {
         owner: String,
         idempotency_key: Option<String>,
@@ -164,6 +169,9 @@ pub enum DaemonResponse {
         receipt: Box<GantryReceipt>,
         /// Which step failed and why.
         message: Option<String>,
+    },
+    RunPlanned {
+        plan: Box<RunPlan>,
     },
     LeaseCreated {
         lease: Box<LeaseRecord>,

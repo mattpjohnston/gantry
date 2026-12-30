@@ -4,6 +4,7 @@
 //! stand-in.
 
 mod leases;
+mod plan;
 mod runs;
 mod serve;
 mod support;

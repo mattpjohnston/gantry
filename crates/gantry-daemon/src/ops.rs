@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::guest;
 use crate::manager::{DesktopWait, Ending, Held, LeaseManager};
+use crate::plan::LeasePlanInput;
 use crate::protocol::{DaemonError, DaemonRequest, DaemonResponse, SCHEMA_V1};
 use crate::run::artifact_dir;
 use crate::server::private_dir;
@@ -25,6 +26,36 @@ use crate::templates::is_safe_name;
 /// How long an `Auto` screenshot waits for the guest to connect, and again for its picture. Shorter
 /// than a call to the guest may take, so that a slow guest keeps its connection.
 pub(crate) const AUTO_GUEST_LIMIT: Duration = Duration::from_secs(4);
+
+impl LeasePlanInput {
+    pub(crate) fn into_validation_spec(self) -> RunSpec {
+        RunSpec {
+            schema: RunSpec::SCHEMA_V1.to_owned(),
+            owner: self.owner,
+            idempotency_key: self.idempotency_key,
+            os: self.os,
+            template: self.template,
+            boot: self.boot.map(|boot| *boot),
+            vcpus: self.vcpus,
+            memory_mib: self.memory_mib,
+            network: self.network,
+            display: self.display,
+            clone_policy: self.clone_policy,
+            ttl_secs: self.ttl_secs,
+            idle_timeout_secs: self.idle_timeout_secs,
+            keep_on_fail_secs: self.keep_on_fail_secs,
+            workspace_in: None,
+            workspace_out: None,
+            compute_diff: false,
+            // Validation requires a step. Lease creation never runs or prints it.
+            steps: vec![RunStep::Screenshot {
+                name: "unused".to_owned(),
+                source: ScreenshotCaptureMode::Auto,
+            }],
+            secret_env: std::collections::BTreeMap::new(),
+        }
+    }
+}
 
 impl LeaseManager {
     /// Serves one request. Do not drop the future early, because it may have to destroy a VM.
@@ -46,6 +77,12 @@ impl LeaseManager {
                 admission: self.config.admission,
             },
             DaemonRequest::Run { spec } => self.run(&spec).await?,
+            DaemonRequest::PlanRun { spec } => DaemonResponse::RunPlanned {
+                plan: Box::new(self.plan_run(&spec)?),
+            },
+            DaemonRequest::PlanLease(input) => DaemonResponse::RunPlanned {
+                plan: Box::new(self.plan_lease(&input)?),
+            },
             DaemonRequest::CreateLease {
                 owner,
                 idempotency_key,
@@ -61,13 +98,12 @@ impl LeaseManager {
                 idle_timeout_secs,
                 keep_on_fail_secs,
             } => {
-                let spec = RunSpec {
-                    schema: RunSpec::SCHEMA_V1.to_owned(),
+                let input = LeasePlanInput {
                     owner,
                     idempotency_key,
                     os,
                     template,
-                    boot: boot.map(|boot| *boot),
+                    boot,
                     vcpus,
                     memory_mib,
                     network,
@@ -76,17 +112,8 @@ impl LeaseManager {
                     ttl_secs,
                     idle_timeout_secs,
                     keep_on_fail_secs,
-                    workspace_in: None,
-                    workspace_out: None,
-                    compute_diff: false,
-                    // Never run. The spec is only validated, and that requires a step.
-                    steps: vec![RunStep::Screenshot {
-                        name: "unused".to_owned(),
-                        source: ScreenshotCaptureMode::Auto,
-                    }],
-                    secret_env: std::collections::BTreeMap::new(),
                 };
-                self.create_lease(&spec).await?
+                self.create_lease(&input.into_validation_spec()).await?
             }
             DaemonRequest::ListLeases { owner } => DaemonResponse::Leases {
                 leases: self.store().list(owner.as_deref())?,

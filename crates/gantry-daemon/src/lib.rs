@@ -8,6 +8,7 @@ mod client;
 mod guest;
 mod manager;
 mod ops;
+mod plan;
 mod protocol;
 mod run;
 mod server;
@@ -17,6 +18,11 @@ pub use cede_pause::{CedePauseStatus, PauseProbe, parse_pause_status};
 pub use client::DaemonClient;
 pub use guest::{ExecResult, GuestConnector, SocketConnector};
 pub use manager::{Backends, DaemonConfig, LeaseManager};
+pub use plan::{
+    AdmissionSource, DAEMON_PLAN_SCHEMA_V1, DaemonPlan, DaemonServeInputs, LeasePlanInput,
+    PlanKind, PlannedRunStep, PlannedVmmLaunch, RUN_PLAN_SCHEMA_V1, RunPlan, plan_lease, plan_run,
+    resolve_daemon_plan, resolve_daemon_target,
+};
 pub use protocol::{
     DaemonError, DaemonRequest, DaemonResponse, ExecRequest, MAX_MESSAGE_BYTES, SCHEMA_V1,
     read_message, write_message,

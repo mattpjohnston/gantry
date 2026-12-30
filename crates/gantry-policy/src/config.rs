@@ -3,6 +3,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::guard::{PEER_DENIED_EVENTS, PEER_DENIED_WORKFLOW_KEYWORDS};
+
+pub const POLICY_PLAN_SCHEMA_V1: &str = "gantry.policy-plan/v1";
+
 /// Security trust level of the machine running Gantry.
 ///
 /// Defaults fail-closed to [`TrustTier::UnprivilegedPeer`].
@@ -86,6 +90,59 @@ pub struct RepoPoolConfig {
     pub deny_events: Vec<String>,
 }
 
+/// Validated host limits, repository rules and the built-in guard for this trust tier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolicyPlan {
+    pub schema: String,
+    pub host: NormalizedHostPolicy,
+    pub politeness: PolitenessConfig,
+    pub repositories: Vec<NormalizedRepoPool>,
+    pub peer_guard_active: bool,
+    pub peer_denied_events: Vec<String>,
+    pub peer_denied_workflow_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedHostPolicy {
+    pub name: String,
+    pub max_slots: u32,
+    pub vcpus_per_slot: u32,
+    pub memory_mib_per_slot: u64,
+    pub total_vcpus: u64,
+    pub total_memory_mib: u64,
+    pub data_dir: PathBuf,
+    pub cache_port: u16,
+    pub trust_tier: TrustTier,
+    pub admission_mode: AdmissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedRepoPool {
+    pub repo: String,
+    pub label: String,
+    pub allow_workflows: Vec<String>,
+    pub deny_workflows: Vec<String>,
+    pub deny_events: Vec<String>,
+}
+
+impl From<&RepoPoolConfig> for NormalizedRepoPool {
+    fn from(pool: &RepoPoolConfig) -> Self {
+        let sorted = |values: &[String]| {
+            let mut values = values.to_vec();
+            values.sort_unstable();
+            values.dedup();
+            values
+        };
+        Self {
+            repo: pool.repo.clone(),
+            label: pool.label.clone(),
+            allow_workflows: sorted(&pool.allow_workflows),
+            deny_workflows: sorted(&pool.deny_workflows),
+            deny_events: sorted(&pool.deny_events),
+        }
+    }
+}
+
 /// Configuration parse and validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -163,6 +220,56 @@ impl GantryConfig {
         Ok(toml::to_string_pretty(self)?)
     }
 
+    pub fn to_plan(&self) -> Result<PolicyPlan, ConfigError> {
+        self.validate()?;
+        let host = &self.host;
+        let slots = u64::from(host.max_slots);
+        let total_memory_mib = checked_total_memory_mib(host)?;
+        let mut repositories: Vec<_> = self
+            .repositories
+            .iter()
+            .map(NormalizedRepoPool::from)
+            .collect();
+        repositories.sort_by_cached_key(|pool| {
+            (
+                pool.repo.to_ascii_lowercase(),
+                pool.label.clone(),
+                pool.repo.clone(),
+                pool.allow_workflows.clone(),
+                pool.deny_workflows.clone(),
+                pool.deny_events.clone(),
+            )
+        });
+        let peer_guard_active = host.trust_tier == TrustTier::UnprivilegedPeer;
+        let peer_rules = |rules: &[&str]| {
+            if peer_guard_active {
+                rules.iter().copied().map(str::to_owned).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        Ok(PolicyPlan {
+            schema: POLICY_PLAN_SCHEMA_V1.to_owned(),
+            host: NormalizedHostPolicy {
+                name: host.name.trim().to_owned(),
+                max_slots: host.max_slots,
+                vcpus_per_slot: host.vcpus_per_slot,
+                memory_mib_per_slot: host.memory_mib_per_slot,
+                total_vcpus: slots * u64::from(host.vcpus_per_slot),
+                total_memory_mib,
+                data_dir: host.data_dir.clone(),
+                cache_port: host.cache_port,
+                trust_tier: host.trust_tier,
+                admission_mode: host.admission_mode,
+            },
+            politeness: self.politeness.clone(),
+            repositories,
+            peer_guard_active,
+            peer_denied_events: peer_rules(PEER_DENIED_EVENTS),
+            peer_denied_workflow_keywords: peer_rules(PEER_DENIED_WORKFLOW_KEYWORDS),
+        })
+    }
+
     /// Validates all invariants before starting the daemon.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.host.name.trim().is_empty() {
@@ -185,6 +292,7 @@ impl GantryConfig {
                 "host.memory_mib_per_slot must be at least 512 MiB".to_owned(),
             ));
         }
+        let _ = checked_total_memory_mib(&self.host)?;
         if self.host.cache_port == 0 {
             return Err(ConfigError::Validation(
                 "host.cache_port must be non-zero".to_owned(),
@@ -220,6 +328,12 @@ impl GantryConfig {
 
         Ok(())
     }
+}
+
+fn checked_total_memory_mib(host: &HostConfig) -> Result<u64, ConfigError> {
+    u64::from(host.max_slots)
+        .checked_mul(host.memory_mib_per_slot)
+        .ok_or_else(|| ConfigError::Validation("total host memory exceeds u64 MiB".to_owned()))
 }
 
 fn validate_repo_slug(slug: &str) -> Result<(), ConfigError> {
