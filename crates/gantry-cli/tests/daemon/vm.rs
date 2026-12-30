@@ -934,12 +934,15 @@ fn assert_known_hosts_state(
     forbidden: Option<&str>,
 ) -> TestResult {
     let text = fs::read_to_string(known_hosts)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let expected_line = format!("linux-vm ssh-ed25519 {expected}");
     assert!(
-        text.contains(expected)
+        lines.len() == 4
+            && lines.contains(&expected_line.as_str())
             && forbidden.is_none_or(|old| !text.contains(old))
-            && text.contains("windows-vm")
-            && text.contains(&fx.revoked_line)
-            && text.contains(&fx.ca_line),
+            && lines.contains(&"windows-vm ssh-ed25519 AAAA-preserve-me")
+            && lines.contains(&fx.revoked_line.as_str())
+            && lines.contains(&fx.ca_line.as_str()),
         "{text}"
     );
     Ok(())
