@@ -156,40 +156,158 @@ SOCKET
     chmod 0644 "/etc/systemd/system/${sock}.d/10-gantry-loopback.conf"
   fi
 done
-ssh_check_dir=$(mktemp -d)
-trap 'rm -rf -- "$ssh_check_dir"' EXIT
-ssh-keygen -q -t ed25519 -N '' -f "$ssh_check_dir/host_ed25519_key"
-sshd_effective=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 \
-  -o "HostKey=$ssh_check_dir/host_ed25519_key")
-rm -rf -- "$ssh_check_dir"
-trap - EXIT
-printf '%s\n' "$sshd_effective" | awk '
-  /^listenaddress / {
-    seen = 1
-    if ($2 != "127.0.0.1:22") {
-      bad = 1
-    }
-  }
-  END { exit (seen && !bad) ? 0 : 1 }
-' || {
-  echo 'Guest sshd_config failed loopback-only ListenAddress verification.' >&2
-  exit 1
+# Iteratively audit sshd_config and included files for Match blocks weakening forwarding policy.
+audit_queue=$(mktemp)
+audit_seen=$(mktemp)
+audit_next=''
+audit_rows=''
+cleanup_audit_files() {
+  rm -f -- "$audit_queue" "$audit_seen" "$audit_next" "$audit_rows"
 }
-for required_line in \
-  'addressfamily inet' \
-  'port 22' \
-  'allowtcpforwarding no' \
-  'allowagentforwarding no' \
-  'allowstreamlocalforwarding no' \
-  'disableforwarding yes' \
-  'x11forwarding no' \
-  'gatewayports no' \
-  'permittunnel no'; do
-  printf '%s\n' "$sshd_effective" | grep -Fxq "$required_line" || {
-    echo "Guest sshd_config missing required directive: $required_line" >&2
+trap cleanup_audit_files EXIT
+printf '0\t/etc/ssh/sshd_config\n' > "$audit_queue"
+while [ -s "$audit_queue" ]; do
+  audit_next=$(mktemp)
+  while IFS="$(printf '\t')" read -r audit_in_match audit_file; do
+    [ -f "$audit_file" ] || continue
+    audit_key="${audit_in_match}:${audit_file}"
+    if grep -Fxq -- "$audit_key" "$audit_seen"; then
+      continue
+    fi
+    printf '%s\n' "$audit_key" >> "$audit_seen"
+    audit_out=$(awk '
+      {
+        line = $0
+        sub(/^[[:space:]]+/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        key = line
+        if (match(key, /[[:space:]=]/)) {
+          val = substr(line, RSTART)
+          key = substr(line, 1, RSTART - 1)
+          sub(/^[[:space:]]*=?[[:space:]]*/, "", val)
+        } else {
+          val = ""
+        }
+        lkey = tolower(key)
+        lval = tolower(val)
+        if (lkey == "match") {
+          in_match = 1
+          next
+        }
+        if (lkey == "include") {
+          print "INCLUDE\t" in_match "\t" val
+          next
+        }
+        if (in_match) {
+          if (lkey ~ /^(allowtcpforwarding|allowagentforwarding|allowstreamlocalforwarding|x11forwarding|gatewayports|permittunnel)$/ && lval != "no") {
+            print "BAD\t" lkey "\t" val
+          }
+          if (lkey == "disableforwarding" && lval != "yes") {
+            print "BAD\t" lkey "\t" val
+          }
+        }
+      }
+    ' in_match="$audit_in_match" "$audit_file")
+    if [ -n "$audit_out" ]; then
+      audit_rows=$(mktemp)
+      printf '%s\n' "$audit_out" > "$audit_rows"
+      while IFS="$(printf '\t')" read -r tag col1 col2; do
+        if [ "$tag" = "BAD" ]; then
+          echo "Guest sshd_config Match block in $audit_file weakens $col1 to $col2." >&2
+          exit 1
+        fi
+        if [ "$tag" = "INCLUDE" ]; then
+          set -f
+          # shellcheck disable=SC2086
+          set -- $col2
+          set +f
+          for pat in "$@"; do
+            case "$pat" in
+              /*) abs_pat="$pat" ;;
+              *) abs_pat="/etc/ssh/$pat" ;;
+            esac
+            for inc_file in $abs_pat; do
+              [ -f "$inc_file" ] || continue
+              printf '%s\t%s\n' "$col1" "$inc_file" >> "$audit_next"
+            done
+          done
+        fi
+      done < "$audit_rows"
+      rm -f -- "$audit_rows"
+    fi
+  done < "$audit_queue"
+  mv -f "$audit_next" "$audit_queue"
+done
+cleanup_audit_files
+trap - EXIT
+ssh_check_dir=$(mktemp -d)
+created_run_sshd=0
+cleanup_ssh_check() {
+  rm -rf -- "$ssh_check_dir"
+  if [ "$created_run_sshd" -eq 1 ]; then
+    rmdir /run/sshd 2>/dev/null || true
+  fi
+}
+trap cleanup_ssh_check EXIT
+if [ ! -d /run/sshd ]; then
+  mkdir -p /run/sshd
+  chmod 0755 /run/sshd
+  created_run_sshd=1
+fi
+ssh-keygen -q -t ed25519 -N '' -f "$ssh_check_dir/host_ed25519_key"
+check_users='root'
+if [ -f /etc/passwd ]; then
+  extra_users=$(awk -F: '
+    $7 != "" && $7 !~ /(\/(nologin|false|sync))$/ && $1 != "root" { print $1 }
+  ' /etc/passwd | sort -u)
+  if [ -n "$extra_users" ]; then
+    check_users=$(printf '%s\n%s\n' "$check_users" "$extra_users" | sort -u)
+  fi
+fi
+for check_user in $check_users; do
+  sshd_effective=$(sshd -T -C "user=${check_user},host=localhost,addr=127.0.0.1" \
+    -o "HostKey=$ssh_check_dir/host_ed25519_key")
+  printf '%s\n' "$sshd_effective" | awk '
+    /^listenaddress / {
+      seen = 1
+      if ($2 != "127.0.0.1:22") {
+        bad = 1
+      }
+    }
+    END { exit (seen && !bad) ? 0 : 1 }
+  ' || {
+    echo "Guest sshd_config failed loopback-only ListenAddress verification for user $check_user." >&2
     exit 1
   }
+  printf '%s\n' "$sshd_effective" | awk '
+    /^port / {
+      seen = 1
+      if ($2 != "22") {
+        bad = 1
+      }
+    }
+    END { exit (seen && !bad) ? 0 : 1 }
+  ' || {
+    echo "Guest sshd_config failed Port 22 verification for user $check_user." >&2
+    exit 1
+  }
+  for required_line in \
+    'addressfamily inet' \
+    'allowtcpforwarding no' \
+    'allowagentforwarding no' \
+    'allowstreamlocalforwarding no' \
+    'disableforwarding yes' \
+    'x11forwarding no' \
+    'gatewayports no' \
+    'permittunnel no'; do
+    printf '%s\n' "$sshd_effective" | grep -Fxq "$required_line" || {
+      echo "Guest sshd_config missing required directive for user $check_user: $required_line" >&2
+      exit 1
+    }
+  done
 done
+cleanup_ssh_check
+trap - EXIT
 # Keep dracut from waiting for the boot partitions omitted from rootfs.raw.
 if [ -d /etc/dracut.conf.d ]; then
   printf 'hostonly="no"\nhostonly_cmdline="no"\n' > /etc/dracut.conf.d/zz-gantry.conf

@@ -18,10 +18,12 @@ key through the user's loaded HKEY_USERS hive. The helper can read
 the token and must wait for the service before the handshake.
 The installer leaves the token file empty for the first boot.
 If Windows OpenSSH Server is installed ($env:ProgramData\ssh\sshd_config),
-the installer also prepends a managed hardening block restricting sshd
-to IPv4 loopback (127.0.0.1:22) with all forwarding disabled and
-comments out any other active ListenAddress lines before validating
-with sshd.exe -t.
+the installer also prepends a managed hardening block using the 7
+inbox-supported directives restricting sshd to IPv4 loopback
+(127.0.0.1:22) with forwarding disabled, preserves file encoding and
+ACLs, comments out other active ListenAddress/Port lines, audits Match
+blocks across Include directives, and validates effective policy with
+sshd.exe -T (restoring the original bytes on failure).
 If installation fails, discard the clone and retry on a fresh one.
 #>
 [CmdletBinding()]
@@ -101,9 +103,38 @@ $sshdConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
 if (Test-Path -LiteralPath $sshdConfig) {
     $beginMarker = '# BEGIN GANTRY SSH HARDENING'
     $endMarker = '# END GANTRY SSH HARDENING'
-    $rawLines = Get-Content -LiteralPath $sshdConfig
+    $originalBytes = [System.IO.File]::ReadAllBytes($sshdConfig)
+    $reader = [System.IO.StreamReader]::new($sshdConfig, [System.Text.UTF8Encoding]::new($false, $true), $true)
+    $rawLines = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        while ($null -ne ($entry = $reader.ReadLine())) {
+            $rawLines.Add($entry)
+        }
+        $writeEncoding = $reader.CurrentEncoding
+    } finally {
+        $reader.Dispose()
+    }
+
+    $beginCount = 0
+    $endCount = 0
+    $firstBegin = -1
+    $firstEnd = -1
+    for ($i = 0; $i -lt $rawLines.Count; $i++) {
+        if ($rawLines[$i] -eq $beginMarker) {
+            $beginCount++
+            if ($firstBegin -lt 0) { $firstBegin = $i }
+        } elseif ($rawLines[$i] -eq $endMarker) {
+            $endCount++
+            if ($firstEnd -lt 0) { $firstEnd = $i }
+        }
+    }
+    if (-not (($beginCount -eq 0 -and $endCount -eq 0) -or ($beginCount -eq 1 -and $endCount -eq 1 -and $firstBegin -lt $firstEnd))) {
+        throw 'Malformed gantry SSH hardening markers in sshd_config.'
+    }
+
     $filtered = New-Object 'System.Collections.Generic.List[string]'
     $inManaged = $false
+    $skipOneBlank = $false
     foreach ($line in $rawLines) {
         if ($line -eq $beginMarker) {
             $inManaged = $true
@@ -111,15 +142,21 @@ if (Test-Path -LiteralPath $sshdConfig) {
         }
         if ($line -eq $endMarker) {
             $inManaged = $false
+            $skipOneBlank = $true
             continue
         }
         if ($inManaged) { continue }
-        if ($line -match '^\s*ListenAddress\b') {
+        if ($skipOneBlank) {
+            $skipOneBlank = $false
+            if ($line -eq '') { continue }
+        }
+        if ($line -match '^\s*(ListenAddress|Port)([\s=]|$)') {
             $filtered.Add("# (disabled by gantry) $line")
         } else {
             $filtered.Add($line)
         }
     }
+
     $hardeningBlock = @(
         $beginMarker,
         'AddressFamily inet',
@@ -127,26 +164,129 @@ if (Test-Path -LiteralPath $sshdConfig) {
         'Port 22',
         'AllowTcpForwarding no',
         'AllowAgentForwarding no',
-        'AllowStreamLocalForwarding no',
         'DisableForwarding yes',
-        'X11Forwarding no',
         'GatewayPorts no',
-        'PermitTunnel no',
-        $endMarker,
-        ''
+        $endMarker
     )
-    $updated = @($hardeningBlock + $filtered)
-    Set-Content -LiteralPath $sshdConfig -Value $updated -Encoding ascii
-    $sshdCandidates = @(
-        (Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'),
-        (Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe')
-    )
-    $sshdExe = $sshdCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if ($sshdExe) {
-        & $sshdExe -t -f $sshdConfig
-        if ($LASTEXITCODE -ne 0) {
-            throw "Windows OpenSSH configuration validation failed (exit $LASTEXITCODE)."
+    if ($filtered.Count -gt 0 -and $filtered[0] -ne '') {
+        $hardeningBlock += ''
+    }
+    $updated = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($item in $hardeningBlock) { $updated.Add($item) }
+    foreach ($item in $filtered) { $updated.Add($item) }
+
+    $sshRoot = Split-Path -Parent $sshdConfig
+    $visitedMatch = @{}
+    function Test-SshdMatchPolicy {
+        param([string] $Path, [bool] $InMatch)
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+        $visitKey = "${InMatch}:$Path"
+        if ($visitedMatch.ContainsKey($visitKey)) { return }
+        $visitedMatch[$visitKey] = $true
+        $localInMatch = $InMatch
+        $incReader = [System.IO.StreamReader]::new($Path, [System.Text.UTF8Encoding]::new($false, $true), $true)
+        try {
+            while ($null -ne ($cfgLine = $incReader.ReadLine())) {
+                $trimmed = $cfgLine.TrimStart()
+                if ($trimmed -eq '' -or $trimmed.StartsWith('#')) { continue }
+                if ($trimmed -match '^([^\s=]+)[\s=]+(.*)$') {
+                    $key = $matches[1].ToLowerInvariant()
+                    $val = $matches[2].Trim()
+                    $lval = $val.ToLowerInvariant()
+                } else {
+                    $key = $trimmed.ToLowerInvariant()
+                    $val = ''
+                    $lval = ''
+                }
+                if ($key -eq 'match') {
+                    $localInMatch = $true
+                    continue
+                }
+                if ($key -eq 'include') {
+                    foreach ($pat in ($val -split '\s+' | Where-Object { $_ -ne '' })) {
+                        $absPat = if ([System.IO.Path]::IsPathRooted($pat)) { $pat } else { Join-Path $sshRoot $pat }
+                        Get-Item -Path $absPat -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } | ForEach-Object {
+                            Test-SshdMatchPolicy -Path $_.FullName -InMatch $localInMatch
+                        }
+                    }
+                    continue
+                }
+                if ($localInMatch) {
+                    if ($key -in @('allowtcpforwarding', 'allowagentforwarding', 'gatewayports') -and $lval -ne 'no') {
+                        throw "sshd_config Match block in $Path weakens $key to $val."
+                    }
+                    if ($key -eq 'disableforwarding' -and $lval -ne 'yes') {
+                        throw "sshd_config Match block in $Path weakens $key to $val."
+                    }
+                }
+            }
+        } finally {
+            $incReader.Dispose()
         }
+    }
+
+    try {
+        [System.IO.File]::WriteAllLines($sshdConfig, $updated.ToArray(), $writeEncoding)
+        Test-SshdMatchPolicy -Path $sshdConfig -InMatch $false
+
+        $sshdCandidates = @(
+            (Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'),
+            (Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe')
+        )
+        $sshdExe = $sshdCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if ($sshdExe) {
+            $existingHostKeys = Get-ChildItem -Path $sshRoot -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue
+            $tmpKeyDir = $null
+            $hostKeyArgs = @()
+            try {
+                if (-not $existingHostKeys) {
+                    $keygenExe = Join-Path (Split-Path -Parent $sshdExe) 'ssh-keygen.exe'
+                    if (-not (Test-Path -LiteralPath $keygenExe)) {
+                        throw "Cannot locate ssh-keygen.exe next to $sshdExe."
+                    }
+                    $tmpKeyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gantry-sshd-check-" + [guid]::NewGuid().ToString('N'))
+                    New-Item -ItemType Directory -Path $tmpKeyDir | Out-Null
+                    $tmpKey = Join-Path $tmpKeyDir 'host_ed25519_key'
+                    & $keygenExe -q -t ed25519 -N '""' -f $tmpKey
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Failed to generate temporary SSH host key for validation."
+                    }
+                    $hostKeyArgs = @('-o', "HostKey=$tmpKey")
+                }
+                foreach ($checkUser in @('Administrator', $desktop.Name)) {
+                    $effective = & $sshdExe -T -f $sshdConfig -C "user=$checkUser,host=localhost,addr=127.0.0.1" @hostKeyArgs
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Windows OpenSSH configuration validation failed for $checkUser (exit $LASTEXITCODE)."
+                    }
+                    $listenLines = @($effective | Where-Object { $_ -like 'listenaddress *' })
+                    if ($listenLines.Count -eq 0 -or ($listenLines | Where-Object { $_ -ne 'listenaddress 127.0.0.1:22' })) {
+                        throw "Windows sshd_config failed loopback-only ListenAddress verification for $checkUser."
+                    }
+                    $portLines = @($effective | Where-Object { $_ -like 'port *' })
+                    if ($portLines.Count -eq 0 -or ($portLines | Where-Object { $_ -ne 'port 22' })) {
+                        throw "Windows sshd_config failed Port 22 verification for $checkUser."
+                    }
+                    foreach ($requiredLine in @(
+                        'addressfamily inet',
+                        'allowtcpforwarding no',
+                        'allowagentforwarding no',
+                        'disableforwarding yes',
+                        'gatewayports no'
+                    )) {
+                        if ($effective -notcontains $requiredLine) {
+                            throw "Windows sshd_config missing required directive for ${checkUser}: $requiredLine"
+                        }
+                    }
+                }
+            } finally {
+                if ($tmpKeyDir -and (Test-Path -LiteralPath $tmpKeyDir)) {
+                    Remove-Item -LiteralPath $tmpKeyDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } catch {
+        [System.IO.File]::WriteAllBytes($sshdConfig, $originalBytes)
+        throw
     }
 }
 

@@ -737,3 +737,274 @@ async fn vm_selection_ignores_superseded_destroying_and_respects_cede_pause() ->
     assert_eq!(out2["vms"][0]["lease_id"], "l_paused");
     Ok(())
 }
+
+struct SshdGuard(std::process::Child);
+
+impl Drop for SshdGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn find_sshd() -> Option<std::path::PathBuf> {
+    ["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|cand| cand.is_file())
+}
+
+async fn start_real_sshd(
+    sshd_bin: &std::path::Path,
+    dir: &std::path::Path,
+    host_key: &std::path::Path,
+    authorized_keys: &std::path::Path,
+    port: u16,
+) -> TestResult<SshdGuard> {
+    let cfg = dir.join(format!("sshd-{port}.conf"));
+    fs::write(
+        &cfg,
+        format!(
+            "AddressFamily inet\n\
+             ListenAddress 127.0.0.1\n\
+             Port {port}\n\
+             HostKey {}\n\
+             PidFile none\n\
+             AuthorizedKeysFile {}\n\
+             StrictModes no\n\
+             UsePAM no\n\
+             PasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\n\
+             PubkeyAuthentication yes\n\
+             AllowTcpForwarding no\n\
+             AllowAgentForwarding no\n\
+             AllowStreamLocalForwarding no\n\
+             DisableForwarding yes\n\
+             X11Forwarding no\n\
+             GatewayPorts no\n\
+             PermitTunnel no\n",
+            host_key.display(),
+            authorized_keys.display()
+        ),
+    )?;
+    let err_log = dir.join(format!("sshd-{port}.err"));
+    let err_file = fs::File::create(&err_log)?;
+    let child = std::process::Command::new(sshd_bin)
+        .args(["-D", "-e", "-f"])
+        .arg(&cfg)
+        .stderr(Stdio::from(err_file))
+        .spawn()?;
+    let mut guard = SshdGuard(child);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return Ok(guard);
+        }
+        if let Some(status) = guard.0.try_wait()? {
+            let stderr = fs::read_to_string(&err_log).unwrap_or_default();
+            return Err(format!("sshd on port {port} exited with {status}: {stderr}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let stderr = fs::read_to_string(&err_log).unwrap_or_default();
+    Err(format!("sshd on port {port} did not become ready: {stderr}").into())
+}
+
+fn free_loopback_port() -> TestResult<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn keygen_ed25519(path: &std::path::Path) -> TestResult {
+    let status = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(path)
+        .status()?;
+    assert!(status.success(), "ssh-keygen failed for {}", path.display());
+    Ok(())
+}
+
+async fn ssh_exec(
+    cfg: &std::path::Path,
+    port: u16,
+    command: &str,
+) -> TestResult<std::process::Output> {
+    let fut = tokio::process::Command::new("ssh")
+        .args(["-F"])
+        .arg(cfg)
+        .args([
+            "-p",
+            &port.to_string(),
+            "-o",
+            "BatchMode=yes",
+            "linux-vm",
+            command,
+        ])
+        .stdin(Stdio::null())
+        .env_remove("GANTRY_STATE_DIR")
+        .env_remove("GANTRY_SOCKET")
+        .kill_on_drop(true)
+        .output();
+    Ok(timeout(Duration::from_secs(15), fut).await??)
+}
+
+struct SshTestFixtures {
+    client_key: std::path::PathBuf,
+    k1: std::path::PathBuf,
+    k2: std::path::PathBuf,
+    k_rogue: std::path::PathBuf,
+    auth_keys: std::path::PathBuf,
+    k1_body: String,
+    k2_body: String,
+}
+
+fn prepare_ssh_test_fixtures(dir: &std::path::Path) -> TestResult<SshTestFixtures> {
+    let (client_key, k1, k2, k_rogue) = (
+        dir.join("client_ed25519"),
+        dir.join("host_k1"),
+        dir.join("host_k2"),
+        dir.join("host_rogue"),
+    );
+    for key in [&client_key, &k1, &k2, &k_rogue] {
+        keygen_ed25519(key)?;
+    }
+    let auth_keys = dir.join("authorized_keys");
+    fs::copy(client_key.with_extension("pub"), &auth_keys)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600))?;
+    }
+    let k1_body = fs::read_to_string(k1.with_extension("pub"))?
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing k1 pubkey")?
+        .to_owned();
+    let k2_body = fs::read_to_string(k2.with_extension("pub"))?
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing k2 pubkey")?
+        .to_owned();
+    Ok(SshTestFixtures {
+        client_key,
+        k1,
+        k2,
+        k_rogue,
+        auth_keys,
+        k1_body,
+        k2_body,
+    })
+}
+
+#[tokio::test]
+async fn vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases() -> TestResult {
+    let Some(sshd_bin) = find_sshd() else {
+        return Ok(());
+    };
+    let has_ssh = std::process::Command::new("ssh")
+        .arg("-V")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let has_keygen = std::process::Command::new("ssh-keygen")
+        .arg("-?")
+        .output()
+        .is_ok();
+    if !has_ssh || !has_keygen || !std::path::Path::new("/run/sshd").is_dir() {
+        return Ok(());
+    }
+
+    let host = Host::start().await?;
+    install_templates(&host)?;
+    let dir = host.path("ssh-e2e");
+    fs::create_dir_all(&dir)?;
+
+    let bad_kh = host
+        .run("vm proxy linux --known-hosts ~other/hosts")
+        .await?
+        .exits(2);
+    assert!(
+        bad_kh.stderr.contains("invalid path for --known-hosts"),
+        "{bad_kh:?}"
+    );
+    assert_eq!(
+        host.run("vm list --json").await?.exits(0).json::<Value>()?["vms"][0]["state"],
+        "off"
+    );
+
+    let fx = prepare_ssh_test_fixtures(&dir)?;
+    let user = String::from_utf8(std::process::Command::new("id").arg("-un").output()?.stdout)?
+        .trim()
+        .to_owned();
+    let known_hosts = dir.join("known_hosts");
+    fs::write(&known_hosts, "windows-vm ssh-ed25519 AAAA-preserve-me\n")?;
+    let mut generate = gantry(dir.as_path());
+    generate
+        .args([
+            "vm",
+            "ssh-config",
+            "linux",
+            "--user",
+            &user,
+            "--identity-file",
+        ])
+        .arg(&fx.client_key)
+        .arg("--known-hosts")
+        .arg(&known_hosts)
+        .args(["--proxy-bin", env!("CARGO_BIN_EXE_gantry"), "--state-dir"])
+        .arg(host.path("state"));
+    let cfg_path = dir.join("ssh_config");
+    fs::write(&cfg_path, finish(&mut generate, "").await?.exits(0).stdout)?;
+
+    let p1 = free_loopback_port()?;
+    let sshd1 = start_real_sshd(&sshd_bin, &dir, &fx.k1, &fx.auth_keys, p1).await?;
+    let first_out = ssh_exec(&cfg_path, p1, "echo lease1-a").await?;
+    assert!(
+        first_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first_out.stderr)
+    );
+    assert_eq!(String::from_utf8(first_out.stdout)?.trim(), "lease1-a");
+    let kh1 = fs::read_to_string(&known_hosts)?;
+    assert!(
+        kh1.contains(&fx.k1_body) && kh1.contains("windows-vm"),
+        "{kh1}"
+    );
+    let repeat_out = ssh_exec(&cfg_path, p1, "echo lease1-b").await?;
+    assert!(repeat_out.status.success());
+    assert_eq!(String::from_utf8(repeat_out.stdout)?.trim(), "lease1-b");
+
+    drop(sshd1);
+    let rogue = start_real_sshd(&sshd_bin, &dir, &fx.k_rogue, &fx.auth_keys, p1).await?;
+    let tampered = ssh_exec(&cfg_path, p1, "echo tamper").await?;
+    let tampered_err = String::from_utf8_lossy(&tampered.stderr);
+    assert!(!tampered.status.success(), "expected host key mismatch");
+    assert!(
+        tampered_err.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+            || tampered_err.contains("Host key verification failed"),
+        "{tampered_err}"
+    );
+    drop(rogue);
+
+    host.run("vm stop linux").await?.exits(0);
+    let p2 = free_loopback_port()?;
+    let _sshd2 = start_real_sshd(&sshd_bin, &dir, &fx.k2, &fx.auth_keys, p2).await?;
+    let next_out = ssh_exec(&cfg_path, p2, "echo lease2-ok").await?;
+    assert!(
+        next_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&next_out.stderr)
+    );
+    assert_eq!(String::from_utf8(next_out.stdout)?.trim(), "lease2-ok");
+    let kh2 = fs::read_to_string(&known_hosts)?;
+    assert!(
+        kh2.contains(&fx.k2_body) && !kh2.contains(&fx.k1_body) && kh2.contains("windows-vm"),
+        "{kh2}"
+    );
+
+    host.run("vm stop linux").await?.exits(0);
+    host.run("daemon stop").await?.exits(0);
+    host.stopped().await
+}

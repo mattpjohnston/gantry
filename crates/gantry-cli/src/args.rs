@@ -148,6 +148,9 @@ pub(crate) struct VmProxyArgs {
     /// Maximum seconds to wait for an SSH banner.
     #[arg(long, default_value = "240")]
     pub(crate) ssh_timeout_secs: NonZeroU64,
+    /// Dedicated `known_hosts` file whose entry for this VM is cleared whenever the lease changes.
+    #[arg(long)]
+    pub(crate) known_hosts: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) target: DaemonTarget,
 }
