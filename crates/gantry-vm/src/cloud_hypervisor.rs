@@ -318,7 +318,7 @@ pub async fn clone_rootfs_cow(
 /// Sends an HTTP/1.1 `PUT` over a Unix socket without waiting for server EOF (safe against
 /// persistent `Connection: keep-alive` servers such as Cloud Hypervisor's `micro_http`).
 pub async fn unix_http_put(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
-    unix_http_put_with_timeout(socket, path, body, HTTP_CONTROL_TIMEOUT).await
+    unix_http_put_with_timeout(socket, path, body, HTTP_CONTROL_TIMEOUT, false).await
 }
 
 async fn unix_http_put_with_timeout(
@@ -326,17 +326,23 @@ async fn unix_http_put_with_timeout(
     path: &str,
     body: &[u8],
     timeout: Duration,
+    lease_capped: bool,
 ) -> Result<(), VmError> {
+    let make_err = |msg: String| {
+        if lease_capped {
+            VmError::BootTimedOut(msg)
+        } else {
+            VmError::ControlProtocol(msg)
+        }
+    };
     if timeout.is_zero() {
-        return Err(VmError::ControlProtocol(format!(
+        return Err(make_err(format!(
             "PUT {path} skipped: boot timeout exceeded"
         )));
     }
     tokio::time::timeout(timeout, unix_http_put_inner(socket, path, body))
         .await
-        .map_err(|_| {
-            VmError::ControlProtocol(format!("PUT {path} timed out after {}s", timeout.as_secs()))
-        })?
+        .map_err(|_| make_err(format!("PUT {path} timed out after {}s", timeout.as_secs())))?
 }
 
 async fn unix_http_put_inner(socket: &Path, path: &str, body: &[u8]) -> Result<(), VmError> {
@@ -633,20 +639,21 @@ impl VmBackend for CloudHypervisorBackend {
             record_cede_job(handle, &vmm, lease_deadline).await?;
 
             ensure_boot_deadline(lease_deadline, "waiting for cloud-hypervisor socket")?;
-            let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
-            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await?;
-            let http_deadline = match (
-                tokio::time::Instant::now().checked_add(VM_BOOT_TIMEOUT),
+            wait_for_unix_socket_or_exit(
+                &handle.control_socket_path,
+                &vmm,
+                socket_wait_timeout(spec.admission),
                 lease_deadline,
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            )
+            .await?;
+            let (http_deadline, http_lease_capped) =
+                earlier_deadline(VM_BOOT_TIMEOUT, lease_deadline);
             unix_http_put_with_timeout(
                 &handle.control_socket_path,
                 "/api/v1/vm.create",
                 &config_bytes,
                 capped_timeout(VM_BOOT_TIMEOUT, http_deadline),
+                http_lease_capped,
             )
             .await?;
             unix_http_put_with_timeout(
@@ -654,15 +661,14 @@ impl VmBackend for CloudHypervisorBackend {
                 "/api/v1/vm.boot",
                 b"",
                 capped_timeout(VM_BOOT_TIMEOUT, http_deadline),
+                http_lease_capped,
             )
             .await
         }
         .await;
         match booted {
             Ok(()) => Ok(()),
-            Err(err) => {
-                Err(abort_boot(handle, held, &started, lease_deadline, spec.admission, err).await)
-            }
+            Err(err) => Err(abort_boot(handle, held, &started, err).await),
         }
     }
 
@@ -728,10 +734,24 @@ pub(crate) async fn run_to_completion<T: Send + 'static>(
         .map_err(|err| VmError::ControlProtocol(format!("background task: {err}")))?
 }
 
-pub(crate) fn capped_timeout(
+/// Returns the earlier of `now + default` and `lease_deadline`, along with whether
+/// `lease_deadline` is the binding limit.
+fn earlier_deadline(
     default: Duration,
-    deadline: Option<tokio::time::Instant>,
-) -> Duration {
+    lease_deadline: Option<tokio::time::Instant>,
+) -> (Option<tokio::time::Instant>, bool) {
+    match (
+        tokio::time::Instant::now().checked_add(default),
+        lease_deadline,
+    ) {
+        (Some(op), Some(lease)) if lease <= op => (Some(lease), true),
+        (Some(op), _) => (Some(op), false),
+        (None, Some(lease)) => (Some(lease), true),
+        (None, None) => (None, false),
+    }
+}
+
+fn capped_timeout(default: Duration, deadline: Option<tokio::time::Instant>) -> Duration {
     match deadline {
         Some(end) => default.min(end.saturating_duration_since(tokio::time::Instant::now())),
         None => default,
@@ -762,18 +782,27 @@ pub(crate) fn ensure_boot_deadline(
 pub(crate) async fn wait_for_unix_socket_or_exit(
     path: &Path,
     owned: &OwnedChild,
-    timeout: Duration,
+    default_timeout: Duration,
+    lease_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), VmError> {
-    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    let now = tokio::time::Instant::now();
+    let (deadline, lease_capped) = earlier_deadline(default_timeout, lease_deadline);
+    let wait_secs = deadline
+        .map_or(default_timeout, |end| end.saturating_duration_since(now))
+        .as_secs();
     let timed_out = || {
-        VmError::ControlProtocol(format!(
-            "timed out after {}s waiting for control socket {}",
-            timeout.as_secs(),
+        let message = format!(
+            "timed out after {wait_secs}s waiting for control socket {}",
             path.display()
-        ))
+        );
+        if lease_capped {
+            VmError::BootTimedOut(message)
+        } else {
+            VmError::ControlProtocol(message)
+        }
     };
     loop {
-        if timeout.is_zero() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
             return Err(timed_out());
         }
         if path.exists() && UnixStream::connect(path).await.is_ok() {
@@ -971,8 +1000,6 @@ const CEDE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `cede run` has to print a receipt ID during boot. It prints one before it queues or
 /// starts the job.
 const CEDE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Exit code of `cede run` when it refuses a job for lack of capacity.
-const CEDE_DEFERRED: i32 = 75;
 /// How long teardown waits for a receipt ID that boot did not get.
 const CEDE_RECEIPT_GRACE: Duration = Duration::from_secs(2);
 /// How long a cancelled job has to stop. Cede itself sends `SIGKILL` after 2 seconds.
@@ -1306,9 +1333,14 @@ pub(crate) async fn record_cede_job(
     let Some(client) = &vmm.cede else {
         return Ok(());
     };
-    let receipt_timeout = capped_timeout(CEDE_RECEIPT_TIMEOUT, lease_deadline);
+    let (receipt_deadline, lease_capped) = earlier_deadline(CEDE_RECEIPT_TIMEOUT, lease_deadline);
+    let receipt_timeout = capped_timeout(CEDE_RECEIPT_TIMEOUT, receipt_deadline);
     handle.cede_job_id = client.job_id_within(receipt_timeout).await;
     if handle.cede_job_id.is_none() {
+        // Capture lease expiry before exit polling and stderr draining so diagnostic waits cannot
+        // turn an infrastructure failure into a timeout.
+        let lease_expired =
+            lease_capped && receipt_deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
         let exit_wait = capped_timeout(Duration::from_millis(250), lease_deadline);
         let exited = vmm.exited_within(exit_wait).await?;
         let detail = client.stderr_detail().await;
@@ -1318,6 +1350,9 @@ pub(crate) async fn record_cede_job(
                 code: status.code().unwrap_or(-1),
                 stderr: format!("exited without a receipt ID{detail}"),
             },
+            None if lease_expired => VmError::BootTimedOut(format!(
+                "cede run printed no receipt ID before boot deadline{detail}"
+            )),
             None => VmError::ControlProtocol(format!("cede run printed no receipt ID{detail}")),
         });
     }
@@ -2516,23 +2551,9 @@ pub(crate) async fn abort_boot(
     handle: &mut VmHandle,
     held: Option<RuntimeDirLock>,
     started: &[(&OwnedChildren, Arc<OwnedChild>)],
-    lease_deadline: Option<tokio::time::Instant>,
-    admission: AdmissionWrapper,
     err: VmError,
 ) -> VmError {
-    // Classify deadline expiry at the moment boot failed, before cleanup runs, so slow Cede/VMM
-    // teardown cannot turn an earlier boot error into a timeout.
-    let is_cede_deferred = matches!(admission, AdmissionWrapper::Cede { .. })
-        && matches!(
-            err,
-            VmError::CommandFailed {
-                code: CEDE_DEFERRED,
-                ..
-            }
-        );
-    let timed_out = !is_cede_deferred
-        && (matches!(err, VmError::BootTimedOut(_))
-            || lease_deadline.is_some_and(|end| tokio::time::Instant::now() >= end));
+    let timed_out = matches!(err, VmError::BootTimedOut(_));
     let err = abort_boot_cleanup(handle, held, started, err).await;
     if timed_out {
         match err {

@@ -14,8 +14,8 @@ use crate::backend::{
 };
 use crate::cloud_hypervisor::{
     CedeCli, LaunchCommand, OwnedChildren, RuntimeDirLock, STOP_GRACE, VmmToStop, abort_boot,
-    build_vmm_launch_argv, capped_timeout, ensure_boot_deadline, launch_vmm, record_cede_job,
-    remove_path, run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
+    build_vmm_launch_argv, ensure_boot_deadline, launch_vmm, record_cede_job, remove_path,
+    run_to_completion, socket_wait_timeout, stop_recorded_pid, stop_unowned_vmm,
     wait_for_unix_socket_or_exit,
 };
 use crate::probe::{HostReadiness, probe_host_readiness};
@@ -548,8 +548,13 @@ impl VmBackend for QemuDesktopBackend {
                 (handle.aux_pid, handle.aux_pid_start_ticks) = (swtpm.pid, swtpm.start_ticks);
                 // This also ends the reservation: the VMM gets its own.
                 lock.write_marker(handle)?;
-                let timeout = capped_timeout(Duration::from_secs(5), lease_deadline);
-                wait_for_unix_socket_or_exit(&socket, &swtpm, timeout).await?;
+                wait_for_unix_socket_or_exit(
+                    &socket,
+                    &swtpm,
+                    Duration::from_secs(5),
+                    lease_deadline,
+                )
+                .await?;
             }
 
             let (program, launch_args) =
@@ -571,15 +576,18 @@ impl VmBackend for QemuDesktopBackend {
             record_cede_job(handle, &vmm, lease_deadline).await?;
 
             ensure_boot_deadline(lease_deadline, "waiting for qemu qmp socket")?;
-            let timeout = capped_timeout(socket_wait_timeout(spec.admission), lease_deadline);
-            wait_for_unix_socket_or_exit(&handle.control_socket_path, &vmm, timeout).await
+            wait_for_unix_socket_or_exit(
+                &handle.control_socket_path,
+                &vmm,
+                socket_wait_timeout(spec.admission),
+                lease_deadline,
+            )
+            .await
         }
         .await;
         match booted {
             Ok(()) => Ok(()),
-            Err(err) => {
-                Err(abort_boot(handle, held, &started, lease_deadline, spec.admission, err).await)
-            }
+            Err(err) => Err(abort_boot(handle, held, &started, err).await),
         }
     }
 

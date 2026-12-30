@@ -753,6 +753,32 @@ async fn failed_boot_whose_cleanup_crosses_boot_timeout_keeps_control_error() ->
 }
 
 #[tokio::test]
+async fn receipt_timeout_whose_stderr_drain_crosses_boot_timeout_keeps_control_error() -> TestResult
+{
+    let mut host = FakeHost::new(Driver::CloudHypervisor, json!({"receipt": false}))?;
+    fs::write(host.path("hold-receipt"), b"")?;
+    host.spec.boot_timeout = Some(Duration::from_millis(10_500));
+    let mut handle = host.backend.prepare(&host.spec).await?;
+    let started = Instant::now();
+    let err = host
+        .backend
+        .boot(&mut handle, &host.spec)
+        .await
+        .err()
+        .ok_or("booted")?;
+    assert!(
+        started.elapsed() >= Duration::from_millis(10_500),
+        "expected stderr drain and cleanup to cross boot_timeout, elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(err, VmError::ControlProtocol(ref msg) if msg.contains("cede run printed no receipt ID")),
+        "unexpected error: {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_boot_keeps_the_id_of_a_job_that_may_still_run() -> TestResult {
     let host = FakeHost::new(
         Driver::CloudHypervisor,
