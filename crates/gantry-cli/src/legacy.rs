@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
-use gantry_daemon::DaemonError;
+use gantry_daemon::{DaemonConfig, DaemonError, verify_template};
 use gantry_policy::{
     GantryConfig, PolitenessConfig, TrustTier, evaluate_capacity, sample_linux_pressure,
 };
@@ -19,7 +19,7 @@ use gantry_vm::{
 };
 use serde::Serialize;
 
-use crate::args::CliGuestOs;
+use crate::args::{CliGuestOs, default_state_dir};
 use crate::format::{print, print_json};
 use crate::request::usage;
 
@@ -74,6 +74,31 @@ pub(crate) enum HostCommand {
     ProbeScaleset {
         /// Target repository (`owner/repo`) or full GitHub URL.
         target: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify content-addressed VM templates against their `manifest.json` digests.
+    Template {
+        #[command(subcommand)]
+        action: TemplateAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TemplateAction {
+    /// Rehash every manifest-listed file in a template against its `manifest.json` SHA-256 digests.
+    Verify {
+        /// Template name inside `--templates-dir` (for example `linux-vm` or `windows-vm`).
+        name: String,
+        /// Directory holding named VM templates. Defaults to `templates` in `--state-dir` /
+        /// `GANTRY_STATE_DIR`, or else to `/var/tmp/gantry/templates`.
+        #[arg(long)]
+        templates_dir: Option<PathBuf>,
+        /// State directory whose `templates` subdirectory is used when `--templates-dir` is
+        /// omitted. Defaults to `GANTRY_STATE_DIR`, or else to `/var/tmp/gantry`.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -202,6 +227,19 @@ pub(crate) async fn run(command: HostCommand) -> Result<(), DaemonError> {
         } => run_firewall_preview(vm_id, tap, guest_ip, host_ip, cache_port, offline),
         HostCommand::Lease { state_dir, action } => run_lease(&state_dir, action),
         HostCommand::ProbeScaleset { target, json } => run_probe_scaleset(&target, json).await,
+        HostCommand::Template {
+            action:
+                TemplateAction::Verify {
+                    name,
+                    templates_dir,
+                    state_dir,
+                    json,
+                },
+        } => {
+            let templates_dir = templates_dir
+                .unwrap_or_else(|| DaemonConfig::new(default_state_dir(state_dir)).templates_dir);
+            run_template_verify(name, templates_dir, json).await
+        }
     };
     result.map_err(classify)
 }
@@ -311,6 +349,59 @@ fn run_doctor(data_dir: &Path, json: bool) -> Result<()> {
         _ => {}
     }
 
+    Ok(print(&text)?)
+}
+
+async fn run_template_verify(name: String, templates_dir: PathBuf, json: bool) -> Result<()> {
+    let report = tokio::task::spawn_blocking(move || verify_template(&templates_dir, &name))
+        .await
+        .map_err(|err| {
+            DaemonError::new(
+                GantryExitCode::InfraFailed,
+                format!("template verify task failed: {err}"),
+            )
+        })??;
+    if !report.ok {
+        let mismatches: Vec<String> = report
+            .files
+            .iter()
+            .filter(|file| !file.ok)
+            .map(|file| {
+                format!(
+                    "{} (expected {}, got {})",
+                    file.path, file.expected_sha256, file.actual_sha256
+                )
+            })
+            .collect();
+        return Err(DaemonError::new(
+            GantryExitCode::PolicyDenied,
+            format!(
+                "template `{}` failed SHA-256 verification: {}",
+                report.name,
+                mismatches.join("; ")
+            ),
+        )
+        .into());
+    }
+    if json {
+        return Ok(print_json(&report)?);
+    }
+    let mut text = String::new();
+    writeln!(
+        text,
+        "Verified template {} ({:?}, {} file(s), {} B)",
+        report.name,
+        report.os,
+        report.files.len(),
+        report.total_bytes
+    )?;
+    for file in &report.files {
+        writeln!(
+            text,
+            "  [OK  ] {}  sha256:{}  ({} B)",
+            file.path, file.actual_sha256, file.bytes
+        )?;
+    }
     Ok(print(&text)?)
 }
 

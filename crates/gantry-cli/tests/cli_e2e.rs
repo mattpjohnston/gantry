@@ -475,7 +475,12 @@ fn a_closed_stdout_is_an_error_and_not_a_panic() -> TestResult {
 
 #[test]
 fn help_and_version_exit_0() -> TestResult {
-    for args in [&["--help"][..], &["--version"], &["exec", "--help"]] {
+    for args in [
+        &["--help"][..],
+        &["--version"],
+        &["exec", "--help"],
+        &["template", "verify", "--help"],
+    ] {
         let out = Command::new(gantry_bin()).args(args).output()?;
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         assert!(out.stderr.is_empty() && !out.stdout.is_empty(), "{args:?}");
@@ -649,5 +654,282 @@ fn doctor_reports_corrupt_or_unreadable_lease_ledger() -> TestResult {
             result?;
         }
     }
+    Ok(())
+}
+
+const TEST_ROOTFS_SHA: &str = "b84f226b8b9f41131d31db0ad153a2f6787fc386b466b70e3c5414a3d8781405";
+const TEST_ROOTFS_TAMPERED_SHA: &str =
+    "782e631c06ccfaf24c5393b5ead20ace3132730f7c1622b05859e9ab516bdc31";
+const TEST_VMLINUZ_SHA: &str = "42f083196bf0997a4f9c37295e311eb5012aa59e383c15b8ba466070af14cd8f";
+const TEST_INITRD_SHA: &str = "624440d5da7863dae160ded89728f18f353557a2e0f73ab137b7bd9272fde195";
+
+fn write_test_template(
+    templates_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    let tpl = templates_dir.join("linux-vm");
+    std::fs::create_dir_all(&tpl)?;
+    for name in ["rootfs.raw", "vmlinuz", "initrd.img"] {
+        std::fs::write(tpl.join(name), name)?;
+    }
+    let manifest = serde_json::json!({
+        "schema": "gantry.template/v1",
+        "os": "linux",
+        "boot": {"kind": "linux-direct", "kernel_path": "vmlinuz",
+                 "initramfs_path": "initrd.img", "base_rootfs_path": "rootfs.raw"},
+        "sha256": {
+            "rootfs.raw": TEST_ROOTFS_SHA,
+            "vmlinuz": TEST_VMLINUZ_SHA,
+            "initrd.img": TEST_INITRD_SHA,
+        },
+    });
+    std::fs::write(tpl.join("manifest.json"), manifest.to_string())?;
+    Ok(tpl)
+}
+
+#[test]
+fn template_verify_succeeds_and_handles_broken_pipe() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let templates_dir = tmp.path().join("templates");
+    write_test_template(&templates_dir)?;
+
+    let ok_json = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--templates-dir"])
+        .arg(&templates_dir)
+        .arg("--json")
+        .output()?;
+    assert!(
+        ok_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_json.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&ok_json.stdout)?;
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["total_bytes"], 27);
+    assert_eq!(parsed["files"].as_array().map(Vec::len), Some(3));
+
+    let ok_text = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--templates-dir"])
+        .arg(&templates_dir)
+        .output()?;
+    assert!(ok_text.status.success());
+    let text = String::from_utf8(ok_text.stdout)?;
+    assert!(text.contains("Verified template linux-vm"), "{text}");
+    assert!(text.contains(TEST_ROOTFS_SHA), "{text}");
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let broken = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--templates-dir"])
+        .arg(&templates_dir)
+        .stdout(writer)
+        .output()?;
+    let broken_stderr = String::from_utf8(broken.stderr)?;
+    assert_eq!(broken.status.code(), Some(70), "{broken_stderr}");
+    assert!(broken_stderr.contains("Broken pipe"), "{broken_stderr}");
+    Ok(())
+}
+
+#[test]
+fn template_verify_reports_mismatch_usage_and_io_errors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let templates_dir = tmp.path().join("templates");
+    let tpl = write_test_template(&templates_dir)?;
+
+    let bad_dir = templates_dir.to_string_lossy().into_owned();
+    for name in ["../bad", "missing"] {
+        let err = failure(
+            &[
+                "template",
+                "verify",
+                name,
+                "--templates-dir",
+                &bad_dir,
+                "--json",
+            ],
+            tmp.path(),
+            2,
+        )?;
+        assert_eq!(err["outcome_kind"], "usage", "{err}");
+    }
+
+    std::fs::write(tpl.join("rootfs.raw"), "rootfs.raX")?;
+    let mismatch_json = failure(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--templates-dir",
+            &bad_dir,
+            "--json",
+        ],
+        tmp.path(),
+        77,
+    )?;
+    assert_eq!(mismatch_json["outcome_kind"], "policy_denied");
+    assert_eq!(mismatch_json["retryable"], false);
+    let message = mismatch_json["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("rootfs.raw")
+            && message.contains(TEST_ROOTFS_SHA)
+            && message.contains(TEST_ROOTFS_TAMPERED_SHA),
+        "{mismatch_json}"
+    );
+    failure(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--templates-dir",
+            &bad_dir,
+        ],
+        tmp.path(),
+        77,
+    )?;
+
+    let manifest_path = tpl.join("manifest.json");
+    let valid_manifest = std::fs::read_to_string(&manifest_path)?;
+    let mut nul_manifest: serde_json::Value = serde_json::from_str(&valid_manifest)?;
+    nul_manifest["sha256"]["bad\0key"] = serde_json::json!("d".repeat(64));
+    std::fs::write(&manifest_path, nul_manifest.to_string())?;
+    let nul_err = failure(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--templates-dir",
+            &bad_dir,
+            "--json",
+        ],
+        tmp.path(),
+        2,
+    )?;
+    assert_eq!(nul_err["outcome_kind"], "usage", "{nul_err}");
+    std::fs::write(&manifest_path, valid_manifest)?;
+
+    #[cfg(unix)]
+    {
+        let is_root = Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"0");
+        if !is_root {
+            assert_template_unreadable_exit_70(tmp.path(), &bad_dir, &tpl.join("vmlinuz"))?;
+            assert_template_unreadable_exit_70(tmp.path(), &bad_dir, &manifest_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_template_unreadable_exit_70(
+    cwd: &std::path::Path,
+    templates_dir: &str,
+    path: &std::path::Path,
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let orig_mode = std::fs::metadata(path)?.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
+    let result = failure(
+        &[
+            "template",
+            "verify",
+            "linux-vm",
+            "--templates-dir",
+            templates_dir,
+            "--json",
+        ],
+        cwd,
+        70,
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(orig_mode))?;
+    assert_eq!(result?["outcome_kind"], "infra_failed");
+    Ok(())
+}
+
+#[test]
+fn template_verify_resolves_state_dir_and_templates_dir_precedence() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let absent = tmp.path().join("absent-state");
+    let env_state = tmp.path().join("env-state");
+    let flag_state = tmp.path().join("flag-state");
+    let override_templates = tmp.path().join("override-templates");
+    write_test_template(&env_state.join("templates"))?;
+    write_test_template(&flag_state.join("templates"))?;
+    write_test_template(&override_templates)?;
+
+    for name in ["windows", "linux-vm"] {
+        let missing = Command::new(gantry_bin())
+            .args(["template", "verify", name, "--json"])
+            .env("GANTRY_STATE_DIR", &absent)
+            .output()?;
+        assert_eq!(
+            missing.status.code(),
+            Some(2),
+            "name={name} stderr={}",
+            String::from_utf8_lossy(&missing.stderr)
+        );
+        let err: serde_json::Value = serde_json::from_slice(&missing.stdout)?;
+        assert_eq!(err["outcome_kind"], "usage", "{err}");
+    }
+
+    let env_out = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--json"])
+        .env("GANTRY_STATE_DIR", &env_state)
+        .output()?;
+    assert!(
+        env_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout)?;
+    assert_eq!(env_json["ok"], true);
+    assert_eq!(
+        env_json["dir"],
+        std::fs::canonicalize(env_state.join("templates/linux-vm"))?
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let flag_out = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--state-dir"])
+        .arg(&flag_state)
+        .arg("--json")
+        .env("GANTRY_STATE_DIR", &absent)
+        .output()?;
+    assert!(
+        flag_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&flag_out.stderr)
+    );
+    let flag_json: serde_json::Value = serde_json::from_slice(&flag_out.stdout)?;
+    assert_eq!(flag_json["ok"], true);
+    assert_eq!(
+        flag_json["dir"],
+        std::fs::canonicalize(flag_state.join("templates/linux-vm"))?
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let override_out = Command::new(gantry_bin())
+        .args(["template", "verify", "linux-vm", "--state-dir"])
+        .arg(&absent)
+        .arg("--templates-dir")
+        .arg(&override_templates)
+        .arg("--json")
+        .env("GANTRY_STATE_DIR", &absent)
+        .output()?;
+    assert!(
+        override_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    let override_json: serde_json::Value = serde_json::from_slice(&override_out.stdout)?;
+    assert_eq!(override_json["ok"], true);
+    assert_eq!(
+        override_json["dir"],
+        std::fs::canonicalize(override_templates.join("linux-vm"))?
+            .to_string_lossy()
+            .as_ref()
+    );
     Ok(())
 }
