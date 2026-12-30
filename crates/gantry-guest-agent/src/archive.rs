@@ -381,7 +381,7 @@ fn pack(mut file: File, src: &Path, mut budget: Budget) -> Result<(File, u64)> {
         #[cfg(unix)]
         header.set_mode(cap_std::fs::PermissionsExt::mode(&meta.permissions()) & 0o777);
         #[cfg(not(unix))]
-        header.set_mode(0o755);
+        header.set_mode(if meta.is_dir() { 0o755 } else { 0o644 });
         // Times before 1970 keep the header's default of zero.
         if let Ok(modified) = meta.modified()
             && let Ok(time) = modified.into_std().duration_since(UNIX_EPOCH)

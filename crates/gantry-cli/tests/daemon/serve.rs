@@ -73,6 +73,33 @@ async fn a_served_daemon_answers_until_it_is_stopped() -> TestResult {
     assert_eq!(outcome, TerminateOutcome::Terminated);
     assert_eq!(end(daemon).await?.code(), Some(0));
     assert!(!dir.join("state/gantryd.sock").exists());
+
+    // A state dir initialized by `gantry lease` is private enough for `gantry daemon serve`.
+    run(dir, "lease --state-dir lease-init list")
+        .await?
+        .exits(0);
+    let daemon = serve(dir, "--state-dir lease-init --admission direct").await?;
+    run(dir, "daemon ping --state-dir lease-init")
+        .await?
+        .exits(0);
+    run(dir, "daemon stop --state-dir lease-init")
+        .await?
+        .exits(0);
+    assert_eq!(end(daemon).await?.code(), Some(0));
+
+    // A fresh path probed by `gantry doctor` stays absent and usable by `gantry daemon serve`.
+    run(dir, "doctor --data-dir doctor-fresh --json")
+        .await?
+        .exits(0);
+    assert!(!dir.join("doctor-fresh").exists());
+    let daemon = serve(dir, "--state-dir doctor-fresh --admission direct").await?;
+    run(dir, "daemon ping --state-dir doctor-fresh")
+        .await?
+        .exits(0);
+    run(dir, "daemon stop --state-dir doctor-fresh")
+        .await?
+        .exits(0);
+    assert_eq!(end(daemon).await?.code(), Some(0));
     Ok(())
 }
 

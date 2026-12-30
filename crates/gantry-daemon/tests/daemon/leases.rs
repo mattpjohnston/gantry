@@ -607,6 +607,37 @@ async fn windows_auto_screenshot_enforces_wall_clock_deadline_during_cede_pause(
 }
 
 #[tokio::test]
+async fn windows_diff_ignores_executable_mode_differences() -> TestResult {
+    let host = Host::start().await?;
+    let (lease, _) = host.create(windows_lease(&json!({"kind": "none"}))).await?;
+    let (base, guest_dir) = (host.path("win-base"), host.path("win-guest"));
+    fs::create_dir_all(&base)?;
+    fs::create_dir_all(&guest_dir)?;
+    let base_file = base.join("app.txt");
+    let guest_file = guest_dir.join("app.txt");
+    fs::write(&base_file, "same\n")?;
+    fs::write(&guest_file, "same\n")?;
+    fs::set_permissions(&base_file, fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&guest_file, fs::Permissions::from_mode(0o755))?;
+
+    let diff = on(
+        &lease,
+        "diff",
+        json!({"baseline_dir": base, "guest_dir": guest_dir}),
+    );
+    let DaemonResponse::DiffReady {
+        diff_path,
+        diff_bytes,
+    } = host.request(diff).await?
+    else {
+        return Err("unexpected response".into());
+    };
+    assert_eq!(diff_bytes, 0);
+    assert_eq!(fs::read_to_string(diff_path)?, "");
+    Ok(())
+}
+
+#[tokio::test]
 async fn windows_desktop_readiness_survives_a_cede_pause() -> TestResult {
     let (host, bin) = cede_host_with(FakeGuest::with_desktop().await?).await?;
     let (lease, _) = host

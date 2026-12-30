@@ -9,26 +9,39 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
 #[cfg(unix)]
 use rustix::fs::OFlags;
+#[cfg(target_os = "linux")]
+use rustix::{
+    fs::{Mode, ResolveFlags, openat2},
+    io::Errno,
+};
 use similar::TextDiff;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     io::{self, Cursor, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use tar::{Archive, Builder, EntryType, Header, PaxExtensions};
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_EXTENSION_BYTES: u64 = 64 * 1024;
 
-/// Each archive (including padding), each diff input tree and the diff output
-/// must fit `max_bytes`. Each tree and archive has its own entry limit.
+/// Each archive (including padding), total decoded regular-file bytes, each diff
+/// input tree and the diff output must fit `max_bytes`. Each tree and archive has
+/// its own entry limit.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkspaceOptions<'a> {
     pub max_bytes: usize,
     pub max_entries: usize,
-    /// Stop at the next entry or copy chunk. A line diff already in progress
-    /// finishes computing its hunks before checking this flag.
+    /// Shared wall-clock budget across one `compute_host_diff` call; `similar`
+    /// falls back to an approximate diff once exceeded.
+    pub diff_timeout: Duration,
+    /// Include owner-executable mode changes (`100644` vs `100755`) in diffs.
+    /// Set to `false` when the guest filesystem does not preserve Unix modes.
+    pub compare_modes: bool,
+    /// Stop at the next entry or copy chunk.
     pub cancelled: Option<&'a AtomicBool>,
 }
 
@@ -37,6 +50,8 @@ impl Default for WorkspaceOptions<'_> {
         Self {
             max_bytes: 64 << 20,
             max_entries: 10_000,
+            diff_timeout: Duration::from_secs(5),
+            compare_modes: true,
             cancelled: None,
         }
     }
@@ -135,10 +150,76 @@ fn file_options() -> OpenOptions {
     options
 }
 
-// FollowSymlinks::No applies to the last component only.
+#[cfg(target_os = "linux")]
+const CONFINED_RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+fn open_sub_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    #[cfg(target_os = "linux")]
+    {
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK;
+        match openat2(parent, name, flags, Mode::empty(), CONFINED_RESOLVE) {
+            Ok(fd) => return Ok(Dir::from_std_file(fd.into())),
+            Err(Errno::NOSYS) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    parent.open_dir_nofollow(name)
+}
+
+fn open_file_read(parent: &Dir, name: &OsStr) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        match openat2(parent, name, flags, Mode::empty(), CONFINED_RESOLVE) {
+            Ok(fd) => return Ok(File::from_std(fd.into())),
+            Err(Errno::NOSYS) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    parent.open_with(name, file_options().read(true))
+}
+
+fn create_file_exclusive(parent: &Dir, name: &OsStr, mode: u32) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let flags = OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::EXCL
+            | OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK;
+        match openat2(
+            parent,
+            name,
+            flags,
+            Mode::from_bits_truncate(mode),
+            CONFINED_RESOLVE,
+        ) {
+            Ok(fd) => return Ok(File::from_std(fd.into())),
+            Err(Errno::NOSYS) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let mut options = file_options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    parent.open_with(name, &options)
+}
+
+// FollowSymlinks::No applies to the last component only; `openat2` enforces
+// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` on Linux.
 fn directory(root: &Dir, path: &Path) -> io::Result<Dir> {
     path.iter()
-        .try_fold(root.try_clone()?, |dir, name| dir.open_dir_nofollow(name))
+        .try_fold(root.try_clone()?, |dir, name| open_sub_dir(&dir, name))
 }
 
 struct Tree<'a> {
@@ -184,10 +265,7 @@ impl<'a> Tree<'a> {
 
     fn open(&self, path: &Path) -> io::Result<(File, u64, u32)> {
         let parent = directory(&self.root, path.parent().ok_or_else(invalid)?)?;
-        let file = parent.open_with(
-            path.file_name().ok_or_else(invalid)?,
-            file_options().read(true),
-        )?;
+        let file = open_file_read(&parent, path.file_name().ok_or_else(invalid)?)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(invalid());
@@ -199,11 +277,11 @@ impl<'a> Tree<'a> {
         Ok((file, meta.len(), mode))
     }
 
-    fn read(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+    fn read(&mut self, path: &Path) -> io::Result<Option<(Vec<u8>, u32)>> {
         if self.paths.get(path) != Some(&EntryType::Regular) {
             return Ok(None);
         }
-        let (file, len, _) = self.open(path)?;
+        let (file, len, mode) = self.open(path)?;
         let mut out = Output {
             bytes: Vec::new(),
             options: self.options,
@@ -212,7 +290,7 @@ impl<'a> Tree<'a> {
             return Err(invalid());
         }
         self.options.max_bytes -= out.bytes.len();
-        Ok(Some(out.bytes))
+        Ok(Some((out.bytes, normalize_diff_mode(mode))))
     }
 }
 
@@ -271,6 +349,7 @@ fn check_archive(bytes: &[u8], options: &mut WorkspaceOptions<'_>) -> io::Result
     }
     let mut end = 0;
     let mut directories = 0;
+    let mut decoded_bytes: usize = 0;
     for entry in Archive::new(Cursor::new(bytes))
         .entries_with_seek()?
         .raw(true)
@@ -287,7 +366,13 @@ fn check_archive(bytes: &[u8], options: &mut WorkspaceOptions<'_>) -> io::Result
             return Err(invalid());
         }
         match entry.header().entry_type() {
-            EntryType::Regular => options.reserve()?,
+            EntryType::Regular => {
+                options.reserve()?;
+                decoded_bytes = decoded_bytes.checked_add(size).ok_or_else(limit)?;
+                if decoded_bytes > options.max_bytes {
+                    return Err(limit());
+                }
+            }
             EntryType::Directory if size == 0 => {
                 options.reserve()?;
                 directories += 1;
@@ -295,7 +380,8 @@ fn check_archive(bytes: &[u8], options: &mut WorkspaceOptions<'_>) -> io::Result
             EntryType::GNULongName if entry.size() <= MAX_EXTENSION_BYTES => {}
             EntryType::XHeader if entry.size() <= MAX_EXTENSION_BYTES => {
                 for record in PaxExtensions::new(&bytes[offset..offset + size]) {
-                    if record?.key_bytes() == b"size" {
+                    let key = record?.key_bytes();
+                    if key == b"size" || key.starts_with(b"GNU.sparse.") {
                         return Err(invalid());
                     }
                 }
@@ -322,6 +408,7 @@ struct Extraction<'a> {
     root: Dir,
     created: Vec<(PathBuf, EntryType)>,
     options: WorkspaceOptions<'a>,
+    remaining_bytes: u64,
 }
 
 impl Extraction<'_> {
@@ -331,12 +418,12 @@ impl Extraction<'_> {
         for name in path {
             self.options.check()?;
             relative.push(name);
-            parent = match parent.open_dir_nofollow(name) {
+            parent = match open_sub_dir(&parent, name) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     self.options.reserve()?;
                     parent.create_dir(name)?;
                     self.created.push((relative.clone(), EntryType::Directory));
-                    parent.open_dir_nofollow(name)?
+                    open_sub_dir(&parent, name)?
                 }
                 result => result?,
             };
@@ -370,23 +457,28 @@ impl Extraction<'_> {
             if name.ends_with(b"/") || name.ends_with(b"/.") {
                 return Err(invalid());
             }
+            let mut left = entry.size();
+            if left > self.remaining_bytes {
+                return Err(limit());
+            }
             let parent = self.ensure_dirs(path.parent().ok_or_else(invalid)?)?;
-            let mut options = file_options();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            cap_std::fs::OpenOptionsExt::mode(&mut options, mode & 0o777);
-            let mut file = parent.open_with(path.file_name().ok_or_else(invalid)?, &options)?;
+            // Strip special bits (`0o7000`) and keep owner r/w so read-only guest
+            // files can still be diffed and cleaned up on the host.
+            let file_mode = (mode & 0o777) | 0o600;
+            let mut file =
+                create_file_exclusive(&parent, path.file_name().ok_or_else(invalid)?, file_mode)?;
             self.created.push((path, kind));
             if !file.metadata()?.is_file() {
                 return Err(invalid());
             }
-            let mut left = entry.size();
             while left != 0 {
                 self.options.check()?;
-                let n = io::copy(&mut (&mut entry).take(1 << 20), &mut file)?;
+                let chunk = (1 << 20).min(left).min(self.remaining_bytes);
+                let n = io::copy(&mut (&mut entry).take(chunk), &mut file)?;
                 if n == 0 {
                     return Err(invalid());
                 }
+                self.remaining_bytes = self.remaining_bytes.checked_sub(n).ok_or_else(limit)?;
                 left -= n;
             }
         }
@@ -417,14 +509,24 @@ pub fn extract_workspace_confined(
     mut options: WorkspaceOptions<'_>,
 ) -> io::Result<()> {
     check_archive(bytes, &mut options)?;
+    let remaining_bytes = u64::try_from(options.max_bytes).unwrap_or(u64::MAX);
     let mut extraction = Extraction {
         root: open_root(dest)?,
         created: Vec::new(),
         options,
+        remaining_bytes,
     };
     extraction.extract(bytes)?;
     extraction.created.clear();
     Ok(())
+}
+
+fn normalize_diff_mode(mode: u32) -> u32 {
+    if mode & 0o100 != 0 {
+        0o100_755
+    } else {
+        0o100_644
+    }
 }
 
 fn text(bytes: &[u8]) -> Option<&str> {
@@ -437,13 +539,17 @@ fn text(bytes: &[u8]) -> Option<&str> {
     })
 }
 
-/// Compare file contents in path order. Added and removed files use `/dev/null`.
-/// Report binary changes by name only. Ignore permissions and empty directories.
+/// Compare file contents and, when `options.compare_modes` is `true`, owner-executable
+/// mode bits (`100644` vs `100755`) in path order. Emits Git-format diffs with `diff --git`
+/// and mode headers for every changed entry. Added and removed files use `/dev/null` on
+/// unified headers. Report binary changes by name only. Ignore non-executable permission
+/// bits and empty directories.
 pub fn compute_host_diff(
     baseline: &Path,
     exported: &Path,
     options: WorkspaceOptions<'_>,
 ) -> io::Result<String> {
+    let diff_deadline = Instant::now().checked_add(options.diff_timeout);
     let mut before = Tree::scan(baseline, options)?;
     let mut after = Tree::scan(exported, options)?;
     let paths: BTreeSet<_> = before
@@ -460,27 +566,73 @@ pub fn compute_host_diff(
         options.check()?;
         let old = before.read(&path)?;
         let new = after.read(&path)?;
-        if old == new {
+        let old_bytes = old.as_ref().map(|(bytes, _)| bytes.as_slice());
+        let new_bytes = new.as_ref().map(|(bytes, _)| bytes.as_slice());
+        let mode_changed = if options.compare_modes {
+            match (&old, &new) {
+                (Some((_, old_mode)), Some((_, new_mode))) if old_mode != new_mode => {
+                    Some((*old_mode, *new_mode))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if old_bytes == new_bytes && mode_changed.is_none() {
             continue;
         }
-        let label = |prefix: &str, exists: bool| {
-            if exists {
-                format!("{prefix}/{}", path.display())
+        let display = path.display();
+        writeln!(out, "diff --git a/{display} b/{display}")?;
+        match (&old, &new) {
+            (None, Some((_, new_mode))) => {
+                let mode = if options.compare_modes {
+                    *new_mode
+                } else {
+                    0o100_644
+                };
+                writeln!(out, "new file mode {mode:06o}")?;
+            }
+            (Some((_, old_mode)), None) => {
+                let mode = if options.compare_modes {
+                    *old_mode
+                } else {
+                    0o100_644
+                };
+                writeln!(out, "deleted file mode {mode:06o}")?;
+            }
+            _ => {
+                if let Some((old_mode, new_mode)) = mode_changed {
+                    writeln!(out, "old mode {old_mode:06o}\nnew mode {new_mode:06o}")?;
+                }
+            }
+        }
+        if old_bytes != new_bytes {
+            let a = if old.is_some() {
+                format!("a/{display}")
             } else {
                 "/dev/null".to_owned()
+            };
+            let b = if new.is_some() {
+                format!("b/{display}")
+            } else {
+                "/dev/null".to_owned()
+            };
+            writeln!(out, "--- {a}\n+++ {b}")?;
+            match (
+                old_bytes.map_or(Some(""), text),
+                new_bytes.map_or(Some(""), text),
+            ) {
+                (Some(left), Some(right)) => {
+                    let mut diff = TextDiff::configure();
+                    if let Some(deadline) = diff_deadline {
+                        diff.deadline(deadline);
+                    }
+                    diff.diff_lines(left, right)
+                        .unified_diff()
+                        .to_writer(&mut out)?;
+                }
+                _ => writeln!(out, "Binary files {a} and {b} differ")?,
             }
-        };
-        let a = label("a", old.is_some());
-        let b = label("b", new.is_some());
-        writeln!(out, "--- {a}\n+++ {b}")?;
-        match (
-            old.as_deref().map_or(Some(""), text),
-            new.as_deref().map_or(Some(""), text),
-        ) {
-            (Some(left), Some(right)) => TextDiff::from_lines(left, right)
-                .unified_diff()
-                .to_writer(&mut out)?,
-            _ => writeln!(out, "Binary files {a} and {b} differ")?,
         }
     }
     options.check()?;

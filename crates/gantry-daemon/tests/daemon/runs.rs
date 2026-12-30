@@ -1158,7 +1158,10 @@ async fn filtered_networking_is_refused_while_nothing_can_enforce_it() -> TestRe
     for request in [merge(create, network), run] {
         let err = host.refused(request).await?;
         assert_eq!(err.exit_code, GantryExitCode::PolicyDenied);
-        assert!(err.message.contains("gantry-net-helper"), "{err}");
+        assert!(
+            err.message.contains("filtered") && err.message.contains("Milestone 4"),
+            "{err}"
+        );
     }
     let leases = host.request(json!({"type": "list_leases"})).await?;
     assert!(matches!(leases, DaemonResponse::Leases { leases } if leases.is_empty()));

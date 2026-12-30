@@ -1,7 +1,12 @@
 use gantry_vm::{
     WorkspaceOptions, compute_host_diff, extract_workspace_confined, pack_workspace_tar,
 };
-use std::{fs, io, path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 use tar::{Archive, Builder, EntryType, Header};
 use tempfile::tempdir;
 
@@ -250,6 +255,31 @@ fn honours_cancellation_and_limits_including_tar_padding() -> Result {
     Ok(())
 }
 
+fn git_apply_stat_summary(diff: &str) -> Result<String> {
+    // Run outside the repo root so `git apply` does not filter paths to `crates/gantry-vm/`.
+    let tmp = tempdir()?;
+    let mut child = std::process::Command::new("git")
+        .args(["apply", "--stat", "--summary"])
+        .current_dir(tmp.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CEILING_DIRECTORIES", tmp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        io::Write::write_all(&mut stdin, diff.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "git apply --stat --summary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
 #[test]
 fn unified_diff_has_sorted_labels_and_no_binary_data() -> Result {
     let old = tempdir()?;
@@ -267,27 +297,230 @@ fn unified_diff_has_sorted_labels_and_no_binary_data() -> Result {
     assert_eq!(
         diff,
         "\
+diff --git a/added b/added
+new file mode 100644
 --- /dev/null
 +++ b/added
 @@ -0,0 +1 @@
 +here
+diff --git a/binary b/binary
 --- a/binary
 +++ b/binary
 Binary files a/binary and b/binary differ
+diff --git a/edit b/edit
 --- a/edit
 +++ b/edit
 @@ -1 +1 @@
 -before
 +after
+diff --git a/empty b/empty
+new file mode 100644
 --- /dev/null
 +++ b/empty
+diff --git a/removed b/removed
+deleted file mode 100644
 --- a/removed
 +++ /dev/null
 @@ -1 +0,0 @@
 -gone
+diff --git a/return b/return
+new file mode 100644
 --- /dev/null
 +++ b/return
 Binary files /dev/null and b/return differ
+"
+    );
+    let summary = git_apply_stat_summary(&diff)?;
+    assert!(summary.contains("delete mode 100644 removed"), "{summary}");
+    assert!(!summary.contains("dev/null"), "{summary}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_ensures_owner_rw_and_strips_sticky_bit() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let baseline = tempdir()?;
+    let dest = tempdir()?;
+    let tar = archive(&[
+        ("locked", EntryType::Regular, 0o000, b"hidden\n"),
+        ("readonly", EntryType::Regular, 0o444, b"read\n"),
+        ("sticky", EntryType::Regular, 0o1755, b"exec\n"),
+    ])?;
+    extract_workspace_confined(&tar, dest.path(), options())?;
+
+    let mode = |name: &str| -> Result<u32> {
+        Ok(fs::metadata(dest.path().join(name))?.permissions().mode() & 0o7777)
+    };
+    assert_eq!(mode("locked")? & 0o600, 0o600);
+    assert_eq!(mode("readonly")? & 0o600, 0o600);
+    let sticky = mode("sticky")?;
+    assert_eq!(sticky & 0o7000, 0);
+    assert_eq!(sticky & 0o100, 0o100);
+
+    fs::write(baseline.path().join("locked"), b"hidden\n")?;
+    fs::write(baseline.path().join("readonly"), b"read\n")?;
+    fs::write(baseline.path().join("sticky"), b"exec\n")?;
+    fs::set_permissions(
+        baseline.path().join("readonly"),
+        fs::Permissions::from_mode(0o444),
+    )?;
+    fs::set_permissions(
+        baseline.path().join("sticky"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    assert_eq!(
+        compute_host_diff(baseline.path(), dest.path(), options())?,
+        ""
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_pax_sparse_expansion_headers() -> Result {
+    let dest = tempdir()?;
+    for (record, expected_key) in [
+        (
+            b"22 GNU.sparse.major=1\n".as_slice(),
+            b"GNU.sparse.major".as_slice(),
+        ),
+        (
+            b"28 GNU.sparse.realsize=9999\n".as_slice(),
+            b"GNU.sparse.realsize".as_slice(),
+        ),
+    ] {
+        // Prove the fixture parses as a valid PAX record before testing sparse-key rejection.
+        let mut parsed = tar::PaxExtensions::new(record);
+        let first = parsed
+            .next()
+            .ok_or_else(|| io::Error::other("missing PAX record"))??;
+        assert_eq!(first.key_bytes(), expected_key);
+        assert!(parsed.next().is_none());
+
+        let tar = archive(&[("ext", EntryType::XHeader, 0o644, record), file("payload")])?;
+        assert!(extract_workspace_confined(&tar, dest.path(), options()).is_err());
+        assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_timeout_bounds_large_line_diffs() -> Result {
+    let old = tempdir()?;
+    let new = tempdir()?;
+    let mut left = String::new();
+    let mut right = String::new();
+    for i in 0..4000 {
+        use std::fmt::Write;
+        let _ = writeln!(left, "old line {i}");
+        let _ = writeln!(right, "new line {}", 4000 - i);
+    }
+    fs::write(old.path().join("big.txt"), left)?;
+    fs::write(new.path().join("big.txt"), right)?;
+    let limits = WorkspaceOptions {
+        diff_timeout: Duration::ZERO,
+        ..options()
+    };
+    let start = Instant::now();
+    let diff = compute_host_diff(old.path(), new.path(), limits)?;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        diff.starts_with("diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n"),
+        "{diff:.200}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_diff_reports_executable_mode_changes_only() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let old = tempdir()?;
+    let new = tempdir()?;
+    let write_with_mode = |dir: &std::path::Path, name: &str, data: &[u8], mode: u32| -> Result {
+        let path = dir.join(name);
+        fs::write(&path, data)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+    };
+
+    write_with_mode(old.path(), "a.sh", b"#!/bin/sh\n", 0o644)?;
+    write_with_mode(new.path(), "a.sh", b"#!/bin/sh\n", 0o755)?;
+    write_with_mode(old.path(), "b.txt", b"old\n", 0o644)?;
+    write_with_mode(new.path(), "b.txt", b"new\n", 0o644)?;
+    write_with_mode(old.path(), "bin", b"\0old", 0o644)?;
+    write_with_mode(new.path(), "bin", b"\0old", 0o755)?;
+    write_with_mode(old.path(), "both.sh", b"a\n", 0o644)?;
+    write_with_mode(new.path(), "both.sh", b"b\n", 0o755)?;
+    write_with_mode(old.path(), "perms.txt", b"same\n", 0o444)?;
+    write_with_mode(new.path(), "perms.txt", b"same\n", 0o644)?;
+
+    let diff = compute_host_diff(old.path(), new.path(), options())?;
+    assert_eq!(
+        diff,
+        "\
+diff --git a/a.sh b/a.sh
+old mode 100644
+new mode 100755
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-old
++new
+diff --git a/bin b/bin
+old mode 100644
+new mode 100755
+diff --git a/both.sh b/both.sh
+old mode 100644
+new mode 100755
+--- a/both.sh
++++ b/both.sh
+@@ -1 +1 @@
+-a
++b
+"
+    );
+
+    // Verify `a.sh`'s mode-only change is not misattributed to the following content-only `b.txt`.
+    let summary = git_apply_stat_summary(&diff)?;
+    assert!(
+        summary.contains("mode change 100644 => 100755 a.sh"),
+        "{summary}"
+    );
+    assert!(summary.contains("b.txt"), "{summary}");
+    assert!(
+        summary.contains("mode change 100644 => 100755 bin"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("mode change 100644 => 100755 both.sh"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("mode change 100644 => 100755 b.txt"),
+        "{summary}"
+    );
+
+    // When `compare_modes` is false (e.g., Windows guests), mode-only changes are omitted.
+    let no_modes = WorkspaceOptions {
+        compare_modes: false,
+        ..options()
+    };
+    assert_eq!(
+        compute_host_diff(old.path(), new.path(), no_modes)?,
+        "\
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-old
++new
+diff --git a/both.sh b/both.sh
+--- a/both.sh
++++ b/both.sh
+@@ -1 +1 @@
+-a
++b
 "
     );
     Ok(())

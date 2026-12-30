@@ -480,5 +480,89 @@ fn help_and_version_exit_0() -> TestResult {
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         assert!(out.stderr.is_empty() && !out.stdout.is_empty(), "{args:?}");
     }
+    let create_help = Command::new(gantry_bin())
+        .args(["create", "--help"])
+        .output()?;
+    assert_eq!(create_help.status.code(), Some(0));
+    let help_text = String::from_utf8(create_help.stdout)?;
+    assert!(help_text.contains("Milestone 3"), "{help_text}");
+    assert!(
+        !help_text.contains("The guest reaches host brokers over vsock"),
+        "{help_text}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_is_read_only_and_lease_creates_private_0700_dirs() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let fresh_doctor = tmp.path().join("doctor-fresh");
+    let out = Command::new(gantry_bin())
+        .args(["doctor", "--data-dir"])
+        .arg(&fresh_doctor)
+        .arg("--json")
+        .output()?;
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!fresh_doctor.exists(), "doctor must not create data_dir");
+
+    let lease_dir = tmp.path().join("lease-state");
+    let list = Command::new(gantry_bin())
+        .arg("lease")
+        .arg("--state-dir")
+        .arg(&lease_dir)
+        .arg("list")
+        .output()?;
+    assert!(
+        list.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    for path in [
+        lease_dir.as_path(),
+        &lease_dir.join("leases"),
+        &lease_dir.join("runtime"),
+    ] {
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", path.display());
+    }
+
+    let created = Command::new(gantry_bin())
+        .arg("lease")
+        .arg("--state-dir")
+        .arg(&lease_dir)
+        .args(["create", "--owner", "doc-check", "--memory-mib", "2048"])
+        .output()?;
+    assert!(
+        created.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let doctor_existing = Command::new(gantry_bin())
+        .args(["doctor", "--data-dir"])
+        .arg(&lease_dir)
+        .arg("--json")
+        .output()?;
+    assert!(doctor_existing.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&doctor_existing.stdout)?;
+    assert_eq!(parsed["committed_memory_mib"], 2048);
+
+    let leases_only = tmp.path().join("leases-only");
+    std::fs::create_dir_all(leases_only.join("leases"))?;
+    let doctor_leases_only = Command::new(gantry_bin())
+        .args(["doctor", "--data-dir"])
+        .arg(&leases_only)
+        .arg("--json")
+        .output()?;
+    assert!(doctor_leases_only.status.success());
+    assert!(
+        !leases_only.join("runtime").exists(),
+        "doctor must not create runtime/ when leases/ already exists"
+    );
     Ok(())
 }

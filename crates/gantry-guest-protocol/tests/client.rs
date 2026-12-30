@@ -7,7 +7,11 @@ use std::{
     collections::BTreeMap,
     error::Error,
     pin::pin,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     task::{Context, Wake, Waker},
     time::Duration,
 };
@@ -844,17 +848,23 @@ async fn writing_after_a_normal_close_reports_stream_closed() -> Result {
     Ok(())
 }
 
-/// Holds up the host's reader at the moment it publishes an event, until `written` or for 100 ms.
+/// Holds up the host's reader at the moment it publishes an event, until `written` signals.
 struct HoldReader {
     published: mpsc::Sender<()>,
     written: Mutex<mpsc::Receiver<()>>,
+    woken: AtomicBool,
+    completed: Arc<AtomicBool>,
 }
 
 impl Wake for HoldReader {
     fn wake(self: Arc<Self>) {
-        let _ = self.published.send(());
-        if let Ok(written) = self.written.lock() {
-            let _ = written.recv_timeout(Duration::from_millis(100));
+        if !self.woken.swap(true, Ordering::AcqRel) {
+            let _ = self.published.send(());
+            if let Ok(written) = self.written.lock()
+                && written.recv_timeout(LIMIT).is_ok()
+            {
+                self.completed.store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -872,9 +882,12 @@ async fn send_window_closes_before_the_terminal_event_is_visible() -> Result {
         } = handle;
         let (published, seen) = mpsc::channel();
         let (wrote, written) = mpsc::channel();
+        let completed = Arc::new(AtomicBool::new(false));
         let waker = Waker::from(Arc::new(HoldReader {
             published,
             written: Mutex::new(written),
+            woken: AtomicBool::new(false),
+            completed: Arc::clone(&completed),
         }));
         let runtime = Handle::current();
         let writer = tokio::task::spawn_blocking(move || {
@@ -906,6 +919,10 @@ async fn send_window_closes_before_the_terminal_event_is_visible() -> Result {
             timeout(LIMIT, event).await??,
             StreamEvent::Finished(Response::ErrorReply { .. }) | StreamEvent::Closed
         ));
+        assert!(
+            completed.load(Ordering::Acquire),
+            "reader resumed before writer completed"
+        );
     }
     Ok(())
 }

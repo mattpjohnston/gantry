@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gantry_guest_protocol::{AgentRequest, DesktopState, ExecSession, GuestClient, SecretEnv};
@@ -15,6 +16,7 @@ use crate::guest::{self, ExecResult};
 use crate::manager::{DesktopWait, Ending, Held, LeaseManager, new_receipt, save_receipt};
 use crate::ops::{AUTO_GUEST_LIMIT, ScreenshotCall, absolute, empty_dir};
 use crate::protocol::{DaemonError, DaemonResponse, ExecRequest, default_max_output_bytes};
+use crate::server::spawn_contained;
 
 /// How much of each output goes into the receipt. The artifact directory has the rest.
 const TAIL_BYTES: usize = 16 * 1024;
@@ -46,7 +48,10 @@ struct Evidence {
 
 impl LeaseManager {
     /// Runs `spec` and destroys the VM, whatever happens to the caller meanwhile.
-    pub(crate) async fn run(&self, spec: &RunSpec) -> Result<DaemonResponse, DaemonError> {
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        spec: &RunSpec,
+    ) -> Result<DaemonResponse, DaemonError> {
         // Find mistakes in host paths before booting a VM.
         for dir in [&spec.workspace_in, &spec.workspace_out]
             .into_iter()
@@ -62,19 +67,50 @@ impl LeaseManager {
 
         let mut reservation = self.reserve(spec).await?;
         let created = reservation.created;
-        if created {
-            if let Err(err) = self.start(&mut reservation, spec).await {
-                return Err(self.abandon(&mut reservation, spec, err).await);
-            }
+        let mut held = if created {
+            self.start_or_abandon(reservation, spec).await?
         } else if reservation.held.lease.state == LeaseState::Ready {
             self.admit(&mut reservation.held).await?;
             self.connect(&mut reservation.held).await?;
+            reservation.held
         } else {
             return finished_run(&reservation.held, spec);
-        }
-        let held = &mut reservation.held;
-        let mut evidence = Evidence::default();
-        let outcome = self.execute(held, spec, &mut evidence).await;
+        };
+        let lease_id = held.lease.lease_id.clone();
+        let slot = Arc::clone(&held.slot);
+        let owner = held.take_owner();
+        let ran = spawn_contained({
+            let manager = Arc::clone(self);
+            let spec = spec.clone();
+            async move {
+                let mut evidence = Evidence::default();
+                let outcome = manager.execute(&mut held, &spec, &mut evidence).await;
+                (held, evidence, outcome)
+            }
+        })
+        .await;
+        let (mut held, evidence, outcome) = match ran {
+            Ok((mut held, evidence, outcome)) => {
+                held.set_owner(owner);
+                (held, evidence, outcome)
+            }
+            Err(err) => {
+                eprintln!("gantryd: run task for lease {lease_id} panicked: {err}");
+                if created {
+                    slot.stop.set();
+                }
+                let mut held = self.reacquire_after_panic(slot, owner, &lease_id).await?;
+                close_client(&mut held);
+                (
+                    held,
+                    Evidence::default(),
+                    Err(DaemonError::undetermined(
+                        "internal error while running workload",
+                    )),
+                )
+            }
+        };
+        let held = &mut held;
         let desktop = held
             .vm
             .desktop
@@ -357,7 +393,7 @@ impl LeaseManager {
         guest::sync_out(&client(held)?, &self.guest_workspace(spec.os), host_dir).await?;
         if let Some(baseline) = spec.workspace_in.as_ref().filter(|_| spec.compute_diff) {
             let diff_path = artifact_dir(held)?.join("workspace.diff");
-            guest::write_diff(baseline, host_dir, &diff_path).await?;
+            guest::write_diff(baseline, host_dir, &diff_path, spec.os != GuestOs::Windows).await?;
             evidence.diff_path = Some(diff_path);
         }
         Ok(())

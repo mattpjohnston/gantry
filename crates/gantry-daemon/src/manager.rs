@@ -98,7 +98,7 @@ impl Latch {
         self.0.send_replace(true);
     }
 
-    fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         *self.0.borrow()
     }
 
@@ -124,6 +124,9 @@ pub(crate) struct Vm {
 
 #[derive(Default)]
 pub(crate) struct Slot {
+    /// Acquired before `vm` so panic recovery keeps exclusive lease ownership ahead of waiters
+    /// queued in `reserve()` when `vm` drops during unwind.
+    owner: Arc<tokio::sync::Mutex<()>>,
     vm: Arc<tokio::sync::Mutex<Vm>>,
     /// Set once the VM is to be destroyed. Ends the operations that wait for it.
     pub stop: Latch,
@@ -187,10 +190,20 @@ pub(crate) struct Held {
     /// Dropped before `vm`, so that it cannot end the admission of the next holder.
     admitted: Option<Admitted>,
     pub vm: OwnedMutexGuard<Vm>,
+    /// Dropped after `vm` so waiters waking on `owner` never observe `vm` still locked.
+    owner: Option<OwnedMutexGuard<()>>,
     pub lease: LeaseRecord,
 }
 
 impl Held {
+    pub(crate) fn take_owner(&mut self) -> Option<OwnedMutexGuard<()>> {
+        self.owner.take()
+    }
+
+    pub(crate) fn set_owner(&mut self, owner: Option<OwnedMutexGuard<()>>) {
+        self.owner = owner;
+    }
+
     pub(crate) fn handle(&self) -> VmHandle {
         let booted_here = self.vm.handle.clone();
         booted_here.unwrap_or_else(|| recover_handle(&self.lease))
@@ -431,13 +444,39 @@ impl LeaseManager {
         self.hold_slot(self.slot(lease_id), lease_id).await
     }
 
-    async fn hold_slot(&self, slot: Arc<Slot>, lease_id: &str) -> Result<Held, DaemonError> {
+    pub(crate) async fn hold_slot(
+        &self,
+        slot: Arc<Slot>,
+        lease_id: &str,
+    ) -> Result<Held, DaemonError> {
+        let owner = Arc::clone(&slot.owner).lock_owned().await;
         let vm = Arc::clone(&slot.vm).lock_owned().await;
         let lease = self.lease(lease_id)?;
         Ok(Held {
             slot,
             admitted: None,
             vm,
+            owner: Some(owner),
+            lease,
+        })
+    }
+
+    /// Reacquires `slot.vm` after an inner `spawn_contained` task unwound while the outer frame
+    /// still held `owner`, preserving strict `owner -> vm` lock ordering with zero window for
+    /// queued waiters to enter first.
+    pub(crate) async fn reacquire_after_panic(
+        &self,
+        slot: Arc<Slot>,
+        owner: Option<OwnedMutexGuard<()>>,
+        lease_id: &str,
+    ) -> Result<Held, DaemonError> {
+        let vm = Arc::clone(&slot.vm).lock_owned().await;
+        let lease = self.lease(lease_id)?;
+        Ok(Held {
+            slot,
+            admitted: None,
+            vm,
+            owner,
             lease,
         })
     }
@@ -560,8 +599,8 @@ impl LeaseManager {
             NetworkSpec::Filtered(_) => {
                 return Err(DaemonError::new(
                     GantryExitCode::PolicyDenied,
-                    "`filtered` networking requires `gantry-net-helper` (Milestone 2), because \
-                     gantryd cannot install its firewall rules; use `none` or `mediated`",
+                    "`filtered` networking is not enforced yet (Milestone 4), because \
+                     gantryd cannot install per-VM egress enforcement; use `none` or `mediated`",
                 ));
             }
         };
@@ -716,7 +755,7 @@ impl LeaseManager {
         let id = held.lease.lease_id.clone();
         let backend = self.backend(&held.lease.backend)?;
         let artifact_dir = self.config.state_dir.join("artifacts").join(&id);
-        fs::create_dir_all(&artifact_dir)?;
+        private_dir(&artifact_dir)?;
         held.lease = self.update(&id, |lease| {
             lease.state = LeaseState::Preparing;
             lease.artifact_dir = Some(artifact_dir);
@@ -864,6 +903,55 @@ impl LeaseManager {
         }
     }
 
+    /// Boots a newly created lease inside a panic-contained task. On failure or panic,
+    /// tears down/abandons the lease and returns the error with a saved receipt.
+    pub(crate) async fn start_or_abandon(
+        self: &Arc<Self>,
+        mut reservation: Reservation,
+        spec: &RunSpec,
+    ) -> Result<Held, DaemonError> {
+        let lease_id = reservation.held.lease.lease_id.clone();
+        let slot = Arc::clone(&reservation.held.slot);
+        let boot = reservation.boot.clone();
+        let owner = reservation.held.take_owner();
+        let started = crate::server::spawn_contained({
+            let manager = Arc::clone(self);
+            let spec = spec.clone();
+            async move {
+                let result = manager.start(&mut reservation, &spec).await;
+                (reservation, result)
+            }
+        })
+        .await;
+        match started {
+            Ok((mut reservation, Ok(()))) => {
+                reservation.held.set_owner(owner);
+                Ok(reservation.held)
+            }
+            Ok((mut reservation, Err(err))) => {
+                reservation.held.set_owner(owner);
+                Err(self.abandon(&mut reservation, spec, err).await)
+            }
+            Err(err) => {
+                eprintln!("gantryd: start task for lease {lease_id} panicked: {err}");
+                slot.stop.set();
+                let held = self.reacquire_after_panic(slot, owner, &lease_id).await?;
+                let mut reservation = Reservation {
+                    held,
+                    created: true,
+                    boot,
+                };
+                Err(self
+                    .abandon(
+                        &mut reservation,
+                        spec,
+                        DaemonError::undetermined("internal error while starting VM"),
+                    )
+                    .await)
+            }
+        }
+    }
+
     /// Tears down a VM that could not be started. Returns `err` with a receipt.
     pub(crate) async fn abandon(
         &self,
@@ -976,23 +1064,29 @@ impl LeaseManager {
     pub async fn sweep(self: &Arc<Self>) -> Result<(Vec<String>, Vec<String>), DaemonError> {
         let leases = self.store().list(None)?;
         let mut jobs = JoinSet::new();
+        let mut task_leases = HashMap::new();
         for lease in leases {
             if lease.state == LeaseState::Released {
                 continue;
             }
             let slot = self.slot(&lease.lease_id);
             let manager = Arc::clone(self);
-            if let Ok(vm) = Arc::clone(&slot.vm).try_lock_owned() {
-                jobs.spawn(async move {
-                    let result = manager.reap(slot, vm, &lease.lease_id).await;
+            if let Ok(owner) = Arc::clone(&slot.owner).try_lock_owned()
+                && let Ok(vm) = Arc::clone(&slot.vm).try_lock_owned()
+            {
+                let lease_id = lease.lease_id.clone();
+                let handle = jobs.spawn(async move {
+                    let result = manager.reap(slot, owner, vm, &lease.lease_id).await;
                     (lease.lease_id, result)
                 });
+                task_leases.insert(handle.id(), lease_id);
                 continue;
             }
             // An operation is using it, and enforces the hard TTL itself, or waits for admission.
             let idle_secs = now_epoch_secs().saturating_sub(lease.last_active_epoch_s);
             if holds_vm(&lease) && idle_secs > lease.idle_timeout_secs / 2 {
-                jobs.spawn(async move {
+                let lease_id = lease.lease_id.clone();
+                let handle = jobs.spawn(async move {
                     let pause = manager.probe(&lease).status().await;
                     let renewed = manager.update(&lease.lease_id, |lease| {
                         // Checked last: the operation may have ended while Cede was asked, or the
@@ -1005,18 +1099,26 @@ impl LeaseManager {
                     });
                     (lease.lease_id, renewed.map(|_| false).map_err(Into::into))
                 });
+                task_leases.insert(handle.id(), lease_id);
             }
         }
         let (mut released, mut pending) = (Vec::new(), Vec::new());
-        while let Some(done) = jobs.join_next().await {
+        while let Some(done) = jobs.join_next_with_id().await {
             match done {
-                Ok((id, Ok(true))) => released.push(id),
-                Ok((_, Ok(false))) => {}
-                Ok((id, Err(err))) => {
+                Ok((_, (id, Ok(true)))) => released.push(id),
+                Ok((_, (_, Ok(false)))) => {}
+                Ok((_, (id, Err(err)))) => {
                     eprintln!("gantryd: lease {id}: {err}");
                     pending.push(id);
                 }
-                Err(err) => eprintln!("gantryd: reaping a lease: {err}"),
+                Err(err) => {
+                    if let Some(id) = task_leases.remove(&err.id()) {
+                        eprintln!("gantryd: reaping lease {id} panicked: {err}");
+                        pending.push(id);
+                    } else {
+                        eprintln!("gantryd: reaping a lease: {err}");
+                    }
+                }
             }
         }
         Ok((released, pending))
@@ -1026,6 +1128,7 @@ impl LeaseManager {
     async fn reap(
         &self,
         slot: Arc<Slot>,
+        owner: OwnedMutexGuard<()>,
         vm: OwnedMutexGuard<Vm>,
         lease_id: &str,
     ) -> Result<bool, DaemonError> {
@@ -1034,6 +1137,7 @@ impl LeaseManager {
             slot,
             admitted: None,
             vm,
+            owner: Some(owner),
             lease,
         };
         if !self.is_due(&mut held).await? {
