@@ -185,11 +185,16 @@ while [ -s "$audit_queue" ]; do
           val = substr(line, RSTART)
           key = substr(line, 1, RSTART - 1)
           sub(/^[[:space:]]*=?[[:space:]]*/, "", val)
+          sub(/[[:space:]]+#.*$/, "", val)
+          sub(/[[:space:]]+$/, "", val)
         } else {
           val = ""
         }
         lkey = tolower(key)
         lval = tolower(val)
+        if (lval ~ /^".*"$/) {
+          lval = substr(lval, 2, length(lval) - 2)
+        }
         if (lkey == "match") {
           in_match = 1
           next

@@ -859,6 +859,34 @@ struct SshTestFixtures {
     auth_keys: std::path::PathBuf,
     k1_body: String,
     k2_body: String,
+    revoked_line: String,
+    ca_line: String,
+}
+
+fn ssh_e2e_sshd_bin() -> Option<std::path::PathBuf> {
+    let Some(sshd_bin) = find_sshd() else {
+        eprintln!(
+            "SKIPPED vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases: \
+             sshd not found"
+        );
+        return None;
+    };
+    let has_ssh = std::process::Command::new("ssh")
+        .arg("-V")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let has_keygen = std::process::Command::new("ssh-keygen")
+        .arg("-?")
+        .output()
+        .is_ok();
+    if !has_ssh || !has_keygen || !std::path::Path::new("/run/sshd").is_dir() {
+        eprintln!(
+            "SKIPPED vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases: \
+             missing ssh/ssh-keygen or /run/sshd"
+        );
+        return None;
+    }
+    Some(sshd_bin)
 }
 
 fn prepare_ssh_test_fixtures(dir: &std::path::Path) -> TestResult<SshTestFixtures> {
@@ -878,44 +906,50 @@ fn prepare_ssh_test_fixtures(dir: &std::path::Path) -> TestResult<SshTestFixture
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600))?;
     }
-    let k1_body = fs::read_to_string(k1.with_extension("pub"))?
-        .split_whitespace()
-        .nth(1)
-        .ok_or("missing k1 pubkey")?
-        .to_owned();
-    let k2_body = fs::read_to_string(k2.with_extension("pub"))?
-        .split_whitespace()
-        .nth(1)
-        .ok_or("missing k2 pubkey")?
-        .to_owned();
+    let pubkey_body = |path: &std::path::Path| -> TestResult<String> {
+        Ok(fs::read_to_string(path.with_extension("pub"))?
+            .split_whitespace()
+            .nth(1)
+            .ok_or("missing pubkey body")?
+            .to_owned())
+    };
+    let dummy_body = pubkey_body(&client_key)?;
     Ok(SshTestFixtures {
+        k1_body: pubkey_body(&k1)?,
+        k2_body: pubkey_body(&k2)?,
+        revoked_line: format!("@revoked linux-vm ssh-ed25519 {dummy_body}"),
+        ca_line: format!("@cert-authority linux-vm ssh-ed25519 {dummy_body}"),
         client_key,
         k1,
         k2,
         k_rogue,
         auth_keys,
-        k1_body,
-        k2_body,
     })
+}
+
+fn assert_known_hosts_state(
+    known_hosts: &std::path::Path,
+    fx: &SshTestFixtures,
+    expected: &str,
+    forbidden: Option<&str>,
+) -> TestResult {
+    let text = fs::read_to_string(known_hosts)?;
+    assert!(
+        text.contains(expected)
+            && forbidden.is_none_or(|old| !text.contains(old))
+            && text.contains("windows-vm")
+            && text.contains(&fx.revoked_line)
+            && text.contains(&fx.ca_line),
+        "{text}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases() -> TestResult {
-    let Some(sshd_bin) = find_sshd() else {
+    let Some(sshd_bin) = ssh_e2e_sshd_bin() else {
         return Ok(());
     };
-    let has_ssh = std::process::Command::new("ssh")
-        .arg("-V")
-        .output()
-        .is_ok_and(|out| out.status.success());
-    let has_keygen = std::process::Command::new("ssh-keygen")
-        .arg("-?")
-        .output()
-        .is_ok();
-    if !has_ssh || !has_keygen || !std::path::Path::new("/run/sshd").is_dir() {
-        return Ok(());
-    }
-
     let host = Host::start().await?;
     install_templates(&host)?;
     let dir = host.path("ssh-e2e");
@@ -939,7 +973,13 @@ async fn vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases() -> 
         .trim()
         .to_owned();
     let known_hosts = dir.join("known_hosts");
-    fs::write(&known_hosts, "windows-vm ssh-ed25519 AAAA-preserve-me\n")?;
+    fs::write(
+        &known_hosts,
+        format!(
+            "windows-vm ssh-ed25519 AAAA-preserve-me\n{}\n{}\n",
+            fx.revoked_line, fx.ca_line
+        ),
+    )?;
     let mut generate = gantry(dir.as_path());
     generate
         .args([
@@ -967,11 +1007,7 @@ async fn vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases() -> 
         String::from_utf8_lossy(&first_out.stderr)
     );
     assert_eq!(String::from_utf8(first_out.stdout)?.trim(), "lease1-a");
-    let kh1 = fs::read_to_string(&known_hosts)?;
-    assert!(
-        kh1.contains(&fx.k1_body) && kh1.contains("windows-vm"),
-        "{kh1}"
-    );
+    assert_known_hosts_state(&known_hosts, &fx, &fx.k1_body, None)?;
     let repeat_out = ssh_exec(&cfg_path, p1, "echo lease1-b").await?;
     assert!(repeat_out.status.success());
     assert_eq!(String::from_utf8(repeat_out.stdout)?.trim(), "lease1-b");
@@ -998,11 +1034,7 @@ async fn vm_ssh_config_and_proxy_rotate_host_keys_across_disposable_leases() -> 
         String::from_utf8_lossy(&next_out.stderr)
     );
     assert_eq!(String::from_utf8(next_out.stdout)?.trim(), "lease2-ok");
-    let kh2 = fs::read_to_string(&known_hosts)?;
-    assert!(
-        kh2.contains(&fx.k2_body) && !kh2.contains(&fx.k1_body) && kh2.contains("windows-vm"),
-        "{kh2}"
-    );
+    assert_known_hosts_state(&known_hosts, &fx, &fx.k2_body, Some(&fx.k1_body))?;
 
     host.run("vm stop linux").await?.exits(0);
     host.run("daemon stop").await?.exits(0);

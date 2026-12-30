@@ -191,8 +191,11 @@ if (Test-Path -LiteralPath $sshdConfig) {
                 if ($trimmed -eq '' -or $trimmed.StartsWith('#')) { continue }
                 if ($trimmed -match '^([^\s=]+)[\s=]+(.*)$') {
                     $key = $matches[1].ToLowerInvariant()
-                    $val = $matches[2].Trim()
+                    $val = ($matches[2] -replace '\s+#.*$', '').Trim()
                     $lval = $val.ToLowerInvariant()
+                    if ($lval.Length -ge 2 -and $lval.StartsWith('"') -and $lval.EndsWith('"')) {
+                        $lval = $lval.Substring(1, $lval.Length - 2)
+                    }
                 } else {
                     $key = $trimmed.ToLowerInvariant()
                     $val = ''
@@ -234,54 +237,55 @@ if (Test-Path -LiteralPath $sshdConfig) {
             (Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe')
         )
         $sshdExe = $sshdCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-        if ($sshdExe) {
-            $existingHostKeys = Get-ChildItem -Path $sshRoot -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue
-            $tmpKeyDir = $null
-            $hostKeyArgs = @()
-            try {
-                if (-not $existingHostKeys) {
-                    $keygenExe = Join-Path (Split-Path -Parent $sshdExe) 'ssh-keygen.exe'
-                    if (-not (Test-Path -LiteralPath $keygenExe)) {
-                        throw "Cannot locate ssh-keygen.exe next to $sshdExe."
-                    }
-                    $tmpKeyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gantry-sshd-check-" + [guid]::NewGuid().ToString('N'))
-                    New-Item -ItemType Directory -Path $tmpKeyDir | Out-Null
-                    $tmpKey = Join-Path $tmpKeyDir 'host_ed25519_key'
-                    & $keygenExe -q -t ed25519 -N '""' -f $tmpKey
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Failed to generate temporary SSH host key for validation."
-                    }
-                    $hostKeyArgs = @('-o', "HostKey=$tmpKey")
+        if (-not $sshdExe) {
+            throw "Cannot locate sshd.exe to validate $sshdConfig."
+        }
+        $existingHostKeys = Get-ChildItem -Path $sshRoot -Filter 'ssh_host_*_key' -File -ErrorAction SilentlyContinue
+        $tmpKeyDir = $null
+        $hostKeyArgs = @()
+        try {
+            if (-not $existingHostKeys) {
+                $keygenExe = Join-Path (Split-Path -Parent $sshdExe) 'ssh-keygen.exe'
+                if (-not (Test-Path -LiteralPath $keygenExe)) {
+                    throw "Cannot locate ssh-keygen.exe next to $sshdExe."
                 }
-                foreach ($checkUser in @('Administrator', $desktop.Name)) {
-                    $effective = & $sshdExe -T -f $sshdConfig -C "user=$checkUser,host=localhost,addr=127.0.0.1" @hostKeyArgs
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Windows OpenSSH configuration validation failed for $checkUser (exit $LASTEXITCODE)."
-                    }
-                    $listenLines = @($effective | Where-Object { $_ -like 'listenaddress *' })
-                    if ($listenLines.Count -eq 0 -or ($listenLines | Where-Object { $_ -ne 'listenaddress 127.0.0.1:22' })) {
-                        throw "Windows sshd_config failed loopback-only ListenAddress verification for $checkUser."
-                    }
-                    $portLines = @($effective | Where-Object { $_ -like 'port *' })
-                    if ($portLines.Count -eq 0 -or ($portLines | Where-Object { $_ -ne 'port 22' })) {
-                        throw "Windows sshd_config failed Port 22 verification for $checkUser."
-                    }
-                    foreach ($requiredLine in @(
-                        'addressfamily inet',
-                        'allowtcpforwarding no',
-                        'allowagentforwarding no',
-                        'disableforwarding yes',
-                        'gatewayports no'
-                    )) {
-                        if ($effective -notcontains $requiredLine) {
-                            throw "Windows sshd_config missing required directive for ${checkUser}: $requiredLine"
-                        }
+                $tmpKeyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gantry-sshd-check-" + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path $tmpKeyDir | Out-Null
+                $tmpKey = Join-Path $tmpKeyDir 'host_ed25519_key'
+                & $keygenExe -q -t ed25519 -N '""' -f $tmpKey
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to generate temporary SSH host key for validation."
+                }
+                $hostKeyArgs = @('-o', "HostKey=$tmpKey")
+            }
+            foreach ($checkUser in @('Administrator', $desktop.Name)) {
+                $effective = & $sshdExe -T -f $sshdConfig -C "user=$checkUser,host=localhost,addr=127.0.0.1" @hostKeyArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Windows OpenSSH configuration validation failed for $checkUser (exit $LASTEXITCODE)."
+                }
+                $listenLines = @($effective | Where-Object { $_ -like 'listenaddress *' })
+                if ($listenLines.Count -eq 0 -or ($listenLines | Where-Object { $_ -ne 'listenaddress 127.0.0.1:22' })) {
+                    throw "Windows sshd_config failed loopback-only ListenAddress verification for $checkUser."
+                }
+                $portLines = @($effective | Where-Object { $_ -like 'port *' })
+                if ($portLines.Count -eq 0 -or ($portLines | Where-Object { $_ -ne 'port 22' })) {
+                    throw "Windows sshd_config failed Port 22 verification for $checkUser."
+                }
+                foreach ($requiredLine in @(
+                    'addressfamily inet',
+                    'allowtcpforwarding no',
+                    'allowagentforwarding no',
+                    'disableforwarding yes',
+                    'gatewayports no'
+                )) {
+                    if ($effective -notcontains $requiredLine) {
+                        throw "Windows sshd_config missing required directive for ${checkUser}: $requiredLine"
                     }
                 }
-            } finally {
-                if ($tmpKeyDir -and (Test-Path -LiteralPath $tmpKeyDir)) {
-                    Remove-Item -LiteralPath $tmpKeyDir -Recurse -Force -ErrorAction SilentlyContinue
-                }
+            }
+        } finally {
+            if ($tmpKeyDir -and (Test-Path -LiteralPath $tmpKeyDir)) {
+                Remove-Item -LiteralPath $tmpKeyDir -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
     } catch {

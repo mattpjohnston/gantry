@@ -380,22 +380,12 @@ fn strip_known_hosts_entry(content: &str, vm_name: &str) -> String {
             .strip_suffix('\n')
             .map_or((line, ""), |stripped| (stripped, "\n"));
         let trimmed = body.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') {
             out.push_str(line);
             continue;
         }
-        let mut rest = trimmed;
-        let prefix_len = body.len() - trimmed.len();
-        let mut host_start = prefix_len;
-        if let Some(marker) = rest.split_whitespace().next()
-            && matches!(marker, "@cert-authority" | "@revoked")
-        {
-            let after_marker = &rest[marker.len()..];
-            let ws_len = after_marker.len() - after_marker.trim_start().len();
-            host_start += marker.len() + ws_len;
-            rest = after_marker.trim_start();
-        }
-        let Some(hosts_token) = rest.split_whitespace().next() else {
+        let host_start = body.len() - trimmed.len();
+        let Some(hosts_token) = trimmed.split_whitespace().next() else {
             out.push_str(line);
             continue;
         };
