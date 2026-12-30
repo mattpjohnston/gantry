@@ -460,11 +460,16 @@ pub(crate) async fn write_diff(
     baseline: &Path,
     exported: &Path,
     output: &Path,
+    compare_modes: bool,
 ) -> Result<usize, DaemonError> {
     let paths = [baseline, exported, output].map(Path::to_owned);
     blocking(move || {
         let [baseline, exported, output] = paths;
-        let diff = compute_host_diff(&baseline, &exported, WorkspaceOptions::default())?;
+        let options = WorkspaceOptions {
+            compare_modes,
+            ..WorkspaceOptions::default()
+        };
+        let diff = compute_host_diff(&baseline, &exported, options)?;
         std::fs::write(output, &diff)?;
         Ok(diff.len())
     })

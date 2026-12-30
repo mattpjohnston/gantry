@@ -359,7 +359,7 @@ pub(crate) struct CreateArgs {
 pub(crate) enum Network {
     /// No guest NIC.
     None,
-    /// No guest NIC. Reserves a vsock CID for host-mediated brokers (planned for Milestone 3).
+    /// No guest NIC. Configures host-mediated broker mode (brokers planned for Milestone 3).
     Mediated,
 }
 

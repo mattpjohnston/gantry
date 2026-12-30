@@ -551,5 +551,18 @@ fn doctor_is_read_only_and_lease_creates_private_0700_dirs() -> TestResult {
     assert!(doctor_existing.status.success());
     let parsed: serde_json::Value = serde_json::from_slice(&doctor_existing.stdout)?;
     assert_eq!(parsed["committed_memory_mib"], 2048);
+
+    let leases_only = tmp.path().join("leases-only");
+    std::fs::create_dir_all(leases_only.join("leases"))?;
+    let doctor_leases_only = Command::new(gantry_bin())
+        .args(["doctor", "--data-dir"])
+        .arg(&leases_only)
+        .arg("--json")
+        .output()?;
+    assert!(doctor_leases_only.status.success());
+    assert!(
+        !leases_only.join("runtime").exists(),
+        "doctor must not create runtime/ when leases/ already exists"
+    );
     Ok(())
 }

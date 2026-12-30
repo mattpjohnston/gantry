@@ -35,9 +35,12 @@ const MAX_EXTENSION_BYTES: u64 = 64 * 1024;
 pub struct WorkspaceOptions<'a> {
     pub max_bytes: usize,
     pub max_entries: usize,
-    /// Deadline for each file's line diff; `similar` falls back to an
-    /// approximate diff once exceeded.
+    /// Shared wall-clock budget across one `compute_host_diff` call; `similar`
+    /// falls back to an approximate diff once exceeded.
     pub diff_timeout: Duration,
+    /// Include owner-executable mode changes (`100644` vs `100755`) in diffs.
+    /// Set to `false` when the guest filesystem does not preserve Unix modes.
+    pub compare_modes: bool,
     /// Stop at the next entry or copy chunk.
     pub cancelled: Option<&'a AtomicBool>,
 }
@@ -48,6 +51,7 @@ impl Default for WorkspaceOptions<'_> {
             max_bytes: 64 << 20,
             max_entries: 10_000,
             diff_timeout: Duration::from_secs(5),
+            compare_modes: true,
             cancelled: None,
         }
     }
@@ -535,8 +539,9 @@ fn text(bytes: &[u8]) -> Option<&str> {
     })
 }
 
-/// Compare file contents and owner-executable mode bits (`100644` vs `100755`)
-/// in path order. Added and removed files use `/dev/null`. Report binary
+/// Compare file contents and, when `options.compare_modes` is `true`, owner-executable
+/// mode bits (`100644` vs `100755`) in path order. Added and removed files use `/dev/null`.
+/// Mode changes emit Git extended headers before unified file headers. Report binary
 /// changes by name only. Ignore non-executable permission bits and empty directories.
 pub fn compute_host_diff(
     baseline: &Path,
@@ -560,7 +565,19 @@ pub fn compute_host_diff(
         options.check()?;
         let old = before.read(&path)?;
         let new = after.read(&path)?;
-        if old == new {
+        let old_bytes = old.as_ref().map(|(bytes, _)| bytes.as_slice());
+        let new_bytes = new.as_ref().map(|(bytes, _)| bytes.as_slice());
+        let mode_changed = if options.compare_modes {
+            match (&old, &new) {
+                (Some((_, old_mode)), Some((_, new_mode))) if old_mode != new_mode => {
+                    Some((*old_mode, *new_mode))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if old_bytes == new_bytes && mode_changed.is_none() {
             continue;
         }
         let label = |prefix: &str, exists: bool| {
@@ -572,15 +589,14 @@ pub fn compute_host_diff(
         };
         let a = label("a", old.is_some());
         let b = label("b", new.is_some());
-        writeln!(out, "--- {a}\n+++ {b}")?;
-        if let (Some((_, old_mode)), Some((_, new_mode))) = (&old, &new)
-            && old_mode != new_mode
-        {
-            writeln!(out, "old mode {old_mode:06o}\nnew mode {new_mode:06o}")?;
+        if let Some((old_mode, new_mode)) = mode_changed {
+            writeln!(
+                out,
+                "diff --git {a} {b}\nold mode {old_mode:06o}\nnew mode {new_mode:06o}"
+            )?;
         }
-        let old_bytes = old.as_ref().map(|(bytes, _)| bytes.as_slice());
-        let new_bytes = new.as_ref().map(|(bytes, _)| bytes.as_slice());
         if old_bytes != new_bytes {
+            writeln!(out, "--- {a}\n+++ {b}")?;
             match (
                 old_bytes.map_or(Some(""), text),
                 new_bytes.map_or(Some(""), text),

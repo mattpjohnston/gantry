@@ -708,6 +708,7 @@ async fn the_real_driver_can_destroy_what_an_earlier_daemon_booted() -> TestResu
 struct FaultyBackend {
     inner: Arc<FakeBackend>,
     panic_screenshot_for: Mutex<Option<String>>,
+    panic_screenshot_except: Mutex<Option<String>>,
     panic_destroy_for: Mutex<Option<String>>,
 }
 
@@ -716,6 +717,7 @@ impl FaultyBackend {
         Self {
             inner,
             panic_screenshot_for: Mutex::new(None),
+            panic_screenshot_except: Mutex::new(None),
             panic_destroy_for: Mutex::new(None),
         }
     }
@@ -757,7 +759,13 @@ impl VmBackend for FaultyBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_deref()
-            == Some(handle.vm_id.as_str());
+            == Some(handle.vm_id.as_str())
+            || self
+                .panic_screenshot_except
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref()
+                .is_some_and(|keep| handle.vm_id != keep);
         if should_panic {
             std::panic::resume_unwind(Box::new("injected screenshot panic"));
         }
@@ -830,12 +838,13 @@ impl GuestConnector for MalformedGuest {
             match kind {
                 MalformedFrame::InvalidMagic => {
                     let _ = guest
-                        .write_all(b"NOPE\x01\x00\x00\x00\x00\x00\x00\x00")
+                        .write_all(b"NOPE\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
                         .await;
                 }
                 MalformedFrame::OversizedLength => {
-                    let mut hdr = b"GNTR\x01\x01\x00\x00\x00\x00".to_vec();
-                    hdr.extend_from_slice(&u32::MAX.to_be_bytes());
+                    let hdr = [
+                        b'G', b'N', b'T', b'R', 1, 1, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+                    ];
                     let _ = guest.write_all(&hdr).await;
                 }
                 MalformedFrame::InvalidJson => {
@@ -995,15 +1004,20 @@ async fn malformed_guest_frames_on_one_lease_do_not_affect_sibling_leases() -> T
         start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
 
     let sibling = create_via_client(&client, Some("healthy")).await?;
-    for key in ["bad-magic", "bad-oversized", "bad-json"] {
+    for (key, expected_detail) in [
+        ("bad-magic", "invalid frame magic"),
+        ("bad-oversized", "payload exceeds 4 MiB"),
+        ("bad-json", "invalid stream frame or control envelope"),
+    ] {
         let bad = create_via_client(&client, Some(key)).await?;
         let req: DaemonRequest = serde_json::from_value(exec(&bad, "true", json!({})))?;
-        let exit_code = match client.request(&req).await {
-            Ok(DaemonResponse::ExecFinished(res)) => res.exit_code,
-            Err(err) => err.exit_code,
+        let (exit_code, detail) = match client.request(&req).await {
+            Ok(DaemonResponse::ExecFinished(res)) => (res.exit_code, res.detail),
+            Err(err) => (err.exit_code, err.message),
             Ok(other) => return Err(format!("{key}: unexpected response: {other:?}").into()),
         };
-        assert_eq!(exit_code, GantryExitCode::Undetermined, "{key}");
+        assert_eq!(exit_code, GantryExitCode::Undetermined, "{key}: {detail}");
+        assert!(detail.contains(expected_detail), "{key}: {detail}");
     }
 
     let exec_b: DaemonRequest = serde_json::from_value(exec(&sibling, "echo alive", json!({})))?;
@@ -1011,6 +1025,84 @@ async fn malformed_guest_frames_on_one_lease_do_not_affect_sibling_leases() -> T
         DaemonResponse::ExecFinished(res) => {
             assert_eq!(res.exit_code, GantryExitCode::Ok);
             assert_eq!(res.stdout, "alive\n");
+        }
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    }
+
+    stop_containment_server(&client, server).await
+}
+
+#[tokio::test]
+async fn a_panicking_screenshot_inside_a_run_destroys_its_vm_and_saves_an_undetermined_receipt()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(FaultyBackend::new(Arc::default()));
+    let guest = Arc::new(FakeGuest::default());
+    let (client, server, _) =
+        start_containment_server(tmp.path(), Arc::clone(&backend), guest).await?;
+
+    let sibling = create_via_client(&client, Some("healthy-sibling")).await?;
+    *backend
+        .panic_screenshot_except
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(sibling.lease_id.clone());
+
+    let run_spec = spec(
+        json!([{"kind": "screenshot", "name": "boom", "source": "host"}]),
+        json!({"idempotency_key": "panic-run"}),
+    );
+    let run_req: DaemonRequest = serde_json::from_value(json!({"type": "run", "spec": run_spec}))?;
+    let err = client
+        .request(&run_req)
+        .await
+        .err()
+        .ok_or("expected panicked run to return undetermined error")?;
+    let receipt = err.receipt.as_deref().ok_or("missing receipt")?;
+    assert_eq!(err.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(receipt.exit_code, 3);
+    assert!(receipt.host_observed.destroyed);
+    let artifacts = receipt
+        .host_observed
+        .artifact_dir
+        .as_ref()
+        .ok_or("missing artifact_dir")?;
+    let saved: gantry_vm::GantryReceipt =
+        serde_json::from_slice(&fs::read(artifacts.join("receipt.json"))?)?;
+    assert_eq!(&saved, receipt);
+
+    let store = LeaseStore::open(tmp.path().join("state"))?;
+    let run_lease = store
+        .get(&receipt.lease_id)?
+        .ok_or("missing run lease in store")?;
+    assert_eq!(run_lease.state, LeaseState::Released);
+    assert_eq!(runtime_files(&run_lease)?, NO_FILES);
+    assert_eq!(run_lease.pid, None);
+
+    // A sequential retry after release creates a fresh run lease and still returns exit 3
+    // (never `InfraFailed` 70 from an abandoned lease left `Running`).
+    let retry = client
+        .request(&run_req)
+        .await
+        .err()
+        .ok_or("expected retry of panicked keyed run to return undetermined")?;
+    let retry_receipt = retry.receipt.as_deref().ok_or("missing retry receipt")?;
+    assert_eq!(retry.exit_code, GantryExitCode::Undetermined);
+    assert_eq!(retry_receipt.exit_code, 3);
+    assert!(retry_receipt.host_observed.destroyed);
+    assert_ne!(retry_receipt.lease_id, receipt.lease_id);
+    assert_eq!(
+        store
+            .get(&retry_receipt.lease_id)?
+            .ok_or("missing retry lease")?
+            .state,
+        LeaseState::Released
+    );
+
+    let exec_b: DaemonRequest = serde_json::from_value(exec(&sibling, "echo ok", json!({})))?;
+    match client.request(&exec_b).await? {
+        DaemonResponse::ExecFinished(res) => {
+            assert_eq!(res.exit_code, GantryExitCode::Ok);
+            assert_eq!(res.stdout, "ok\n");
         }
         other => return Err(format!("unexpected response: {other:?}").into()),
     }

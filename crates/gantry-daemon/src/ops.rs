@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gantry_guest_protocol::{AgentRequest, DesktopState, GuestClient};
 use gantry_vm::{
-    GantryExitCode, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode, ScreenshotEvidence,
-    ScreenshotSource, check_owner_permission, now_epoch_secs,
+    GantryExitCode, GuestOs, LeaseState, RunSpec, RunStep, ScreenshotCaptureMode,
+    ScreenshotEvidence, ScreenshotSource, check_owner_permission, now_epoch_secs,
 };
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
@@ -140,7 +140,13 @@ impl LeaseManager {
                 fs::create_dir(&export)?;
                 let work = async {
                     guest::sync_out(&client, &guest_dir, &export).await?;
-                    guest::write_diff(&baseline_dir, &export, &diff_path).await
+                    guest::write_diff(
+                        &baseline_dir,
+                        &export,
+                        &diff_path,
+                        held.lease.os != GuestOs::Windows,
+                    )
+                    .await
                 };
                 let diff_bytes = self.operate(&held, work).await;
                 fs::remove_dir_all(&export)?;
@@ -336,13 +342,14 @@ impl LeaseManager {
         })
     }
 
-    async fn create_lease(&self, spec: &RunSpec) -> Result<DaemonResponse, DaemonError> {
-        let mut reservation = self.reserve(spec).await?;
+    async fn create_lease(self: &Arc<Self>, spec: &RunSpec) -> Result<DaemonResponse, DaemonError> {
+        let reservation = self.reserve(spec).await?;
         let created = reservation.created;
-        if created && let Err(err) = self.start(&mut reservation, spec).await {
-            return Err(self.abandon(&mut reservation, spec, err).await);
-        }
-        let mut held = reservation.held;
+        let mut held = if created {
+            self.start_or_abandon(reservation, spec).await?
+        } else {
+            reservation.held
+        };
         if held.lease.state != LeaseState::Ready {
             return Err(DaemonError::infra(format!(
                 "lease `{}` of an earlier request with this key ended before it could be used",

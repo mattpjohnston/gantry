@@ -156,7 +156,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// Runs `fut` in its own task so a panic unwinds cleanly without crashing the daemon,
 /// while aborting the task if this future is cancelled (e.g., on server abort/shutdown timeout).
-async fn spawn_contained<T: Send + 'static>(
+pub(crate) async fn spawn_contained<T: Send + 'static>(
     fut: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     let mut task = AbortOnDrop(tokio::spawn(fut));

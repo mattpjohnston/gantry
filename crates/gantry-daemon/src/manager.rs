@@ -431,7 +431,11 @@ impl LeaseManager {
         self.hold_slot(self.slot(lease_id), lease_id).await
     }
 
-    async fn hold_slot(&self, slot: Arc<Slot>, lease_id: &str) -> Result<Held, DaemonError> {
+    pub(crate) async fn hold_slot(
+        &self,
+        slot: Arc<Slot>,
+        lease_id: &str,
+    ) -> Result<Held, DaemonError> {
         let vm = Arc::clone(&slot.vm).lock_owned().await;
         let lease = self.lease(lease_id)?;
         Ok(Held {
@@ -861,6 +865,48 @@ impl LeaseManager {
             biased;
             result = poll_desktop_ready(&*backend, &handle, client, &probe, observed) => result,
             () = expired => Ok(()),
+        }
+    }
+
+    /// Boots a newly created lease inside a panic-contained task. On failure or panic,
+    /// tears down/abandons the lease and returns the error with a saved receipt.
+    pub(crate) async fn start_or_abandon(
+        self: &Arc<Self>,
+        mut reservation: Reservation,
+        spec: &RunSpec,
+    ) -> Result<Held, DaemonError> {
+        let lease_id = reservation.held.lease.lease_id.clone();
+        let slot = Arc::clone(&reservation.held.slot);
+        let boot = reservation.boot.clone();
+        let started = crate::server::spawn_contained({
+            let manager = Arc::clone(self);
+            let spec = spec.clone();
+            async move {
+                let result = manager.start(&mut reservation, &spec).await;
+                (reservation, result)
+            }
+        })
+        .await;
+        match started {
+            Ok((reservation, Ok(()))) => Ok(reservation.held),
+            Ok((mut reservation, Err(err))) => Err(self.abandon(&mut reservation, spec, err).await),
+            Err(err) => {
+                eprintln!("gantryd: start task for lease {lease_id} panicked: {err}");
+                slot.stop.set();
+                let held = self.hold_slot(slot, &lease_id).await?;
+                let mut reservation = Reservation {
+                    held,
+                    created: true,
+                    boot,
+                };
+                Err(self
+                    .abandon(
+                        &mut reservation,
+                        spec,
+                        DaemonError::undetermined("internal error while starting VM"),
+                    )
+                    .await)
+            }
         }
     }
 

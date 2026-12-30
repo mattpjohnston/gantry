@@ -518,6 +518,14 @@ impl LeaseStore {
         })
     }
 
+    /// Opens a lease store without creating any directories.
+    pub fn open_read_only(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            proc_root: PathBuf::from("/proc"),
+        }
+    }
+
     /// Checks PIDs against a procfs mounted somewhere other than `/proc`.
     #[must_use]
     pub fn with_proc_root(mut self, proc_root: impl Into<PathBuf>) -> Self {

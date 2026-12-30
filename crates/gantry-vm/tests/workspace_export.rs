@@ -341,10 +341,24 @@ fn extraction_ensures_owner_rw_and_strips_sticky_bit() -> Result {
 #[test]
 fn rejects_pax_sparse_expansion_headers() -> Result {
     let dest = tempdir()?;
-    for record in [
-        b"20 GNU.sparse.major=1\n".as_slice(),
-        b"26 GNU.sparse.realsize=9999\n".as_slice(),
+    for (record, expected_key) in [
+        (
+            b"22 GNU.sparse.major=1\n".as_slice(),
+            b"GNU.sparse.major".as_slice(),
+        ),
+        (
+            b"28 GNU.sparse.realsize=9999\n".as_slice(),
+            b"GNU.sparse.realsize".as_slice(),
+        ),
     ] {
+        // Prove the fixture parses as a valid PAX record before testing sparse-key rejection.
+        let mut parsed = tar::PaxExtensions::new(record);
+        let first = parsed
+            .next()
+            .ok_or_else(|| io::Error::other("missing PAX record"))??;
+        assert_eq!(first.key_bytes(), expected_key);
+        assert!(parsed.next().is_none());
+
         let tar = archive(&[("ext", EntryType::XHeader, 0o644, record), file("payload")])?;
         assert!(extract_workspace_confined(&tar, dest.path(), options()).is_err());
         assert_eq!(fs::read_dir(dest.path())?.count(), 0);
@@ -404,21 +418,53 @@ fn unified_diff_reports_executable_mode_changes_only() -> Result {
     assert_eq!(
         diff,
         "\
---- a/bin
-+++ b/bin
+diff --git a/bin b/bin
+old mode 100644
+new mode 100755
+diff --git a/both.sh b/both.sh
 old mode 100644
 new mode 100755
 --- a/both.sh
 +++ b/both.sh
-old mode 100644
-new mode 100755
 @@ -1 +1 @@
 -a
 +b
---- a/script.sh
-+++ b/script.sh
+diff --git a/script.sh b/script.sh
 old mode 100644
 new mode 100755
+"
+    );
+
+    // Verify the generated patch is valid according to `git apply --stat`.
+    let mut child = std::process::Command::new("git")
+        .args(["apply", "--stat"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        io::Write::write_all(&mut stdin, diff.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "git apply --stat failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // When `compare_modes` is false (e.g., Windows guests), mode-only changes are omitted.
+    let no_modes = WorkspaceOptions {
+        compare_modes: false,
+        ..options()
+    };
+    assert_eq!(
+        compute_host_diff(old.path(), new.path(), no_modes)?,
+        "\
+--- a/both.sh
++++ b/both.sh
+@@ -1 +1 @@
+-a
++b
 "
     );
     Ok(())
