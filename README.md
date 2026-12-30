@@ -1,6 +1,6 @@
 # Gantry
 
-Agent-native, multi-OS ephemeral VM platform (Linux, Windows 11 Pro, and macOS) with optional Cede host-budget admission (first-class `Direct` fallback), host-observed receipts, and optional zero-ingress GitHub Actions Scale Set CI.
+Agent-native, multi-OS ephemeral VM platform running Linux (Cloud Hypervisor) and Windows 11 Pro (QEMU `q35` + OVMF Secure Boot + `swtpm`) on Linux KVM today, with Apple Silicon `Virtualization.framework` planned for Milestone 2 and optional zero-ingress GitHub Actions Scale Set CI planned for Milestone 4. Optional Cede host-budget admission with first-class `Direct` fallback and host-observed receipts.
 
 ## Architecture: One Control Plane, Three Native OS Drivers
 
@@ -8,7 +8,7 @@ Gantry shares **one agent-native lease, policy, guest-RPC, and receipt control p
 
 | Guest Target | Native Driver | Storage & Clone | Guest Control & Display |
 |---|---|---|---|
-| **Linux** (headless CI & agent sandboxes) | **Cloud Hypervisor** (Linux KVM) | Raw ext4 on `btrfs` with mandatory `FICLONE` reflinks (`image_type: "Raw"`) | `virtio-vsock` guest agent; `none` (no NIC), `mediated` (`vsock` brokers), or `filtered` (`nftables`); optional PID-1 `<1 s` template in M2 |
+| **Linux** (headless CI & agent sandboxes) | **Cloud Hypervisor** (Linux KVM) | Raw ext4 on `btrfs` with mandatory `FICLONE` reflinks (`image_type: "Raw"`) | `virtio-vsock` guest agent; `none` (no NIC) today; `mediated` brokers (M3) and `filtered` enforcement (M4); optional PID-1 `<1 s` template in M2 |
 | **Windows 11 Pro & Desktop GUI** (on Linux KVM) | **QEMU `q35` + OVMF Secure Boot + `swtpm`** | Per-lease `qcow2` overlay + private `nvram.qcow2` + isolated `swtpm` | Session 0 service + Session 1 standard-user desktop helper (kills `schtasks`) + host QMP `screendump` |
 | **macOS 27 & Linux `arm64`** (Apple Silicon, M2) | Signed Swift **`gantry-vz-helper`** (`Virtualization.framework`) | macOS 27 `DiskImageKit` stacked overlays + `VZMacGuestProvisioningOptions` | `LaunchDaemon` + `LaunchAgent` (ScreenCaptureKit) over `VZVirtioSocketDevice`, global 2-VM macOS cap |
 
@@ -21,7 +21,7 @@ Gantry shares **one agent-native lease, policy, guest-RPC, and receipt control p
 ## Current Status (Milestone 1 Complete & Verified)
 
 Implemented across all 7 workspace crates and verified live on `ws` (Live Proofs 1–4):
-- **`gantry-guest-protocol`** — Framed RPC over `virtio-vsock` (Linux) and `virtio-serial` / signed `viosock` (Windows).
+- **`gantry-guest-protocol`** — Framed RPC over `virtio-vsock` (Linux) and `virtio-serial` (Windows; generic dialer abstraction for future transports).
 - **`gantry-guest-agent`** — Static Linux `musl` guest agent and split Windows Session 0 service + Session 1 standard-user desktop helper (visible GUI launch, DXGI capture, explicit desktop states).
 - **`gantry-vm`** — Multi-OS `VmBackend` trait (`BootSpec`, `NetworkSpec::None|Mediated|Filtered`, `DisplaySpec`, `ClonePolicy::ReflinkOnly`), Cloud Hypervisor v54+ driver (`image_type: "Raw"`, bounded boot timeouts, `pidfd` + Cede-safe teardown), QEMU `q35`+OVMF+`swtpm` driver (`pcie-root-port` + live QMP `screendump`), confined workspace export/diff, strict IPv6-dropped `nftables` ruleset generator, and durable JSON lease ledger (`gantry.receipt/v1`).
 - **`gantry-daemon` (`gantryd`)** — Owner-scoped lease lifecycle, idle/hard TTL reaping, crash reconciliation, optional Cede pause-aware deadlines, and first-class `Direct` fallback.

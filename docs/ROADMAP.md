@@ -5,7 +5,7 @@ Gantry is built in evidence-gated milestones. Each milestone closes a real opera
 ## Current baseline (Milestone 1 complete and verified on `ws`)
 
 - **Core crates & drivers:**
-  - `gantry-guest-protocol`: framed RPC over `virtio-vsock` (Linux) and `virtio-serial` / signed `viosock` (Windows).
+  - `gantry-guest-protocol`: framed RPC over `virtio-vsock` (Linux) and `virtio-serial` (Windows; generic dialer abstraction for future transports).
   - `gantry-guest-agent`: static Linux `musl` guest agent and split Windows Session 0 service + Session 1 standard-user auto-logon desktop helper (visible GUI launch, DXGI capture, explicit desktop lock/UAC state reporting, no `schtasks`).
   - `gantry-vm`: multi-OS `VmBackend` trait (`BootSpec::LinuxDirect`, `BootSpec::QemuUefi`, `BootSpec::MacOsVz`), NIC-less `NetworkSpec::None` and `NetworkSpec::Mediated`, `ClonePolicy::ReflinkOnly`, Cloud Hypervisor v54+ driver (`image_type: "Raw"`, bounded `vm.create`/`vm.boot` timeouts, optional Cede scope wrapping with `pidfd` + `cede cancel`/`inspect` teardown), foreground QEMU `q35` + OVMF Secure Boot (`smm=on`, `cfi.pflash01` secure) + `swtpm` 2.0 driver with `pcie-root-port` bridge and live QMP `screendump`, confined workspace export/diff (dropping `.git` and `.mcp.json`), strict IPv6-dropped per-VM `nftables` generator, and locked durable `LeaseStore` (`gantry.receipt/v1`).
   - `gantry-daemon` (`gantryd`): owner-scoped lease lifecycle, idle/hard TTL reaping, crash reconciliation, optional Cede pause-aware deadlines, and first-class `Direct` (`FallbackHost`) admission when Cede is absent.
@@ -102,7 +102,7 @@ Acceptance criteria:
 - `#![forbid(unsafe_code)]`, zero `unwrap`/`expect`/`panic`, external black-box tests in `tests/`.
 - Zero hard dependency on Cede: `AdmissionWrapper::Direct` (`FallbackHost`) remains first-class alongside optional Cede admission (`--stop-on-disconnect`).
 - `NetworkSpec::None` and `NetworkSpec::Mediated` never attach a guest NIC.
-- `NetworkSpec::Filtered` drops all IPv6 and never opens DNS in offline mode.
+- `NetworkSpec::Filtered` rulesets drop all IPv6 and never open DNS in offline mode (`gantryd` rejects live `filtered` mode with exit `77` until M4 enforcement lands).
 - Cloud Hypervisor root disks declare `"image_type": "Raw"` explicitly and default to `ClonePolicy::ReflinkOnly`.
 - Honest exit codes (`3` undetermined never folds into `0`).
 - Secrets, JIT configs, and URL query strings stay redacted in debug output, errors, and receipts.

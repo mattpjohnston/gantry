@@ -1,6 +1,6 @@
 # Gantry product principles
 
-Gantry is an open-source, multi-OS disposable virtual machine runtime for coding agents, local cross-OS testing, and optional zero-ingress GitHub Actions CI. It runs one agent-facing control plane over three native hypervisor drivers: Cloud Hypervisor for Linux, QEMU `q35` with OVMF Secure Boot and `swtpm` for Windows 11 Pro and desktop Linux, and a signed Swift `Virtualization.framework` helper for macOS and Linux `arm64` on Apple Silicon.
+Gantry is an open-source, multi-OS disposable virtual machine runtime for coding agents and local cross-OS testing (with optional zero-ingress GitHub Actions CI planned for M4). It runs one agent-facing control plane on Linux KVM today — Cloud Hypervisor for Linux and QEMU `q35` with OVMF Secure Boot and `swtpm` for Windows 11 Pro and desktop Linux — with a signed Swift `Virtualization.framework` helper for macOS 27 and Linux `arm64` on Apple Silicon planned for Milestone 2 (`gantryd` currently rejects macOS guests).
 
 ## Core promise
 
@@ -8,7 +8,7 @@ Gantry is an open-source, multi-OS disposable virtual machine runtime for coding
 - Give agents one consistent CLI and JSON contract across Linux, Windows 11, and macOS guests without SSH hacks, `schtasks` workarounds, or shared singleton VMs.
 - Keep leases owned by a logical run ID with idempotency keys, idle timers, hard TTLs, and host crash reconciliation so an agent crash or context compaction never leaks a running VM.
 - Separate host-observed facts (limits, timing, QMP screenshots, host-computed diffs, teardown) from untrusted guest claims (guest exit codes, stdout, stderr).
-- Return unambiguous process exit codes (`0` ok, `1` guest nonzero, `2` usage, `3` undetermined, `70` infra failed, `75` deferred, `77` policy denied, `124` timed out) paired with `outcome.kind` in `gantry.receipt/v1`.
+- Return unambiguous process exit codes (`0` ok, `1` guest nonzero, `2` usage, `3` undetermined, `70` infra failed, `75` deferred, `77` policy denied, `124` timed out) paired with `outcome_kind` in `gantry.receipt/v1`.
 - Refuse silent degradation. Fail closed when copy-on-write cloning is unavailable under `ReflinkOnly`, when Cede or fallback admission defers capacity, or when an unowned post-restart VM cannot report a real exit code.
 
 ## Explicit non-goals

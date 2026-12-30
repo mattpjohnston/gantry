@@ -15,7 +15,7 @@ Keep machine JSON on stdout and human diagnostics on stderr when `--json` is set
 - Respect the user's terminal font and colour scheme. Never rely on colour, ANSI art, or column position alone to convey state.
 - Print explicit units (MiB, GiB, ms, s) attached to numbers and keep lease IDs, file paths, and copyable commands plain without decorative punctuation.
 - Make active and recent leases discoverable after an agent crash or context compaction via `gantry lease list --owner <run_id> --json` (or `gantry vm list --json` for named workstation VMs).
-- Keep `--keep-on-fail` stopped on disk rather than paused in RAM so failed runs do not starve a workstation.
+- Keep `--keep-on-fail-secs` stopped on disk rather than paused in RAM so failed runs do not starve a workstation.
 
 ## Screenshots and host-observed evidence
 
