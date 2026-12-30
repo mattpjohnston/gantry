@@ -414,10 +414,8 @@ fn assert_io_context(result: Result<(), VmError>, name: &str, subject: &str) -> 
     let Err(VmError::Io { op, source }) = result else {
         return Err(format!("expected VmError::Io for {name}/{subject}, got {result:?}").into());
     };
-    assert!(
-        op.contains(name) && op.contains(subject),
-        "expected template `{name}` and `{subject}` in `{op}`"
-    );
+    let expected = format!("({name}: {subject})");
+    assert!(op.contains(&expected), "expected `{expected}` in `{op}`");
     assert!(
         source.raw_os_error().is_some(),
         "expected raw OS errno to be preserved, got {source:?}"
