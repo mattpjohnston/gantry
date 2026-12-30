@@ -9,7 +9,6 @@ Callers
   ├── Agents & humans: `gantry` CLI (`--json`, exit codes 0/1/2/3/70/75/77/124) + optional thin MCP (≤4 tools)
   ├── Remote (M4):     `gantry daemon stdio` (zero listening ports over SSH / `pair-transport`)
   └── GitHub CI (M4):  outbound-only Scale Set adapter (`gantry-scaleset` or Go `actions/scaleset`)
-                       (Future OAP Orb/VM coupling remains open / undecided until OAP reaches Orbs.)
                          │
                          ▼
 gantryd Control Plane (unprivileged Rust, declarative policy)

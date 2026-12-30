@@ -14,7 +14,7 @@ Gantry is an open-source, multi-OS disposable virtual machine runtime for coding
 ## Explicit non-goals
 
 - Gantry does not own whole-host memory or PSI scheduling. Cede decides when a host can afford a VM when installed and enabled; `Direct` (`FallbackHost`) remains first-class with zero hard dependency on Cede.
-- Gantry does not orchestrate coding agent sessions, choose LLM models, hold provider credentials, or publish pull requests. Open Agent Platform (OAP) owns those tasks, and future OAP Orb/VM coupling remains explicitly open and undecided until OAP reaches Orbs.
+- Gantry does not orchestrate coding agent sessions, choose LLM models, hold provider credentials, or publish pull requests. OAP Orb/VM coupling is not planned; Gantry stays independent behind its CLI, `--json`, and local Unix-socket contracts.
 - Gantry does not grade adversarial fault packs or decide application correctness. ProofRig owns withheld-schedule grading, and repo verification skills own app checks.
 - Gantry does not replace historical host performance investigation. Baro owns telemetry and slowdown forensics.
 - Gantry does not force one hypervisor to run every OS, does not ship an embedded JS runtime or live RW host bind mounts, and does not default to live RAM forking across active workloads.
