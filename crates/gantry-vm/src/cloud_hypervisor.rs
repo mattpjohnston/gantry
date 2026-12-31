@@ -1235,17 +1235,21 @@ fn parse_cede_job_report(raw: &str) -> Result<(CedeJobState, Option<VmExitStatus
     let exit_status = if job_state == CedeJobState::Stopped {
         match outcome_kind {
             "exited" => outcome["code"]
-                .as_i64()
-                .and_then(|code| i32::try_from(code).ok())
-                .filter(|code| *code >= 0)
+                .as_u64()
+                .and_then(|code| u8::try_from(code).ok())
+                .map(i32::from)
                 .map(|code| VmExitStatus {
                     code,
                     clean_shutdown: code == 0,
                 }),
-            "signaled" => Some(VmExitStatus {
-                code: -1,
-                clean_shutdown: false,
-            }),
+            "signaled" => outcome["signal"]
+                .as_i64()
+                .and_then(|sig| i32::try_from(sig).ok())
+                .filter(|sig| *sig > 0)
+                .map(|_| VmExitStatus {
+                    code: -1,
+                    clean_shutdown: false,
+                }),
             _ => None,
         }
     } else {
@@ -2814,12 +2818,37 @@ fn adopt_child_stderr(stderr: std::process::ChildStderr) -> std::io::Result<Chil
     }
 }
 
+/// Keeps a `Child` tracked by `ORPHAN_CHILDREN` if its cleanup closure unwinds early.
+struct ChildDropGuard(Option<Child>);
+
+impl Drop for ChildDropGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            reap_or_track_orphan(child);
+        }
+    }
+}
+
 /// Kills and reaps a `cede run` child whose stderr could not be adopted, within [`STOP_GRACE`].
+///
+/// Runs on a blocking task with `std::time` / `std::thread::sleep` so it stays cancellation-safe
+/// if `boot()` is dropped and does not depend on Tokio's I/O or timer drivers.
 ///
 /// Returns diagnostic detail when killing or reaping fails, or when the child outlives the grace
 /// period (in which case it is moved to `ORPHAN_CHILDREN` so later calls can still reap it).
-async fn cleanup_lost_client(mut child: Child) -> Option<String> {
+async fn cleanup_lost_client(child: Child) -> Option<String> {
+    let task = tokio::task::spawn_blocking(move || cleanup_lost_client_blocking(child));
+    match task.await {
+        Ok(note) => note,
+        Err(join_err) => Some(format!("cleanup task failed: {join_err}")),
+    }
+}
+
+fn cleanup_lost_client_blocking(child: Child) -> Option<String> {
+    let mut guard = ChildDropGuard(Some(child));
+    let child = guard.0.as_mut()?;
     if matches!(child.try_wait(), Ok(Some(_))) {
+        guard.0.take();
         return None;
     }
     let kill_err = match child.kill() {
@@ -2831,20 +2860,25 @@ async fn cleanup_lost_client(mut child: Child) -> Option<String> {
         Some(note) => format!("{note}; {msg}"),
         None => msg,
     };
-    let deadline = tokio::time::Instant::now() + STOP_GRACE;
+    let deadline = std::time::Instant::now() + STOP_GRACE;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return kill_err,
+            Ok(Some(_)) => {
+                guard.0.take();
+                return kill_err;
+            }
             Ok(None) => {
-                if tokio::time::Instant::now() >= deadline {
-                    reap_or_track_orphan(child);
+                if std::time::Instant::now() >= deadline {
+                    if let Some(child) = guard.0.take() {
+                        reap_or_track_orphan(child);
+                    }
                     let msg = format!(
                         "child did not exit within {}s after SIGKILL",
                         STOP_GRACE.as_secs()
                     );
                     return Some(combine(kill_err, msg));
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(wait_err) => {
                 let msg = format!("wait failed: {wait_err}");

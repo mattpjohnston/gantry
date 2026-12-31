@@ -726,8 +726,9 @@ impl LeaseStore {
     /// Records that a failed VM is stopped and its disk is kept for `keep_on_fail_secs`.
     ///
     /// `LeaseStore` is a pure filesystem ledger without hypervisor or Cede access. Callers
-    /// (such as `gantryd`) must prove VMM, helper, and Cede shutdown via
-    /// [`crate::VmBackend::destroy`] before calling this method: retiring clears `pid`, `aux_pid`,
+    /// (such as `gantryd`) must preserve the disk via [`crate::preserve_runtime_files_for_forensics`]
+    /// first, then prove VMM, helper, and Cede shutdown via [`crate::VmBackend::destroy`] (which
+    /// deletes the original disk), before calling this method: retiring clears `pid`, `aux_pid`,
     /// `pid_start_ticks`, `aux_pid_start_ticks`, `cede_job_id`, `launch_mode`, `instance_id`, and
     /// `boot_id`, so the ledger cannot track those resources afterward.
     ///
@@ -752,8 +753,9 @@ impl LeaseStore {
     /// Like [`Self::mark_kept_for_forensics`], but also for a lease that is being torn down.
     ///
     /// `LeaseStore` is a pure filesystem ledger without hypervisor or Cede access. Callers
-    /// (such as `gantryd`) must prove VMM, helper, and Cede shutdown via
-    /// [`crate::VmBackend::destroy`] before calling this method: retiring clears `pid`, `aux_pid`,
+    /// (such as `gantryd`) must preserve the disk via [`crate::preserve_runtime_files_for_forensics`]
+    /// first, then prove VMM, helper, and Cede shutdown via [`crate::VmBackend::destroy`] (which
+    /// deletes the original disk), before calling this method: retiring clears `pid`, `aux_pid`,
     /// `pid_start_ticks`, `aux_pid_start_ticks`, `cede_job_id`, `launch_mode`, `instance_id`, and
     /// `boot_id`, so the ledger cannot track those resources afterward.
     ///

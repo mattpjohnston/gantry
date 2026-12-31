@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 //! Self-contained template boot smoke tests for Cloud Hypervisor and QEMU UEFI backends.
 
 use std::collections::BTreeMap;

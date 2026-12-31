@@ -2137,6 +2137,33 @@ async fn wait_after_cede_client_disconnect_fails_closed_without_vmm_exit_status(
             })
             .to_string(),
         ),
+        (
+            "exited with code above u8",
+            json!({
+                "schema": 3,
+                "outcome": {"kind": "exited", "code": 256},
+                "view": {"stale": false, "state": "completed"},
+            })
+            .to_string(),
+        ),
+        (
+            "signaled without signal",
+            json!({
+                "schema": 3,
+                "outcome": {"kind": "signaled"},
+                "view": {"stale": false, "state": "completed"},
+            })
+            .to_string(),
+        ),
+        (
+            "signaled with zero signal",
+            json!({
+                "schema": 3,
+                "outcome": {"kind": "signaled", "signal": 0},
+                "view": {"stale": false, "state": "completed"},
+            })
+            .to_string(),
+        ),
     ];
 
     for (label, report) in cases {
@@ -2156,7 +2183,23 @@ async fn wait_after_cede_client_disconnect_fails_closed_without_vmm_exit_status(
             "{label}: unexpected error {err:?}"
         );
 
-        // The child stays owned on error so `destroy()` can still clean up afterward.
+        // Retry wait() with a valid outcome to prove ownership survived the failed wait().
+        let valid = json!({
+            "schema": 3,
+            "outcome": {"kind": "exited", "code": 7},
+            "view": {"stale": false, "state": "completed"},
+        })
+        .to_string();
+        fs::write(host.path("inspect"), valid)?;
+        assert_eq!(
+            host.backend.wait(&handle).await?,
+            VmExitStatus {
+                code: 7,
+                clean_shutdown: false,
+            },
+            "{label}"
+        );
+
         fs::remove_file(host.path("inspect"))?;
         host.backend.destroy(&handle).await?;
         assert!(!handle.primary_disk_path.exists(), "{label}");
