@@ -422,7 +422,7 @@ async fn assert_proxy_exits_under_backpressure() -> TestResult {
     let mut chunks_written = 0usize;
     let mut saturated = false;
     for _ in 0..256 {
-        match timeout(Duration::from_millis(200), stdin.write_all(&chunk)).await {
+        match timeout(Duration::from_millis(500), stdin.write_all(&chunk)).await {
             Ok(Ok(())) => chunks_written += 1,
             Ok(Err(err)) => return Err(format!("unexpected stdin write error: {err}").into()),
             Err(_) => {

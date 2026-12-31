@@ -727,8 +727,9 @@ impl LeaseManager {
     ///
     /// Before calling `backend.boot()`, `start` persists `LeaseState::Booting`, `boot_id`, and
     /// the planned `launch_mode` to the ledger. If the daemon crashes before the driver writes its
-    /// launch reservation while the clean prepared `.instance.json` is intact and `boot_id`
-    /// matches, recovery proves no VMM started and releases the lease. If that marker is missing
+    /// launch reservation while the clean prepared `.instance.json` is intact (same `instance_id`,
+    /// naming no boot, PIDs, Cede job, or pending flags) and the lease records only the planned
+    /// `boot_id`, recovery proves no VMM started and releases the lease. If that marker is missing
     /// or unverifiable for a planned Cede launch, or once the driver records its launch
     /// reservation without a spawned PID or Cede job ID, recovery intentionally fails closed
     /// (`LeaseState::Destroying`, disk preserved, committed memory retained), requiring manual
