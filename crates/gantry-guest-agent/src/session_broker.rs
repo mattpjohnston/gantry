@@ -7,6 +7,7 @@ use gantry_guest_protocol::{
     ProtocolErrorCode as Code, read_frame, write_frame,
 };
 use std::{
+    collections::BTreeSet,
     fmt,
     fs::OpenOptions,
     io::{self, Write},
@@ -24,6 +25,8 @@ use tokio::{
 const IO_LIMIT: Duration = Duration::from_secs(5);
 pub const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 const BAD: io::ErrorKind = io::ErrorKind::InvalidData;
+const TOKEN_HEX_LEN: u32 = 64;
+const TOKEN_WITH_SESSION_LEN: u32 = 68;
 
 pub struct BootToken([u8; 32]);
 
@@ -82,6 +85,9 @@ impl From<Response> for DesktopReply {
 
 #[async_trait]
 pub trait Desktop: Send + Sync {
+    fn session_id(&self) -> Option<u32> {
+        None
+    }
     fn probe(&self) -> DesktopState;
     async fn handle(&self, request: Request) -> DesktopReply;
 }
@@ -94,6 +100,17 @@ struct Status {
     calls: Option<mpsc::Sender<Call>>,
     stop: Option<oneshot::Sender<()>>,
     locked: bool,
+    session_id: Option<u32>,
+    locked_sessions: BTreeSet<u32>,
+}
+
+impl Status {
+    fn is_locked(&self) -> bool {
+        self.locked
+            || self
+                .session_id
+                .is_some_and(|sid| self.locked_sessions.contains(&sid))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +123,8 @@ impl Default for SessionBroker {
             calls: None,
             stop: None,
             locked: false,
+            session_id: None,
+            locked_sessions: BTreeSet::new(),
         })))
     }
 }
@@ -117,6 +136,7 @@ impl Drop for Connection<'_> {
         let mut status = self.0.status();
         status.calls = None;
         status.stop = None;
+        status.session_id = None;
         status.state = DesktopState::ServiceReady;
     }
 }
@@ -134,6 +154,10 @@ impl SessionBroker {
         self.status().state
     }
 
+    pub fn active_session(&self) -> Option<u32> {
+        self.status().session_id
+    }
+
     pub fn service_ready(&self) {
         let mut status = self.status();
         if status.state == DesktopState::Booting {
@@ -146,7 +170,25 @@ impl SessionBroker {
         let mut status = self.status();
         status.locked = locked;
         if status.stop.is_some() {
-            status.state = if locked {
+            status.state = if status.is_locked() {
+                DesktopState::DesktopLocked
+            } else {
+                DesktopState::UserLoggedOn
+            };
+        }
+    }
+
+    /// Records lock state for one Windows session without disturbing helpers
+    /// connected from other sessions.
+    pub fn set_locked_for_session(&self, session_id: u32, locked: bool) {
+        let mut status = self.status();
+        if locked {
+            status.locked_sessions.insert(session_id);
+        } else {
+            status.locked_sessions.remove(&session_id);
+        }
+        if status.stop.is_some() && status.session_id == Some(session_id) {
+            status.state = if status.is_locked() {
                 DesktopState::DesktopLocked
             } else {
                 DesktopState::UserLoggedOn
@@ -157,7 +199,18 @@ impl SessionBroker {
     pub fn disconnect(&self) {
         let mut status = self.status();
         status.stop.take();
+        status.session_id = None;
         status.state = DesktopState::ServiceReady;
+    }
+
+    /// Disconnects the active helper only if it belongs to `session_id`.
+    pub fn disconnect_session(&self, session_id: u32) {
+        let mut status = self.status();
+        if status.session_id == Some(session_id) {
+            status.stop.take();
+            status.session_id = None;
+            status.state = DesktopState::ServiceReady;
+        }
     }
 
     fn update(&self, state: DesktopState) -> io::Result<()> {
@@ -165,7 +218,7 @@ impl SessionBroker {
             return Err(BAD.into());
         }
         let mut status = self.status();
-        if status.stop.is_some() && !status.locked {
+        if status.stop.is_some() && !status.is_locked() {
             status.state = state;
         }
         Ok(())
@@ -190,16 +243,24 @@ impl SessionBroker {
     }
 
     pub async fn serve(&self, mut io: impl AsyncIo, token: &BootToken) -> io::Result<()> {
-        timeout(IO_LIMIT, async {
-            let mut input = [0; 64];
-            if io.read_u32().await? != 64 {
+        let session_id = timeout(IO_LIMIT, async {
+            let len = io.read_u32().await?;
+            if len != TOKEN_HEX_LEN && len != TOKEN_WITH_SESSION_LEN {
                 return Err(BAD.into());
             }
+            let mut input = [0; 64];
             io.read_exact(&mut input).await?;
             if !token.verify(&input) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            Ok::<_, io::Error>(())
+            let session_id = if len == TOKEN_WITH_SESSION_LEN {
+                let mut raw = [0; 4];
+                io.read_exact(&mut raw).await?;
+                Some(u32::from_be_bytes(raw))
+            } else {
+                None
+            };
+            Ok::<_, io::Error>(session_id)
         })
         .await??;
         let (tx, mut calls) = mpsc::channel(1);
@@ -211,7 +272,8 @@ impl SessionBroker {
             }
             status.calls = Some(tx);
             status.stop = Some(stop);
-            status.state = if status.locked {
+            status.session_id = session_id;
+            status.state = if status.is_locked() {
                 DesktopState::DesktopLocked
             } else {
                 DesktopState::UserLoggedOn
@@ -326,9 +388,17 @@ pub async fn serve_helper(
     token: &BootToken,
     desktop: impl Desktop,
 ) -> io::Result<()> {
+    let session_id = desktop.session_id();
     timeout(IO_LIMIT, async {
-        io.write_u32(64).await?;
-        io.write_all(token.encode().as_bytes()).await?;
+        let encoded = token.encode();
+        if let Some(session_id) = session_id {
+            io.write_u32(TOKEN_WITH_SESSION_LEN).await?;
+            io.write_all(encoded.as_bytes()).await?;
+            io.write_all(&session_id.to_be_bytes()).await?;
+        } else {
+            io.write_u32(TOKEN_HEX_LEN).await?;
+            io.write_all(encoded.as_bytes()).await?;
+        }
         io.flush().await?;
         if io.read_u8().await? != 1 {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));

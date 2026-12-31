@@ -39,7 +39,7 @@ win-custody = "=0.1.7"
 windows-acl = "0.3.0"
 windows-capture = "=2.0.1"
 windows-services = "0.101.0"
-winsafe = { version = "0.0.29", features = ["user"] }
+winsafe = { version = "0.0.29", features = ["user", "advapi"] }
 
 [dev-dependencies]
 anyhow.workspace = true

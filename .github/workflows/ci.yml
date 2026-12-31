@@ -42,6 +42,7 @@ jobs:
         with:
           toolchain: 1.101.0
           components: rustfmt, clippy
+          targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
         with:
           env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG

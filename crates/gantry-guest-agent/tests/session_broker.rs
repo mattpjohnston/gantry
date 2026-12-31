@@ -45,12 +45,17 @@ fn png() -> Vec<u8> {
 }
 
 struct DesktopStub {
+    session_id: Option<u32>,
     state: watch::Receiver<State>,
     launches: mpsc::UnboundedSender<(Request, oneshot::Receiver<()>)>,
 }
 
 #[async_trait]
 impl Desktop for DesktopStub {
+    fn session_id(&self) -> Option<u32> {
+        self.session_id
+    }
+
     fn probe(&self) -> State {
         *self.state.borrow()
     }
@@ -224,7 +229,11 @@ async fn persistent_host_observes_state_launches_and_streams_screenshots() -> Re
     let (helper, token, service) = pipe(&broker)?;
     let (probe, state) = watch::channel(State::DesktopReady);
     let (launches, mut started) = mpsc::unbounded_channel();
-    let desktop = DesktopStub { state, launches };
+    let desktop = DesktopStub {
+        session_id: None,
+        state,
+        launches,
+    };
     let helper = tokio::spawn(async move { serve_helper(helper, &token, desktop).await });
     wait_for_state(&host, State::DesktopReady).await?;
 
@@ -327,5 +336,140 @@ async fn check_screenshots(host: &GuestClient) -> Result<()> {
         }
     ));
     drop(stalled);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_unexpected_handshake_lengths_and_truncated_session_id() -> Result<()> {
+    let broker = SessionBroker::new();
+    broker.service_ready();
+
+    for advertised in [65_u32, 67_u32] {
+        let (mut peer, token, task) = pipe(&broker)?;
+        peer.write_u32(advertised).await?;
+        peer.write_all(token.encode().as_bytes()).await?;
+        peer.shutdown().await?;
+        assert!(matches!(
+            timeout(LIMIT, task).await??,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(broker.state(), State::ServiceReady);
+        assert_eq!(broker.active_session(), None);
+    }
+
+    // 68-byte handshake still checks token in constant time before trusting session ID.
+    let (mut peer, token, task) = pipe(&broker)?;
+    let mut wrong = token.encode().into_bytes();
+    wrong[0] = if wrong[0] == b'a' { b'b' } else { b'a' };
+    peer.write_u32(68).await?;
+    peer.write_all(&wrong).await?;
+    peer.write_all(&1_u32.to_be_bytes()).await?;
+    peer.shutdown().await?;
+    assert!(matches!(
+        timeout(LIMIT, task).await??,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(broker.active_session(), None);
+
+    // 68-byte handshake with valid token but truncated session ID fails cleanly.
+    let (mut peer, token, task) = pipe(&broker)?;
+    peer.write_u32(68).await?;
+    peer.write_all(token.encode().as_bytes()).await?;
+    peer.write_all(&[0, 1]).await?;
+    peer.shutdown().await?;
+    assert!(matches!(
+        timeout(LIMIT, task).await??,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof
+    ));
+    assert_eq!(broker.active_session(), None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_scoped_lock_and_disconnect_isolate_sessions() -> Result<()> {
+    let broker = SessionBroker::new();
+    broker.service_ready();
+    let server = AgentServer::new(Power).with_desktop(broker.clone());
+    let (host, guest) = duplex(4096);
+    let host = GuestClient::new(host);
+    let agent = tokio::spawn(async move { server.serve_persistent(guest).await });
+
+    // Pre-connect lock on Session 2 must not lock Session 1 when Session 1 connects.
+    broker.set_locked_for_session(2, true);
+    let (helper_io, token, service) = pipe(&broker)?;
+    let (_probe, state) = watch::channel(State::DesktopReady);
+    let (launches, _started) = mpsc::unbounded_channel();
+    let desktop = DesktopStub {
+        session_id: Some(1),
+        state,
+        launches,
+    };
+    let helper = tokio::spawn(async move { serve_helper(helper_io, &token, desktop).await });
+    wait_for_state(&host, State::DesktopReady).await?;
+    assert_eq!(broker.active_session(), Some(1));
+
+    // Lock and disconnect events targeting Session 2 must not disturb Session 1.
+    broker.set_locked_for_session(2, true);
+    broker.disconnect_session(2);
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(broker.active_session(), Some(1));
+    assert_eq!(broker.state(), State::DesktopReady);
+
+    // Lock targeting Session 1 overrides helper probes until Session 1 unlocks.
+    broker.set_locked_for_session(1, true);
+    wait_for_state(&host, State::DesktopLocked).await?;
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(broker.state(), State::DesktopLocked);
+
+    broker.set_locked_for_session(1, false);
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    // Global lock still overrides a session-specific unlock until global unlock arrives.
+    broker.set_locked(true);
+    wait_for_state(&host, State::DesktopLocked).await?;
+    broker.set_locked_for_session(1, false);
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(broker.state(), State::DesktopLocked);
+    broker.set_locked(false);
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    // Disconnect targeting Session 1 tears down Session 1 cleanly.
+    broker.disconnect_session(1);
+    timeout(LIMIT, service).await???;
+    let _ = timeout(LIMIT, helper).await??;
+    assert_eq!(broker.active_session(), None);
+    assert_eq!(broker.state(), State::ServiceReady);
+
+    // Pre-connect lock on Session 1 starts Session 1 locked on connect.
+    broker.set_locked_for_session(1, true);
+    let (helper_io, token, service) = pipe(&broker)?;
+    let (_probe, state) = watch::channel(State::DesktopReady);
+    let (launches, _started) = mpsc::unbounded_channel();
+    let desktop = DesktopStub {
+        session_id: Some(1),
+        state,
+        launches,
+    };
+    let helper = tokio::spawn(async move { serve_helper(helper_io, &token, desktop).await });
+    timeout(LIMIT, async {
+        while broker.active_session() != Some(1) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(broker.state(), State::DesktopLocked);
+
+    broker.set_locked_for_session(1, false);
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    broker.disconnect_session(1);
+    timeout(LIMIT, service).await???;
+    let _ = timeout(LIMIT, helper).await??;
+    assert_eq!(broker.active_session(), None);
+    assert_eq!(broker.state(), State::ServiceReady);
+
+    drop(host);
+    timeout(LIMIT, agent).await???;
     Ok(())
 }
