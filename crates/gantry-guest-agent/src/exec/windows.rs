@@ -1,33 +1,14 @@
+use crate::windows_command::plan_launch;
 use gantry_guest_protocol::SecretEnv;
 use std::{
-    collections::BTreeMap, env, io, os::windows::process::ExitStatusExt, path::PathBuf,
+    collections::BTreeMap,
+    env, io,
+    os::windows::process::ExitStatusExt,
+    path::{Path, PathBuf},
     process::ExitStatus,
 };
 use tokio::{fs::File, task::JoinHandle};
 use win_custody::{Job, JobLimits, Launch, anonymous_pipe};
-
-// Launch passes an explicit application path to CreateProcess.
-pub(crate) fn executable(name: &str, search: Option<&str>) -> PathBuf {
-    let mut path = PathBuf::from(name);
-    if path.extension().is_none() {
-        path.set_extension("exe");
-    }
-    if path.components().count() == 1 {
-        let inherited = env::var_os("PATH");
-        for dirs in [search.map(std::ffi::OsStr::new), inherited.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(found) = env::split_paths(dirs)
-                .map(|dir| dir.join(&path))
-                .find(|candidate| candidate.is_file())
-            {
-                return found;
-            }
-        }
-    }
-    path
-}
 
 pub(super) struct Group {
     // Dropping the exec future on disconnect closes the only job handle.
@@ -42,14 +23,22 @@ impl Group {
         env: BTreeMap<String, String>,
         secret_env: SecretEnv,
     ) -> io::Result<(Self, File, File, File)> {
-        let search = env
-            .iter()
-            .chain(&secret_env.0)
-            .rev()
-            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-            .map(|(_, value)| value.as_str());
-        let mut command = Launch::new(executable(&argv[0], search));
-        command.args(&argv[1..]);
+        let inherited_path: Vec<PathBuf> =
+            env::var_os("PATH").map_or_else(Vec::new, |raw| env::split_paths(&raw).collect());
+        let comspec = env::var_os("ComSpec").map(PathBuf::from);
+        let plan = plan_launch(
+            argv,
+            cwd.as_deref().map(Path::new),
+            &env,
+            &secret_env.0,
+            comspec.as_deref(),
+            &inherited_path,
+            true,
+            Path::is_file,
+        )?;
+        let mut command = Launch::new(plan.program);
+        command.args(plan.args);
+        command.create_no_window(plan.create_no_window);
         if let Some(dir) = cwd {
             command.current_dir(dir);
         }

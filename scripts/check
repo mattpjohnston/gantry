@@ -4,6 +4,16 @@ cd "$(dirname "$0")/.."
 
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
+if command -v rustup >/dev/null 2>&1 \
+  && installed_targets="$(rustup target list --installed)" \
+  && grep -qx 'x86_64-pc-windows-gnu' <<<"$installed_targets"; then
+  cargo clippy --locked --target x86_64-pc-windows-gnu -p gantry-guest-agent --all-targets -- -D warnings
+elif [[ -n "${CI:-}" ]]; then
+  echo "error: x86_64-pc-windows-gnu rustup target is required in CI" >&2
+  exit 1
+else
+  echo "warning: skipping Windows guest-agent clippy check (install with: rustup target add x86_64-pc-windows-gnu)" >&2
+fi
 cargo test --locked
 cargo deny check
 cargo machete

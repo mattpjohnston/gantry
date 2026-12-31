@@ -130,3 +130,133 @@ async fn exec_kills_descendants_on_cancel_timeout_and_disconnect() -> Result<()>
     }
     Ok(())
 }
+
+fn batch_request(script: &str, cwd: &std::path::Path, params: &[&str]) -> AgentRequest {
+    let mut argv = vec![script.to_owned()];
+    argv.extend(params.iter().map(|s| (*s).to_owned()));
+    AgentRequest::ExecStart {
+        argv,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        env: BTreeMap::new(),
+        secret_env: SecretEnv::default(),
+        timeout_ms: 10_000,
+        session: ExecSession::Headless,
+        max_output_bytes: 4096,
+    }
+}
+
+async fn run_batch_stdout(client: &GuestClient, request: AgentRequest) -> Result<String> {
+    let reply = client.call(request, LIMIT).await?;
+    let mut stream = reply.stream.context("batch exec did not open")?;
+    let mut out = Vec::new();
+    loop {
+        match timeout(LIMIT, stream.output.recv()).await?? {
+            StreamEvent::Data(frame) if frame.kind == FrameKind::ExecStdout => {
+                out.extend(frame.payload);
+            }
+            StreamEvent::Data(frame) if frame.kind == FrameKind::ExecStderr => {}
+            StreamEvent::Finished(AgentResponse::ExecExit {
+                code: Some(0),
+                timed_out: false,
+                ..
+            }) => return Ok(String::from_utf8(out)?),
+            event => bail!("unexpected safe batch exec event {event:?}"),
+        }
+    }
+}
+
+async fn assert_batch_rejected(
+    client: &GuestClient,
+    request: AgentRequest,
+    label: &str,
+) -> Result<()> {
+    use gantry_guest_protocol::ProtocolErrorCode;
+
+    let reply = client.call(request, LIMIT).await?;
+    let body = if let Some(mut stream) = reply.stream {
+        match timeout(LIMIT, stream.output.recv()).await?? {
+            StreamEvent::Finished(body) => body,
+            event => bail!("expected ErrorReply for {label}, got {event:?}"),
+        }
+    } else {
+        reply.body
+    };
+    match body {
+        AgentResponse::ErrorReply {
+            code: ProtocolErrorCode::InvalidRequest | ProtocolErrorCode::Internal,
+            ..
+        } => Ok(()),
+        other => bail!("expected InvalidRequest/Internal for {label}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn exec_runs_safe_batch_args_and_rejects_unquoted_metacharacters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("echo_args.cmd");
+    let marker = dir.path().join("pwned.txt");
+    std::fs::write(&script, "@echo off\r\necho FIRST=%1\r\necho ALL=%*\r\n")?;
+    let script_str = script.to_string_lossy().into_owned();
+
+    let (host, guest) = duplex(4096);
+    tokio::spawn(async move { AgentServer::new(Power).serve(guest).await });
+    let client = GuestClient::new(host);
+
+    let safe_req = batch_request(
+        &script_str,
+        dir.path(),
+        &["plain", "--mode=prod", "zz&ver x", ""],
+    );
+    let stdout = run_batch_stdout(&client, safe_req).await?;
+    assert!(stdout.contains("FIRST=plain"), "stdout: {stdout}");
+    assert!(stdout.contains("--mode=prod"), "stdout: {stdout}");
+    assert!(stdout.contains("\"zz&ver x\""), "stdout: {stdout}");
+    assert!(!marker.exists(), "safe batch args created marker file");
+
+    let rel_req = batch_request("./echo_args.cmd", dir.path(), &["rel-ok"]);
+    let rel_out = run_batch_stdout(&client, rel_req).await?;
+    assert!(rel_out.contains("FIRST=rel-ok"), "stdout: {rel_out}");
+
+    // Whitespace-free script path containing `=` must fail closed and never run `eq.cmd`.
+    let decoy = dir.path().join("eq.cmd");
+    let decoy_marker = dir.path().join("decoy_ran.txt");
+    std::fs::write(
+        &decoy,
+        format!("@echo off\r\necho decoy>\"{}\"\r\n", decoy_marker.display()),
+    )?;
+    let eq_dir = dir.path().join("eq=dir");
+    std::fs::create_dir_all(&eq_dir)?;
+    let eq_script = eq_dir.join("run.cmd");
+    std::fs::write(&eq_script, "@echo off\r\necho real\r\n")?;
+    let eq_str = eq_script.to_string_lossy().into_owned();
+    assert_batch_rejected(
+        &client,
+        batch_request(&eq_str, dir.path(), &["hi"]),
+        "eq=dir script",
+    )
+    .await?;
+    assert!(!decoy_marker.exists(), "eq.cmd decoy script executed");
+
+    for bad_arg in [
+        "zz&ver",
+        "zz>pwned.txt",
+        "zz|hostname",
+        "a^b",
+        "(x)",
+        "%TEMP%",
+        "!TEMP!",
+        "a\"b",
+    ] {
+        assert_batch_rejected(
+            &client,
+            batch_request(&script_str, dir.path(), &[bad_arg]),
+            bad_arg,
+        )
+        .await?;
+        assert!(
+            !marker.exists(),
+            "unsafe batch arg {bad_arg:?} created marker file"
+        );
+    }
+    Ok(())
+}
