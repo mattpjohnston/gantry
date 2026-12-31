@@ -6,7 +6,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -820,7 +820,7 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
             }
             return Ok(());
         }
-        let exited = owned.child.lock().await.try_wait();
+        let exited = owned.try_wait_child().await;
         if let Some(status) =
             exited.map_err(|source| VmError::io("try_wait vmm/admission launcher", source))?
         {
@@ -849,6 +849,27 @@ pub(crate) async fn wait_for_unix_socket_or_exit(
 /// How long a process has to exit after each signal.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3);
 
+/// Live children whose owning backend was dropped without `wait` or `destroy`, retained only so
+/// later backend calls can reap them once they exit (never killed on drop).
+static ORPHAN_CHILDREN: OnceLock<SyncMutex<Vec<Child>>> = OnceLock::new();
+
+fn reap_orphans() {
+    let Some(orphans) = ORPHAN_CHILDREN.get() else {
+        return;
+    };
+    let mut guard = orphans.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+fn reap_or_track_orphan(mut child: Child) {
+    reap_orphans();
+    if matches!(child.try_wait(), Ok(None)) {
+        let orphans = ORPHAN_CHILDREN.get_or_init(SyncMutex::default);
+        let mut guard = orphans.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push(child);
+    }
+}
+
 /// A child process and the identity that a [`VmHandle`] must have to control it.
 #[derive(Debug)]
 pub(crate) struct OwnedChild {
@@ -859,12 +880,36 @@ pub(crate) struct OwnedChild {
     /// See [`InstanceMarker::boot_id`].
     boot_id: Option<String>,
     runtime_dir: PathBuf,
-    child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
     /// Set if the child is a `cede run` client and not the VMM itself.
     cede: Option<CedeClient>,
 }
 
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.get_mut().take() {
+            reap_or_track_orphan(child);
+        }
+    }
+}
+
 impl OwnedChild {
+    async fn try_wait_child(&self) -> std::io::Result<Option<ExitStatus>> {
+        let mut guard = self.child.lock().await;
+        let Some(child) = guard.as_mut() else {
+            return Err(std::io::Error::other("child process handle already taken"));
+        };
+        child.try_wait()
+    }
+
+    async fn kill_child(&self) -> std::io::Result<()> {
+        let mut guard = self.child.lock().await;
+        let Some(child) = guard.as_mut() else {
+            return Err(std::io::Error::other("child process handle already taken"));
+        };
+        child.kill()
+    }
+
     /// Returns `true` if this child is what listens on the control socket of `handle`. It is not
     /// if it has exited, or if the locked directory records another VM.
     ///
@@ -881,7 +926,7 @@ impl OwnedChild {
             ..InstanceMarker::of(handle)
         };
         recorded == Some(own)
-            && matches!(self.child.lock().await.try_wait(), Ok(None))
+            && matches!(self.try_wait_child().await, Ok(None))
             && handle.control_socket_path.exists()
     }
 
@@ -982,7 +1027,7 @@ impl OwnedChild {
     async fn exited_within(&self, timeout: Duration) -> Result<Option<ExitStatus>, VmError> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let exited = self.child.lock().await.try_wait();
+            let exited = self.try_wait_child().await;
             let exited = exited.map_err(|source| VmError::io("try_wait child process", source))?;
             if exited.is_some() || tokio::time::Instant::now() >= deadline {
                 return Ok(exited);
@@ -1094,22 +1139,34 @@ impl CedeCli {
         self.output(&["cancel", job_id]).await.map(drop)
     }
 
-    async fn job_state(&self, job_id: &str) -> Result<CedeJobState, VmError> {
-        parse_cede_job_state(&self.output(&["inspect", job_id, "--json"]).await?)
+    async fn job_report(
+        &self,
+        job_id: &str,
+    ) -> Result<(CedeJobState, Option<VmExitStatus>), VmError> {
+        parse_cede_job_report(&self.output(&["inspect", job_id, "--json"]).await?)
     }
 
-    /// Polls until `cede inspect` proves that the job has stopped. Fails if it does not in time.
+    async fn job_state(&self, job_id: &str) -> Result<CedeJobState, VmError> {
+        self.job_report(job_id).await.map(|(state, _)| state)
+    }
+
+    /// Polls until `cede inspect` proves that the job has stopped, returning the VMM exit status
+    /// when reported. Fails if it does not stop in time.
     ///
     /// Accepts a job that never started only if `client_exited`: its `cede run` client returned by
     /// itself.
-    async fn wait_until_stopped(&self, job_id: &str, client_exited: bool) -> Result<(), VmError> {
+    async fn wait_until_stopped_outcome(
+        &self,
+        job_id: &str,
+        client_exited: bool,
+    ) -> Result<Option<VmExitStatus>, VmError> {
         let deadline = tokio::time::Instant::now() + CEDE_STOP_TIMEOUT;
         let mut delay = Duration::from_millis(50);
         loop {
-            let unproven = match self.job_state(job_id).await {
-                Ok(CedeJobState::Stopped) => return Ok(()),
-                Ok(CedeJobState::NeverStarted(_)) if client_exited => return Ok(()),
-                Ok(state) => format!("{state:?}"),
+            let unproven = match self.job_report(job_id).await {
+                Ok((CedeJobState::Stopped, exit_status)) => return Ok(exit_status),
+                Ok((CedeJobState::NeverStarted(_), _)) if client_exited => return Ok(None),
+                Ok((state, _)) => format!("{state:?}"),
                 Err(err) => err.to_string(),
             };
             if tokio::time::Instant::now() + delay >= deadline {
@@ -1120,6 +1177,16 @@ impl CedeCli {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(1));
         }
+    }
+
+    /// Polls until `cede inspect` proves that the job has stopped. Fails if it does not in time.
+    ///
+    /// Accepts a job that never started only if `client_exited`: its `cede run` client returned by
+    /// itself.
+    async fn wait_until_stopped(&self, job_id: &str, client_exited: bool) -> Result<(), VmError> {
+        self.wait_until_stopped_outcome(job_id, client_exited)
+            .await
+            .map(drop)
     }
 
     /// Stops a job whose `cede run` client is not a child of this process.
@@ -1140,18 +1207,23 @@ fn with_cancel_error(err: VmError, cancelled: Result<(), VmError>) -> VmError {
 
 /// Reads the output of `cede inspect --json`. Anything unexpected is [`CedeJobState::Unknown`].
 pub fn parse_cede_job_state(raw: &str) -> Result<CedeJobState, VmError> {
+    parse_cede_job_report(raw).map(|(state, _)| state)
+}
+
+fn parse_cede_job_report(raw: &str) -> Result<(CedeJobState, Option<VmExitStatus>), VmError> {
     let report: serde_json::Value = serde_json::from_str(raw)
         .map_err(|err| VmError::ControlProtocol(format!("parse cede inspect output: {err}")))?;
     let view = &report["view"];
     let (is_stale, state) = (view["stale"].as_bool(), view["state"].as_str());
-    let outcome = report["outcome"]["kind"].as_str().unwrap_or_default();
-    let summary = format!("state {state:?}, stale {is_stale:?}, outcome `{outcome}`");
-    Ok(match (is_stale, state) {
-        (Some(false), Some("completed")) if matches!(outcome, "exited" | "signaled") => {
+    let outcome = &report["outcome"];
+    let outcome_kind = outcome["kind"].as_str().unwrap_or_default();
+    let summary = format!("state {state:?}, stale {is_stale:?}, outcome `{outcome_kind}`");
+    let job_state = match (is_stale, state) {
+        (Some(false), Some("completed")) if matches!(outcome_kind, "exited" | "signaled") => {
             CedeJobState::Stopped
         }
         (Some(false), Some(state @ ("deferred" | "cancelled" | "launch_failed")))
-            if outcome == state =>
+            if outcome_kind == state =>
         {
             CedeJobState::NeverStarted(summary)
         }
@@ -1159,7 +1231,27 @@ pub fn parse_cede_job_state(raw: &str) -> Result<CedeJobState, VmError> {
             CedeJobState::Live(summary)
         }
         _ => CedeJobState::Unknown(summary),
-    })
+    };
+    let exit_status = if job_state == CedeJobState::Stopped {
+        match outcome_kind {
+            "exited" => outcome["code"]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok())
+                .filter(|code| *code >= 0)
+                .map(|code| VmExitStatus {
+                    code,
+                    clean_shutdown: code == 0,
+                }),
+            "signaled" => Some(VmExitStatus {
+                code: -1,
+                clean_shutdown: false,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok((job_state, exit_status))
 }
 
 /// The `cede run` client of a VMM. The VMM runs in a scope of the Cede service, not below the
@@ -1253,10 +1345,40 @@ impl CedeClient {
             return self.cli.wait_until_stopped(&job_id, exited).await;
         }
         // The client may have sent its request before it failed, so the job may be running.
+        Err(self.missing_job_id_error(status).await)
+    }
+
+    /// Resolves the VMM's exit status after its `cede run` client exited with `status`.
+    ///
+    /// If the client disconnected before reporting the job's end, waits for Cede to prove the job
+    /// stopped and returns the VMM outcome from `cede inspect`. Refuses to fabricate a VMM exit
+    /// status from the client's disconnect code when no VMM outcome is available.
+    async fn wait_exit_status(&self, status: ExitStatus) -> Result<VmExitStatus, VmError> {
+        if reports_job_end(status) {
+            return Ok(VmExitStatus {
+                code: status.code().unwrap_or(-1),
+                clean_shutdown: status.success(),
+            });
+        }
+        let Some(job_id) = self.job_id_within(CEDE_RECEIPT_GRACE).await else {
+            return Err(self.missing_job_id_error(status).await);
+        };
+        let exited = status.code().is_some();
+        self.cli
+            .wait_until_stopped_outcome(&job_id, exited)
+            .await?
+            .ok_or_else(|| {
+                VmError::ControlProtocol(format!(
+                    "Cede job {job_id} ended without a VMM exit status after cede run exited with {status}"
+                ))
+            })
+    }
+
+    async fn missing_job_id_error(&self, status: ExitStatus) -> VmError {
         let detail = self.stderr_detail().await;
-        Err(VmError::ControlProtocol(format!(
+        VmError::ControlProtocol(format!(
             "the VMM may still be running: cede run ended with {status} and gave no job ID{detail}"
-        )))
+        ))
     }
 }
 
@@ -1432,8 +1554,8 @@ fn recorded_job(
     let marker = marker.filter(|marker| !marker.has_other_id(&own));
     own.check_known_launch(handle)?;
     if let Some(marker) = marker {
-        own.check_consistent(marker, handle)?;
         marker.check_known_launch(handle)?;
+        own.check_consistent(marker, handle)?;
         if marker.spawn_pending {
             return Err(unproven_stop(handle, SPAWN_NEVER_RECORDED));
         }
@@ -1573,6 +1695,7 @@ impl OwnedChildren {
         boot_id: Option<String>,
         cmd: &LaunchCommand<'_>,
     ) -> Result<Arc<OwnedChild>, SpawnError> {
+        reap_orphans();
         let mut children = self.0.lock().await;
         check_vacant(&children, &handle.vm_id).map_err(SpawnError::NotStarted)?;
         // Not `tokio::fs`, which could still remove a later VM's socket after cancellation.
@@ -1601,16 +1724,17 @@ impl OwnedChildren {
                 )))
             })?;
         // Only a `cede run` child has a stderr pipe.
-        let stderr = child.stderr.take().map(ChildStderr::from_std).transpose();
+        let stderr = child.stderr.take().map(adopt_child_stderr).transpose();
         let stderr = match stderr {
             Ok(stderr) => stderr,
             Err(err) => {
+                drop(children);
                 // Without its receipt the job cannot be followed. Cede stops the job once the client
                 // is gone, but not at once, so this does not prove that no VMM is running.
-                let _ = child.kill();
-                tokio::task::spawn_blocking(move || child.wait());
+                let cleanup_note = cleanup_lost_client(child).await;
+                let detail = cleanup_note.map_or_else(String::new, |note| format!("; {note}"));
                 return Err(SpawnError::LostClient(VmError::ControlProtocol(format!(
-                    "lost the output of `{}`, so the VMM may still be running: {err}",
+                    "lost the output of `{}`, so the VMM may still be running: {err}{detail}",
                     cmd.program.display()
                 ))));
             }
@@ -1622,7 +1746,7 @@ impl OwnedChildren {
             instance_id: handle.instance_id.clone(),
             boot_id,
             runtime_dir: handle.runtime_dir.clone(),
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             cede: cmd
                 .cede
                 .zip(stderr)
@@ -1684,6 +1808,7 @@ impl OwnedChildren {
         owned: &Arc<OwnedChild>,
         grace: Duration,
     ) -> Result<(), VmError> {
+        reap_orphans();
         match &owned.cede {
             Some(client) => client.stop(owned, grace).await?,
             None => reap(owned, grace).await?,
@@ -1693,10 +1818,13 @@ impl OwnedChildren {
     }
 
     async fn forget(&self, vm_id: &str, owned: &Arc<OwnedChild>) {
-        let mut children = self.0.lock().await;
-        if children.get(vm_id).is_some_and(|c| Arc::ptr_eq(c, owned)) {
-            children.remove(vm_id);
+        {
+            let mut children = self.0.lock().await;
+            if children.get(vm_id).is_some_and(|c| Arc::ptr_eq(c, owned)) {
+                children.remove(vm_id);
+            }
         }
+        reap_orphans();
     }
 
     pub(crate) async fn inspect(
@@ -1704,6 +1832,7 @@ impl OwnedChildren {
         handle: &VmHandle,
         cede: &CedeCli,
     ) -> Result<VmRuntimeState, VmError> {
+        reap_orphans();
         // Without the lock, which a teardown can hold for a minute. The marker is replaced by
         // rename, so it is never read half-written.
         let marker = read_marker_file(&handle.runtime_dir.join(MARKER_FILE))?;
@@ -1739,6 +1868,7 @@ impl OwnedChildren {
     }
 
     pub(crate) async fn wait(&self, handle: &VmHandle) -> Result<VmExitStatus, VmError> {
+        reap_orphans();
         let owned = self
             .find(&handle.vm_id, handle.pid, handle.pid_start_ticks)
             .await;
@@ -1750,16 +1880,17 @@ impl OwnedChildren {
         };
         // Poll, so that inspect and destroy can use the child while this waits.
         loop {
-            let exited = owned.child.lock().await.try_wait();
+            let exited = owned.try_wait_child().await;
             if let Some(status) = exited.map_err(|source| VmError::io("wait vmm child", source))? {
-                if let Some(client) = &owned.cede {
-                    client.confirm_stopped(status).await?;
-                }
+                let exit_status = match &owned.cede {
+                    Some(client) => client.wait_exit_status(status).await?,
+                    None => VmExitStatus {
+                        code: status.code().unwrap_or(-1),
+                        clean_shutdown: status.success(),
+                    },
+                };
                 self.forget(&handle.vm_id, &owned).await;
-                return Ok(VmExitStatus {
-                    code: status.code().unwrap_or(-1),
-                    clean_shutdown: status.success(),
-                });
+                return Ok(exit_status);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1882,11 +2013,25 @@ impl InstanceMarker {
             || (self.launch_mode == LaunchMode::Cede && self.cede_job_id.is_none())
     }
 
-    /// Returns `true` if `pid` may be a `cede run` client, whose exit would prove nothing.
+    /// Returns `true` for legacy pre-P3c records (`pid` set, `launch_mode == LaunchMode::Unknown`,
+    /// `cede_job_id == None`).
+    ///
+    /// Intentionally fails closed even after `pid` has exited: without `launch_mode` or
+    /// `cede_job_id`, a dead PID could have been a `cede run` client whose Cede-managed VMM job is
+    /// still running against the disk. Operators must check `cede status` and `ps` and delete the
+    /// runtime directory by hand.
     fn has_unknown_launch(&self) -> bool {
         self.pid.is_some() && self.launch_mode == LaunchMode::Unknown && self.cede_job_id.is_none()
     }
 
+    /// Validates that the record's launch declaration is self-consistent and complete enough to
+    /// prove shutdown.
+    ///
+    /// Rejects contradictory records (`LaunchMode::Direct` with a Cede job or pending Cede job) as
+    /// well as pre-P3c records where `pid` is set with `LaunchMode::Unknown` and no `cede_job_id`.
+    /// Pre-P3c records intentionally fail closed even after `pid` exits, because the dead PID could
+    /// have been a `cede run` client whose Cede job still runs; operators must inspect `cede status`
+    /// and `ps` and delete the runtime directory by hand.
     fn check_known_launch(&self, handle: &VmHandle) -> Result<(), VmError> {
         if self.launch_mode == LaunchMode::Direct
             && (self.cede_job_id.is_some() || self.cede_job_pending)
@@ -2648,6 +2793,67 @@ async fn abort_boot_cleanup(
     err
 }
 
+/// Converts a `std::process::ChildStderr` into a Tokio `ChildStderr`, catching runtime
+/// misconfiguration panics (such as a Tokio runtime without `.enable_io()`) so `spawn` still kills
+/// and reaps the child instead of leaking it on unwind.
+fn adopt_child_stderr(stderr: std::process::ChildStderr) -> std::io::Result<ChildStderr> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ChildStderr::from_std(stderr)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = if let Some(msg) = payload.downcast_ref::<&str>() {
+                *msg
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                msg.as_str()
+            } else {
+                "ChildStderr::from_std panicked"
+            };
+            Err(std::io::Error::other(message))
+        }
+    }
+}
+
+/// Kills and reaps a `cede run` child whose stderr could not be adopted, within [`STOP_GRACE`].
+///
+/// Returns diagnostic detail when killing or reaping fails, or when the child outlives the grace
+/// period (in which case it is moved to `ORPHAN_CHILDREN` so later calls can still reap it).
+async fn cleanup_lost_client(mut child: Child) -> Option<String> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return None;
+    }
+    let kill_err = match child.kill() {
+        Ok(()) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => None,
+        Err(err) => Some(format!("kill failed: {err}")),
+    };
+    let combine = |kill_note: Option<String>, msg: String| match kill_note {
+        Some(note) => format!("{note}; {msg}"),
+        None => msg,
+    };
+    let deadline = tokio::time::Instant::now() + STOP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return kill_err,
+            Ok(None) => {
+                if tokio::time::Instant::now() >= deadline {
+                    reap_or_track_orphan(child);
+                    let msg = format!(
+                        "child did not exit within {}s after SIGKILL",
+                        STOP_GRACE.as_secs()
+                    );
+                    return Some(combine(kill_err, msg));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(wait_err) => {
+                let msg = format!("wait failed: {wait_err}");
+                return Some(combine(kill_err, msg));
+            }
+        }
+    }
+}
+
 /// Sends `SIGTERM` first if `grace` is not zero and the child can be verified with a pidfd, which
 /// only Linux has. Otherwise sends `SIGKILL` at once.
 async fn reap(owned: &OwnedChild, grace: Duration) -> Result<(), VmError> {
@@ -2665,7 +2871,7 @@ async fn reap(owned: &OwnedChild, grace: Duration) -> Result<(), VmError> {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = grace;
-    let killed = owned.child.lock().await.kill();
+    let killed = owned.kill_child().await;
     killed.map_err(|source| VmError::io("kill child process", source))?;
     match owned.exited_within(STOP_GRACE).await? {
         Some(_) => Ok(()),
@@ -2763,9 +2969,12 @@ pub(crate) async fn stop_recorded_pid(
     start_ticks: Option<u64>,
 ) -> Result<(), VmError> {
     let Some(pid) = pid else {
+        reap_orphans();
         return Ok(());
     };
-    match terminate_verified_pid(pid, start_ticks).await {
+    let outcome = terminate_verified_pid(pid, start_ticks).await;
+    reap_orphans();
+    match outcome {
         TerminateOutcome::Terminated | TerminateOutcome::AlreadyGone => Ok(()),
         TerminateOutcome::Refused(reason) | TerminateOutcome::StillRunning(reason) => Err(
             VmError::ControlProtocol(format!("pid {pid} may still be running: {reason}")),

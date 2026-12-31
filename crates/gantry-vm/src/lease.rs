@@ -725,9 +725,14 @@ impl LeaseStore {
 
     /// Records that a failed VM is stopped and its disk is kept for `keep_on_fail_secs`.
     ///
-    /// Stop the VMM and helper processes first: this clears their PIDs and Cede job from the lease. Rejects
-    /// leases without a positive `keep_on_fail_secs`, and leases already being torn down, kept,
-    /// or released.
+    /// `LeaseStore` is a pure filesystem ledger without hypervisor or Cede access. Callers
+    /// (such as `gantryd`) must prove VMM, helper, and Cede shutdown via
+    /// [`crate::VmBackend::destroy`] before calling this method: retiring clears `pid`, `aux_pid`,
+    /// `pid_start_ticks`, `aux_pid_start_ticks`, `cede_job_id`, `launch_mode`, `instance_id`, and
+    /// `boot_id`, so the ledger cannot track those resources afterward.
+    ///
+    /// Rejects leases without a positive `keep_on_fail_secs`, and leases already being torn down,
+    /// kept, or released.
     pub fn mark_kept_for_forensics(
         &self,
         lease_id: &str,
@@ -745,6 +750,12 @@ impl LeaseStore {
     }
 
     /// Like [`Self::mark_kept_for_forensics`], but also for a lease that is being torn down.
+    ///
+    /// `LeaseStore` is a pure filesystem ledger without hypervisor or Cede access. Callers
+    /// (such as `gantryd`) must prove VMM, helper, and Cede shutdown via
+    /// [`crate::VmBackend::destroy`] before calling this method: retiring clears `pid`, `aux_pid`,
+    /// `pid_start_ticks`, `aux_pid_start_ticks`, `cede_job_id`, `launch_mode`, `instance_id`, and
+    /// `boot_id`, so the ledger cannot track those resources afterward.
     ///
     /// Rejects a lease that was not marked with `retain_for_forensics` beforehand, because its disk
     /// may be gone.
@@ -769,7 +780,11 @@ impl LeaseStore {
 
     /// Records that teardown finished. Releasing a released lease changes nothing.
     ///
-    /// Destroy the VM first: this clears its PIDs and Cede job from the lease.
+    /// `LeaseStore` is a pure filesystem ledger without hypervisor or Cede access. Callers
+    /// (such as `gantryd`) must prove VMM, helper, and Cede shutdown via
+    /// [`crate::VmBackend::destroy`] before calling this method: retiring clears `pid`, `aux_pid`,
+    /// `pid_start_ticks`, `aux_pid_start_ticks`, `cede_job_id`, `launch_mode`, `instance_id`, and
+    /// `boot_id`, so the ledger cannot track those resources afterward.
     pub fn mark_released(&self, lease_id: &str, now_epoch_s: u64) -> Result<LeaseRecord, VmError> {
         let _guard = StoreLockGuard::acquire(&self.root_dir)?;
         let lease = self.require(lease_id)?;

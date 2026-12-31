@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use gantry_vm::{
     AdmissionWrapper, BootSpec, ClonePolicy, CloudHypervisorBackend, DisplaySpec, GuestOs,
     GuestWorkload, LaunchMode, NetworkSpec, QemuDesktopBackend, TerminateOutcome, VmBackend,
-    VmError, VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process,
+    VmError, VmExitStatus, VmHandle, VmRuntimeState, VmSpec, pid_matches_live_process,
     read_linux_pid_start_ticks, resolve_recorded_launch, terminate_verified_pid,
 };
 use serde_json::{Value, json};
@@ -206,6 +206,8 @@ while True:
             asked_to_exit()
     stream.close()
     conn.close()
+    if "vm.boot" in request and os.path.exists(os.path.join(here, "exit-after-boot")):
+        os._exit(0)
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1380,6 +1382,14 @@ async fn pid_recorded_without_a_launch_mode_is_never_signalled() -> TestResult {
             assert!(error.to_string().contains("older version"), "{error}");
         }
         // Either record is enough to refuse.
+        for unresolvable in [&handle, &prepared] {
+            let error = resolve_recorded_launch(unresolvable)
+                .await
+                .err()
+                .ok_or("resolved pre-P3c record while PID was alive")?;
+            assert!(error.to_string().contains("older version"), "{error}");
+            assert!(error.to_string().contains("cede status"), "{error}");
+        }
         assert!(host.backend.destroy(&prepared).await.is_err());
         fs::remove_file(&marker_path)?;
         assert!(host.backend.inspect(&handle).await.is_err());
@@ -1391,6 +1401,14 @@ async fn pid_recorded_without_a_launch_mode_is_never_signalled() -> TestResult {
         // The end of a client does not prove that its job has ended.
         fs::write(&marker_path, old_marker.to_string())?;
         drop(client);
+        for unresolvable in [&handle, &prepared] {
+            let error = resolve_recorded_launch(unresolvable)
+                .await
+                .err()
+                .ok_or("resolved pre-P3c record after PID exited")?;
+            assert!(error.to_string().contains("older version"), "{error}");
+            assert!(error.to_string().contains("cede status"), "{error}");
+        }
         assert!(host.backend.inspect(&handle).await.is_err());
         assert!(host.backend.destroy(&handle).await.is_err());
         assert!(host.backend.prepare(&host.spec).await.is_err());
@@ -1814,5 +1832,335 @@ fn handle_saved_before_job_ids_still_loads() -> TestResult {
     let handle: VmHandle = serde_json::from_value(old)?;
     assert_eq!(handle.cede_job_id, None);
     assert_eq!(handle.launch_mode, LaunchMode::Unknown);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unowned_direct_handle_against_malformed_marker_reports_launch_record_error() -> TestResult
+{
+    for driver in DRIVERS {
+        let mut host = FakeHost::new(driver, json!({}))?;
+        host.spec.admission = AdmissionWrapper::Direct;
+        let handle = host.boot().await?;
+        assert_eq!(handle.launch_mode, LaunchMode::Direct);
+        assert_eq!(handle.cede_job_id, None);
+        let recorded = host.marker()?;
+        host.edit_marker(|marker| {
+            marker["launch_mode"] = json!("direct");
+            marker["cede_job_id"] = json!(JOB);
+        })?;
+        let events = host.events()?;
+        let restarted = host.restarted();
+        let expected = "its record claims direct launch yet names a Cede job";
+
+        let inspect_err = restarted
+            .inspect(&handle)
+            .await
+            .err()
+            .ok_or("expected inspect error")?;
+        assert!(inspect_err.to_string().contains(expected), "{inspect_err}");
+
+        let destroy_err = restarted
+            .destroy(&handle)
+            .await
+            .err()
+            .ok_or("expected destroy error")?;
+        assert!(destroy_err.to_string().contains(expected), "{destroy_err}");
+
+        // The fake daemons take 300 ms to exit after a `SIGTERM`.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(host.events()?, events);
+        assert!(is_running(&handle));
+        assert!(handle.primary_disk_path.exists());
+
+        host.edit_marker(|marker| marker.clone_from(&recorded))?;
+        host.backend.destroy(&handle).await?;
+        assert!(!is_running(&handle));
+        assert!(!handle.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_owning_backend_reaps_exited_child_zombie() -> TestResult {
+    let mut host = FakeHost::new(Driver::CloudHypervisor, json!({}))?;
+    host.spec.admission = AdmissionWrapper::Direct;
+    fs::write(host.path("exit-after-boot"), b"")?;
+
+    let owning = host.restarted();
+    let mut handle = owning.prepare(&host.spec).await?;
+    owning.boot(&mut handle, &host.spec).await?;
+    let pid = handle.pid.ok_or("no pid")?;
+    let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+
+    wait_until("exited fake VMM never became a zombie", || {
+        Ok(fs::read_to_string(&stat_path)?.contains(") Z "))
+    })
+    .await?;
+
+    // Dropping the backend without calling `wait` or `destroy` must reap the zombie synchronously.
+    drop(owning);
+    assert!(
+        !stat_path.exists(),
+        "exited child pid {pid} remained in /proc after backend drop"
+    );
+
+    host.backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_owning_backend_keeps_live_vm_and_unowned_destroy_reaps_it() -> TestResult {
+    for driver in DRIVERS {
+        let mut host = FakeHost::new(driver, json!({}))?;
+        host.spec.admission = AdmissionWrapper::Direct;
+
+        let owning = host.restarted();
+        let mut handle = owning.prepare(&host.spec).await?;
+        owning.boot(&mut handle, &host.spec).await?;
+        let pid = handle.pid.ok_or("no pid")?;
+        let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+
+        // Dropping the backend must never kill a still-running VM.
+        drop(owning);
+        // Give any erroneous signal time to take effect (fake daemons exit in 300 ms).
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(pid_matches_live_process(pid, handle.pid_start_ticks));
+        assert!(!fs::read_to_string(&stat_path)?.contains(") Z "));
+        if let Some(aux_pid) = handle.aux_pid {
+            assert!(pid_matches_live_process(
+                aux_pid,
+                handle.aux_pid_start_ticks
+            ));
+        }
+
+        let fresh = host.restarted();
+        fresh.destroy(&handle).await?;
+        assert!(!pid_matches_live_process(pid, handle.pid_start_ticks));
+        assert!(
+            !stat_path.exists(),
+            "stopped orphan VMM pid {pid} remained as a zombie"
+        );
+        if let Some(aux_pid) = handle.aux_pid {
+            assert!(
+                !Path::new(&format!("/proc/{aux_pid}/stat")).exists(),
+                "stopped orphan helper pid {aux_pid} remained as a zombie"
+            );
+        }
+        assert!(!handle.primary_disk_path.exists());
+    }
+    Ok(())
+}
+
+fn count_children_named(expected_comm: &str) -> TestResult<usize> {
+    let self_pid = std::process::id();
+    let marker = format!("({expected_comm}) ");
+    let mut count = 0;
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(&marker) else {
+            continue;
+        };
+        let ppid = rest
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|field| field.parse::<u32>().ok());
+        if ppid == Some(self_pid) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[test]
+fn lost_cede_stderr_kills_and_reaps_client_while_keeping_pending_reservation() -> TestResult {
+    let host = FakeHost::new(Driver::CloudHypervisor, json!({}))?;
+    let dir_tag: String = host
+        .dir
+        .path()
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("smoke")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(9)
+        .collect();
+    // Stay within Linux TASK_COMM_LEN - 1 (15 bytes) so `/proc/<pid>/stat` matches verbatim.
+    let script_name = format!("lcede{dir_tag}");
+    let pid_file = host.path("lost-cede.pid");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n",
+        pid_file.display()
+    );
+    install(host.dir.path(), &script_name, &script)?;
+    let backend = CloudHypervisorBackend::new(host.path("fake-vmm"))
+        .with_cede_binary(host.path(&script_name));
+
+    let io_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut handle = io_rt.block_on(backend.prepare(&host.spec))?;
+    drop(io_rt);
+
+    let time_only_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let err = time_only_rt
+        .block_on(backend.boot(&mut handle, &host.spec))
+        .err()
+        .ok_or("expected boot to fail when ChildStderr::from_std fails")?;
+    drop(time_only_rt);
+
+    assert!(
+        matches!(err, VmError::ControlProtocol(ref msg) if msg.contains("lost the output of")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(handle.launch_mode, LaunchMode::Cede);
+    assert!(handle.boot_id.is_some());
+    let marker = host.marker()?;
+    assert_eq!(marker["cede_job_pending"], true, "{marker}");
+    assert_eq!(marker["launch_mode"], "cede", "{marker}");
+
+    if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
+        let pid: u32 = raw_pid.trim().parse()?;
+        assert!(
+            !Path::new(&format!("/proc/{pid}/stat")).exists(),
+            "spawned cede child pid {pid} was not killed and reaped"
+        );
+    }
+    assert_eq!(
+        count_children_named(&script_name)?,
+        0,
+        "spawned cede child `{script_name}` remained alive or zombie"
+    );
+    Ok(())
+}
+
+async fn wait_after_disconnect(
+    lose_service: bool,
+    outcome: &Value,
+    expected: VmExitStatus,
+) -> TestResult {
+    let config = if lose_service {
+        json!({"lose_service": true})
+    } else {
+        json!({})
+    };
+    let host = FakeHost::new(Driver::CloudHypervisor, config)?;
+    let handle = host.boot().await?;
+    let report =
+        json!({"schema": 3, "outcome": outcome, "view": {"stale": false, "state": "completed"}});
+    fs::write(host.path("inspect"), report.to_string())?;
+    if lose_service {
+        fs::write(host.path("lose-service"), b"")?;
+    } else {
+        let client_pid = handle.pid.ok_or("no pid")?;
+        let terminated = terminate_verified_pid(client_pid, handle.pid_start_ticks).await;
+        assert_eq!(terminated, TerminateOutcome::Terminated);
+        assert!(host.events()?.contains("run got SIGTERM"));
+    }
+
+    let status = host.backend.wait(&handle).await?;
+    assert_eq!(status, expected);
+
+    fs::remove_file(host.path("inspect"))?;
+    host.backend.destroy(&handle).await?;
+    assert!(!handle.primary_disk_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wait_after_cede_client_disconnect_returns_vmm_outcome_from_inspect() -> TestResult {
+    // Client disconnects with exit 1 (`lose_service`), inspect reports exited code 0.
+    wait_after_disconnect(
+        true,
+        &json!({"kind": "exited", "code": 0}),
+        VmExitStatus {
+            code: 0,
+            clean_shutdown: true,
+        },
+    )
+    .await?;
+
+    // Client killed with SIGTERM (143), inspect reports exited code 42.
+    wait_after_disconnect(
+        false,
+        &json!({"kind": "exited", "code": 42}),
+        VmExitStatus {
+            code: 42,
+            clean_shutdown: false,
+        },
+    )
+    .await?;
+
+    // Client disconnects, inspect reports signaled (signal 15).
+    wait_after_disconnect(
+        true,
+        &json!({"kind": "signaled", "signal": 15}),
+        VmExitStatus {
+            code: -1,
+            clean_shutdown: false,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn wait_after_cede_client_disconnect_fails_closed_without_vmm_exit_status() -> TestResult {
+    let cases = [
+        (
+            "cancelled",
+            json!({
+                "schema": 3,
+                "outcome": {"kind": "cancelled"},
+                "view": {"stale": false, "state": "cancelled"},
+            })
+            .to_string(),
+        ),
+        (
+            "exited without code",
+            json!({
+                "schema": 3,
+                "outcome": {"kind": "exited"},
+                "view": {"stale": false, "state": "completed"},
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (label, report) in cases {
+        let host = FakeHost::new(Driver::CloudHypervisor, json!({"lose_service": true}))?;
+        let handle = host.boot().await?;
+        fs::write(host.path("inspect"), report)?;
+        fs::write(host.path("lose-service"), b"")?;
+
+        let err = host
+            .backend
+            .wait(&handle)
+            .await
+            .err()
+            .ok_or_else(|| format!("{label}: wait unexpectedly succeeded"))?;
+        assert!(
+            matches!(err, VmError::ControlProtocol(_)),
+            "{label}: unexpected error {err:?}"
+        );
+
+        // The child stays owned on error so `destroy()` can still clean up afterward.
+        fs::remove_file(host.path("inspect"))?;
+        host.backend.destroy(&handle).await?;
+        assert!(!handle.primary_disk_path.exists(), "{label}");
+    }
+
     Ok(())
 }
