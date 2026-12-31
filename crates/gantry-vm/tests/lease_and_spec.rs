@@ -698,6 +698,41 @@ fn release_clears_live_pids_and_committed_memory() -> TestResult {
 }
 
 #[test]
+fn release_clears_all_launch_and_retention_fields() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = LeaseStore::open(tmp.path())?;
+    let seeded = json!({
+        "state": "destroying",
+        "pid": 11,
+        "aux_pid": 22,
+        "pid_start_ticks": 111,
+        "aux_pid_start_ticks": 222,
+        "cede_job_id": "job-99",
+        "launch_mode": "cede",
+        "instance_id": "inst-1",
+        "boot_id": "boot-1",
+        "retain_for_forensics": true,
+        "cleanup_artifacts_on_release": true,
+    });
+    let lease = seed(&store, &seeded)?;
+    let released = store.mark_released(&lease.lease_id, 1_200)?;
+
+    assert_eq!(released.state, LeaseState::Released);
+    assert_eq!(released.pid, None);
+    assert_eq!(released.aux_pid, None);
+    assert_eq!(released.pid_start_ticks, None);
+    assert_eq!(released.aux_pid_start_ticks, None);
+    assert_eq!(released.cede_job_id, None);
+    assert_eq!(released.launch_mode, LaunchMode::Unknown);
+    assert_eq!(released.instance_id, None);
+    assert_eq!(released.boot_id, None);
+    assert!(!released.retain_for_forensics);
+    assert!(!released.cleanup_artifacts_on_release);
+    assert_eq!(store.get(&lease.lease_id)?, Some(released));
+    Ok(())
+}
+
+#[test]
 fn directory_that_cannot_be_reached_is_not_reported_as_removed() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir()?;
