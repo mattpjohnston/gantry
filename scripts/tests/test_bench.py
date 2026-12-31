@@ -231,6 +231,21 @@ def run_daemon_serve(args: argparse.Namespace) -> int:
                     if delay_ms > 0:
                         time.sleep(delay_ms / 1000.0)
                     if os.environ.get("FAKE_GANTRY_FAIL_BOOT") == "1":
+                        leave_state = os.environ.get("FAKE_GANTRY_LEAVE_LEASE_STATE")
+                        if leave_state:
+                            left_id = os.environ.get(
+                                "FAKE_GANTRY_LEAVE_LEASE_ID", "l_dead"
+                            )
+                            (leases_dir / f"{left_id}.json").write_text(
+                                json.dumps(
+                                    {
+                                        "lease_id": left_id,
+                                        "owner": req.get("owner", "unknown"),
+                                        "state": leave_state,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
                         fail_code = int(
                             os.environ.get("FAKE_GANTRY_FAIL_BOOT_CODE", "70")
                         )
@@ -1738,6 +1753,114 @@ class BenchEndToEndTests(unittest.TestCase):
         self.assertIsNone(report["cede_sizing"])
         self.assertEqual(list(work_dir.iterdir()), [])
         self.assert_no_leaked_pids(pid_log)
+
+    def test_find_unreleased_state_detects_leftover_records(self) -> None:
+        state_dir = self.root / "state-check"
+        leases_dir = state_dir / "leases"
+        runtime_dir = state_dir / "runtime" / "l_abc"
+        leases_dir.mkdir(parents=True)
+        runtime_dir.mkdir(parents=True)
+
+        released = leases_dir / "l_done.json"
+        released.write_text(json.dumps({"lease_id": "l_done", "state": "released"}))
+        self.assertEqual(BENCH.find_unreleased_state(state_dir), [])
+
+        destroying = leases_dir / "l_dead.json"
+        destroying.write_text(json.dumps({"lease_id": "l_dead", "state": "destroying"}))
+        findings = BENCH.find_unreleased_state(state_dir)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("l_dead.json", findings[0])
+        self.assertIn("destroying", findings[0])
+
+        destroying.write_text("{corrupt", encoding="utf-8")
+        self.assertIn(
+            "unreadable lease l_dead.json", BENCH.find_unreleased_state(state_dir)[0]
+        )
+        destroying.unlink()
+
+        tmp_file = leases_dir / ".l_tmp.tmp"
+        tmp_file.write_text("partial", encoding="utf-8")
+        self.assertEqual(
+            BENCH.find_unreleased_state(state_dir),
+            ["temp lease file .l_tmp.tmp"],
+        )
+        tmp_file.unlink()
+
+        (runtime_dir / ".instance.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            BENCH.find_unreleased_state(state_dir),
+            ["runtime marker l_abc/.instance.json"],
+        )
+
+    def test_e2e_failed_boot_leaving_destroying_lease_retains_iter_dir(self) -> None:
+        work_dir = self.root / "work-boot-retain"
+        work_dir.mkdir()
+        pid_log = self.root / "pids-boot-retain.log"
+        json_out = self.root / "report-boot-retain.json"
+
+        fail_boot_bin = make_wrapper_executable(
+            self.root / "gantry-fail-boot-destroying",
+            self.fake_gantry,
+            {
+                "FAKE_GANTRY_PID_LOG": str(pid_log),
+                "FAKE_GANTRY_FAIL_BOOT": "1",
+                "FAKE_GANTRY_FAIL_BOOT_CODE": "3",
+                "FAKE_GANTRY_FAIL_BOOT_ERROR": (
+                    "teardown of lease l_dead is not proven and will be retried"
+                ),
+                "FAKE_GANTRY_LEAVE_LEASE_STATE": "destroying",
+                "FAKE_GANTRY_LEAVE_LEASE_ID": "l_dead",
+            },
+        )
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BENCH_PATH),
+                    "--candidate",
+                    f"undetermined={fail_boot_bin}",
+                    "--ops",
+                    "boot",
+                    "--iterations",
+                    "1",
+                    "--no-cgroup",
+                    "--templates-dir",
+                    str(self.templates_dir),
+                    "--work-dir",
+                    str(work_dir),
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            sample = report["samples"][0]
+            self.assertIsNone(sample["lease_id"])
+            self.assertFalse(sample["cleanup_ok"])
+            retained_str = sample["retained_dir"]
+            self.assertIsInstance(retained_str, str)
+            retained_path = Path(retained_str)
+            self.assertTrue(retained_path.is_dir())
+            lease_file = retained_path / "s" / "leases" / "l_dead.json"
+            self.assertTrue(lease_file.is_file())
+            self.assertEqual(
+                json.loads(lease_file.read_text(encoding="utf-8"))["state"],
+                "destroying",
+            )
+            self.assertTrue((retained_path / "w" / "daemon.log").is_file())
+            self.assertIn(retained_str, proc.stderr)
+            self.assertIn(retained_str, proc.stdout)
+            self.assertIn("teardown of lease l_dead is not proven", proc.stdout)
+            self.assertIn("l_dead.json", proc.stdout)
+            self.assertIsNone(report["candidates"]["undetermined"]["cede_sizing"])
+            self.assert_no_leaked_pids(pid_log)
+        finally:
+            if work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     def test_e2e_diff_missing_mode_change_fails_verification(self) -> None:
         work_dir = self.root / "work-nomode"

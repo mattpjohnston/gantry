@@ -526,6 +526,46 @@ def populate_baseline_workspace(baseline_dir: Path) -> None:
     os.chmod(script_path, 0o644)
 
 
+def find_unreleased_state(state_dir: Path) -> list[str]:
+    """Return descriptions of any non-released or unreadable lease/runtime state."""
+    findings: list[str] = []
+    leases_dir = state_dir / "leases"
+    if leases_dir.exists():
+        try:
+            entries = sorted(leases_dir.iterdir())
+        except OSError as err:
+            findings.append(f"unreadable leases dir ({err})")
+            entries = []
+        for entry in entries:
+            if entry.name.endswith(".tmp"):
+                findings.append(f"temp lease file {entry.name}")
+                continue
+            if entry.suffix != ".json":
+                continue
+            try:
+                raw = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as err:
+                findings.append(f"unreadable lease {entry.name} ({err})")
+                continue
+            if not isinstance(raw, Mapping):
+                findings.append(f"invalid lease {entry.name}")
+                continue
+            state = raw.get("state")
+            if state != "released":
+                findings.append(f"lease {entry.name} in state {state!r}")
+
+    runtime_dir = state_dir / "runtime"
+    if runtime_dir.exists():
+        try:
+            markers = sorted(runtime_dir.glob("*/.instance.json"))
+        except OSError as err:
+            findings.append(f"unreadable runtime dir ({err})")
+            markers = []
+        for marker in markers:
+            findings.append(f"runtime marker {marker.parent.name}/{marker.name}")
+    return findings
+
+
 def validate_json_out_path(raw_path: Path) -> Path:
     """Create parent dirs and probe writability for --json-out before running."""
     out_path = raw_path.expanduser().resolve()
@@ -1789,6 +1829,11 @@ def run_iteration(
             except OSError:
                 pass
 
+        unreleased = find_unreleased_state(iter_state)
+        if unreleased:
+            cleanup_ok = False
+            errors.append(f"cleanup left unreleased state: {', '.join(unreleased)}")
+
         if not cleanup_ok:
             retained_dir = str(iter_dir)
             sys.stderr.write(
@@ -2578,7 +2623,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             samples.append(sample)
     except KeyboardInterrupt:
         sig = interrupted_signal if interrupted_signal is not None else signal.SIGINT
-        sys.stderr.write(f"interrupted by signal {sig}; teardown complete\n")
+        leftover = any(
+            (not s.get("cleanup_ok", True)) or s.get("retained_dir") for s in samples
+        )
+        if not leftover and run_dir.exists():
+            try:
+                leftover = any(run_dir.iterdir())
+            except OSError:
+                leftover = True
+        if leftover:
+            sys.stderr.write(
+                f"interrupted by signal {sig}; retained state under {run_dir}\n"
+            )
+        else:
+            sys.stderr.write(f"interrupted by signal {sig}; teardown complete\n")
         return 128 + int(sig)
     finally:
         if installed_sigterm:
