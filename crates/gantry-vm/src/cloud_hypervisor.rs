@@ -2831,20 +2831,13 @@ impl Drop for ChildDropGuard {
 
 /// Kills and reaps a `cede run` child whose stderr could not be adopted, within [`STOP_GRACE`].
 ///
-/// Runs on a blocking task with `std::time` / `std::thread::sleep` so it stays cancellation-safe
-/// if `boot()` is dropped and does not depend on Tokio's I/O or timer drivers.
+/// Wraps `child` in [`ChildDropGuard`] and sends `SIGKILL` synchronously before scheduling the
+/// blocking reap loop, so dropping `boot()` or discarding a queued blocking task on runtime
+/// shutdown still kills and tracks the child without depending on Tokio's I/O or timer drivers.
 ///
 /// Returns diagnostic detail when killing or reaping fails, or when the child outlives the grace
 /// period (in which case it is moved to `ORPHAN_CHILDREN` so later calls can still reap it).
 async fn cleanup_lost_client(child: Child) -> Option<String> {
-    let task = tokio::task::spawn_blocking(move || cleanup_lost_client_blocking(child));
-    match task.await {
-        Ok(note) => note,
-        Err(join_err) => Some(format!("cleanup task failed: {join_err}")),
-    }
-}
-
-fn cleanup_lost_client_blocking(child: Child) -> Option<String> {
     let mut guard = ChildDropGuard(Some(child));
     let child = guard.0.as_mut()?;
     if matches!(child.try_wait(), Ok(Some(_))) {
@@ -2856,6 +2849,18 @@ fn cleanup_lost_client_blocking(child: Child) -> Option<String> {
         Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => None,
         Err(err) => Some(format!("kill failed: {err}")),
     };
+    let task = tokio::task::spawn_blocking(move || cleanup_lost_client_blocking(guard, kill_err));
+    match task.await {
+        Ok(note) => note,
+        Err(join_err) => Some(format!("cleanup task failed: {join_err}")),
+    }
+}
+
+fn cleanup_lost_client_blocking(
+    mut guard: ChildDropGuard,
+    kill_err: Option<String>,
+) -> Option<String> {
+    let child = guard.0.as_mut()?;
     let combine = |kill_note: Option<String>, msg: String| match kill_note {
         Some(note) => format!("{note}; {msg}"),
         None => msg,
