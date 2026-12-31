@@ -13,8 +13,9 @@ use gantry_guest_protocol::{AgentRequest, ExecHandle, StreamEvent};
 use gantry_vm::{GantryExitCode, LeaseRecord};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 
 use crate::guest;
 use crate::manager::{LeaseManager, Slot};
@@ -262,7 +263,7 @@ async fn relay(
     } = guest;
     let (mut from_caller, mut to_caller) = stream.into_split();
     let active = AtomicBool::new(false);
-    let received = AtomicBool::new(false);
+    let (activity_tx, mut activity_rx) = watch::channel(());
     let upload = async {
         let mut buffer = vec![0; 16 * 1024];
         loop {
@@ -286,7 +287,7 @@ async fn relay(
         while let Ok(StreamEvent::Data(frame)) = output.recv().await {
             to_caller.write_all(&frame.payload).await?;
             active.store(true, Ordering::Relaxed);
-            received.store(true, Ordering::Relaxed);
+            activity_tx.send_replace(());
         }
         Ok(())
     };
@@ -297,9 +298,22 @@ async fn relay(
             result = upload => result?,
         }
         let silent = async {
-            received.store(true, Ordering::Relaxed);
-            while received.swap(false, Ordering::Relaxed) {
-                sleep(manager.config.half_closed_timeout).await;
+            activity_rx.mark_unchanged();
+            let timer = sleep(manager.config.half_closed_timeout);
+            tokio::pin!(timer);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = activity_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        timer
+                            .as_mut()
+                            .reset(Instant::now() + manager.config.half_closed_timeout);
+                    }
+                    () = &mut timer => return,
+                }
             }
         };
         tokio::select! {

@@ -1197,6 +1197,65 @@ async fn host_screenshots_do_not_need_a_guest_that_answers() -> TestResult {
 }
 
 #[tokio::test]
+async fn keyed_host_only_screenshot_run_skips_guest_connection() -> TestResult {
+    let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
+    let changes = json!({
+        "idempotency_key": "host-only-shot",
+        "display": {"kind": "virtual-console", "width": 1280, "height": 720},
+    });
+    let (lease, created) = host.create(changes.clone()).await?;
+    assert!(created);
+    let connections_before = host.guest.connections.load(Ordering::Relaxed);
+
+    host.guest.crash();
+
+    let (receipt, _) = host
+        .run(spec(json!([shot("host-only", "host")]), changes.clone()))
+        .await?;
+    assert_eq!(receipt.exit_code, 0);
+    assert_eq!(receipt.lease_id, lease.lease_id);
+    assert!(!receipt.host_observed.destroyed);
+    let [host_shot] = &receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot".into());
+    };
+    assert_eq!(host_shot.source, ScreenshotSource::HostQmp);
+    assert_eq!(fs::read_to_string(&host_shot.path)?, "P6 host frame");
+    assert_eq!(
+        receipt.guest_reported.screenshots,
+        [] as [gantry_vm::ScreenshotEvidence; 0]
+    );
+    assert_eq!(
+        host.guest.connections.load(Ordering::Relaxed),
+        connections_before
+    );
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Ready);
+
+    // After a daemon restart there is no cached guest client either; a host-only keyed run must
+    // still succeed without reconnecting to the dead guest.
+    let host = host.restart().await?;
+    let (restarted_receipt, _) = host
+        .run(spec(json!([shot("host-only-restart", "host")]), changes))
+        .await?;
+    assert_eq!(restarted_receipt.exit_code, 0);
+    assert_eq!(restarted_receipt.lease_id, lease.lease_id);
+    let [restarted_shot] = &restarted_receipt.host_observed.screenshots[..] else {
+        return Err("expected one host screenshot after restart".into());
+    };
+    assert_eq!(restarted_shot.source, ScreenshotSource::HostQmp);
+    assert_eq!(fs::read_to_string(&restarted_shot.path)?, "P6 host frame");
+    assert_eq!(
+        restarted_receipt.guest_reported.screenshots,
+        [] as [gantry_vm::ScreenshotEvidence; 0]
+    );
+    assert_eq!(
+        host.guest.connections.load(Ordering::Relaxed),
+        connections_before
+    );
+    assert_eq!(host.stored(&lease.lease_id)?.state, LeaseState::Ready);
+    Ok(())
+}
+
+#[tokio::test]
 async fn bad_host_paths_are_refused_before_a_vm_boots() -> TestResult {
     let host = Host::start().await?;
     fs::write(host.path("file"), "")?;

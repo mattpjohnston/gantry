@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gantry_daemon::{CedePauseStatus, DaemonRequest, DaemonResponse, read_message, write_message};
@@ -9,6 +9,7 @@ use gantry_vm::{GuestOs, LaunchMode, LeaseRecord, LeaseState, now_epoch_secs};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::support::{Host, TestResult, finish, gantry};
@@ -358,6 +359,93 @@ fn sample_lease(id: &str, key: &str, state: LeaseState, now: u64) -> LeaseRecord
     }
 }
 
+/// Verifies guest EOF still exits promptly when a stand-in daemon never drains forwarded
+/// stdin bytes, saturating the upload socket and `stdin` reader queue deterministically.
+async fn assert_proxy_exits_under_backpressure() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sock = dir.path().join("gantryd-bp.sock");
+    let lease = sample_lease("l_bp", "vm:linux-vm", LeaseState::Ready, now_epoch_secs());
+    let (forwarded_tx, forwarded_rx) = oneshot::channel::<()>();
+    let (release_eof_tx, release_eof_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let gates = Arc::new(Mutex::new(Some((forwarded_tx, release_eof_rx, done_rx))));
+    spawn_stand_in(&sock, move |req, mut stream| {
+        let lease = lease.clone();
+        let gates = Arc::clone(&gates);
+        tokio::spawn(async move {
+            match req {
+                DaemonRequest::ListLeases { .. } => {
+                    let _ = write_message(
+                        &mut stream,
+                        &DaemonResponse::Leases {
+                            leases: vec![lease],
+                        },
+                    )
+                    .await;
+                }
+                DaemonRequest::TcpForward { .. } => {
+                    if write_message(&mut stream, &DaemonResponse::TcpForwardReady)
+                        .await
+                        .is_ok()
+                        && stream
+                            .write_all(b"SSH-2.0-Fake\r\nbackpressure-bye\n")
+                            .await
+                            .is_ok()
+                        && stream.flush().await.is_ok()
+                    {
+                        let gate = gates.lock().unwrap_or_else(PoisonError::into_inner).take();
+                        if let Some((forwarded_tx, release_eof_rx, done_rx)) = gate {
+                            let _ = forwarded_tx.send(());
+                            // Never read from `stream` so upload writes stall on full buffers.
+                            let _ = release_eof_rx.await;
+                            let _ = stream.shutdown().await;
+                            let _ = done_rx.await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    })?;
+
+    let sock_str = sock.to_string_lossy();
+    let mut bp_child = gantry(dir.path())
+        .args(["vm", "proxy", "linux", "--socket", &sock_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    timeout(Duration::from_secs(5), forwarded_rx).await??;
+
+    let mut stdin = bp_child.stdin.take().ok_or("missing backpressure stdin")?;
+    let chunk = vec![b'x'; 64 * 1024];
+    let mut chunks_written = 0usize;
+    let mut saturated = false;
+    for _ in 0..256 {
+        match timeout(Duration::from_millis(200), stdin.write_all(&chunk)).await {
+            Ok(Ok(())) => chunks_written += 1,
+            Ok(Err(err)) => return Err(format!("unexpected stdin write error: {err}").into()),
+            Err(_) => {
+                saturated = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saturated && chunks_written >= 2,
+        "expected deterministic backpressure after draining into proxy (saturated={saturated}, chunks_written={chunks_written})"
+    );
+    let _ = release_eof_tx.send(());
+    // Keep `stdin` open until after `bp_child` exits on guest EOF.
+    let bp_output = timeout(Duration::from_secs(3), bp_child.wait_with_output()).await??;
+    drop(done_tx);
+    drop(stdin);
+    assert_eq!(bp_output.status.code(), Some(0));
+    assert_eq!(bp_output.stderr, b"");
+    assert_eq!(bp_output.stdout, b"SSH-2.0-Fake\r\nbackpressure-bye\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn vm_proxy_exits_promptly_on_guest_eof_with_open_stdin() -> TestResult {
     let host = Host::start().await?;
@@ -385,37 +473,7 @@ async fn vm_proxy_exits_promptly_on_guest_eof_with_open_stdin() -> TestResult {
     assert_eq!(output.stderr, b"");
     assert_eq!(output.stdout, b"SSH-2.0-Fake\r\nbye\n");
 
-    // Also verify guest EOF exits promptly when stdin is flooded past the reader queue and kept open.
-    let bp_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let bp_port = bp_listener.local_addr()?.port();
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = bp_listener.accept().await {
-            let _ = stream
-                .write_all(b"SSH-2.0-Fake\r\nbackpressure-bye\n")
-                .await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let _ = stream.shutdown().await;
-        }
-    });
-    let mut bp_child = host
-        .gantry(["vm", "proxy", "linux", "--port", &bp_port.to_string()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let writer = bp_child.stdin.take().map(|mut stdin| {
-        tokio::spawn(async move {
-            let payload = vec![b'x'; 700 * 1024];
-            let _ = stdin.write_all(&payload).await;
-            // Keep stdin open until the test finishes after the child exits.
-            stdin
-        })
-    });
-    let bp_output = timeout(Duration::from_secs(3), bp_child.wait_with_output()).await??;
-    drop(writer);
-    assert_eq!(bp_output.status.code(), Some(0));
-    assert_eq!(bp_output.stderr, b"");
-    assert_eq!(bp_output.stdout, b"SSH-2.0-Fake\r\nbackpressure-bye\n");
+    assert_proxy_exits_under_backpressure().await?;
 
     host.run("vm stop linux").await?.exits(0);
     host.run("daemon stop").await?.exits(0);

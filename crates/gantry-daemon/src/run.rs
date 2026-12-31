@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use gantry_guest_protocol::{AgentRequest, DesktopState, ExecSession, GuestClient, SecretEnv};
 use gantry_vm::{
-    GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec,
+    GantryExitCode, GantryReceipt, GuestOs, GuestReportedEvidence, LeaseState, RunSpec, RunStep,
     ScreenshotCaptureMode, ScreenshotEvidence, now_epoch_secs, sanitize_guest_output,
 };
 use tokio::time::Instant;
@@ -67,7 +67,9 @@ impl LeaseManager {
             self.start_or_abandon(reservation, spec).await?
         } else if reservation.held.lease.state == LeaseState::Ready {
             self.admit(&mut reservation.held).await?;
-            self.connect(&mut reservation.held).await?;
+            if run_needs_guest(spec) {
+                self.connect(&mut reservation.held).await?;
+            }
             reservation.held
         } else {
             return finished_run(&reservation.held, spec);
@@ -215,9 +217,9 @@ impl LeaseManager {
         spec: &RunSpec,
         evidence: &mut Evidence,
     ) -> Result<(), DaemonError> {
-        let client = client(held)?;
         let workspace = plan::guest_workspace(&self.config, spec.os);
         if let Some(host_dir) = &spec.workspace_in {
+            let client = client(held)?;
             guest::sync_in(&client, host_dir, &workspace).await?;
         }
         let secret_env = SecretEnv(spec.secret_env.clone());
@@ -230,6 +232,7 @@ impl LeaseManager {
                     timeout_secs,
                     allow_nonzero,
                 } => {
+                    let client = client(held)?;
                     let args = ExecRequest {
                         lease_id: held.lease.lease_id.clone(),
                         owner: spec.owner.clone(),
@@ -264,6 +267,7 @@ impl LeaseManager {
                     env,
                     wait_ms,
                 } => {
+                    let client = client(held)?;
                     self.wait_desktop_ready(
                         held,
                         &client,
@@ -295,7 +299,10 @@ impl LeaseManager {
                     }
                 }
                 PlannedRunStep::Screenshot { name, source } => {
-                    self.capture_step(held, &client, &name, source, evidence)
+                    let client = (source != ScreenshotCaptureMode::Host)
+                        .then(|| client(held))
+                        .transpose()?;
+                    self.capture_step(held, client.as_ref(), &name, source, evidence)
                         .await
                 }
             };
@@ -307,20 +314,27 @@ impl LeaseManager {
     async fn capture_step(
         &self,
         held: &Held,
-        client: &GuestClient,
+        client: Option<&GuestClient>,
         name: &str,
         source: ScreenshotCaptureMode,
         evidence: &mut Evidence,
     ) -> Result<(), DaemonError> {
-        let deadline = Instant::now() + AUTO_GUEST_LIMIT;
-        self.ensure_desktop(held, client, source, deadline, evidence)
-            .await?;
-        let guest_limit = (source == ScreenshotCaptureMode::Auto)
-            .then(|| deadline.saturating_duration_since(Instant::now()));
+        let (client, guest_limit) = if source == ScreenshotCaptureMode::Host {
+            (None, None)
+        } else {
+            let client =
+                client.ok_or_else(|| DaemonError::infra("the guest agent is not connected"))?;
+            let deadline = Instant::now() + AUTO_GUEST_LIMIT;
+            self.ensure_desktop(held, client, source, deadline, evidence)
+                .await?;
+            let guest_limit = (source == ScreenshotCaptureMode::Auto)
+                .then(|| deadline.saturating_duration_since(Instant::now()));
+            (Some(client), guest_limit)
+        };
         let shot = self
             .screenshot(
                 held,
-                Some(client),
+                client,
                 ScreenshotCall {
                     name,
                     mode: source,
@@ -412,6 +426,22 @@ impl Evidence {
         };
         Ok(())
     }
+}
+
+/// Returns `false` when a run touches no workspace and every step is a host-only screenshot,
+/// so reusing an already-ready lease does not need a live guest agent connection.
+fn run_needs_guest(spec: &RunSpec) -> bool {
+    spec.workspace_in.is_some()
+        || spec.workspace_out.is_some()
+        || spec.steps.iter().any(|step| {
+            !matches!(
+                step,
+                RunStep::Screenshot {
+                    source: ScreenshotCaptureMode::Host,
+                    ..
+                }
+            )
+        })
 }
 
 fn has_reached_hard_ttl(held: &Held) -> bool {
