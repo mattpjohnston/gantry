@@ -54,23 +54,19 @@ fn detects_batch_files_case_insensitively_with_windows_normalization() {
 }
 
 #[test]
-fn escapes_batch_metacharacters_and_preserves_whitespace_args_with_at_prefix() -> Result<()> {
-    let script = r"C:\my tools\run.cmd";
+fn validates_safe_batch_args_verbatim_with_at_prefix() -> Result<()> {
+    let script = r"C:\my tools\a&b.cmd";
     let env = BTreeMap::new();
     let secret_env = BTreeMap::new();
     let plan = plan_launch(
         &argv(&[
             script,
-            "a&calc",
-            "a|whoami",
-            "a>out",
-            "a<in",
-            "(x)",
-            "a^b",
-            "a=b,c;d",
-            "!VAR!",
+            "plain",
+            "--mode=prod",
+            "a,b;c",
+            "zz&ver x",
+            "a|b c",
             "hello world",
-            "a&b c",
             "tab\there",
             "",
         ]),
@@ -94,16 +90,12 @@ fn escapes_batch_metacharacters_and_preserves_whitespace_args_with_at_prefix() -
                 "/c",
                 "@",
                 script,
-                "a^&calc",
-                "a^|whoami",
-                "a^>out",
-                "a^<in",
-                "^(x^)",
-                "a^^b",
-                "a^=b^,c^;d",
-                "^!VAR^!",
+                "plain",
+                "--mode=prod",
+                "a,b;c",
+                "zz&ver x",
+                "a|b c",
                 "hello world",
-                "a&b c",
                 "tab\there",
                 "",
             ]),
@@ -114,46 +106,53 @@ fn escapes_batch_metacharacters_and_preserves_whitespace_args_with_at_prefix() -
 }
 
 #[test]
-fn selects_comspec_override_and_escapes_batch_script_path() -> Result<()> {
-    let metachar_script = r"C:\tools\a&b.cmd";
+fn selects_comspec_override_and_rejects_unquoted_metachar_script_path() -> Result<()> {
+    let safe_script = r"C:\my tools\a&b.cmd";
+    let unquoted_metachar_script = r"C:\tools\a&b.cmd";
     let env = BTreeMap::new();
     let secret_env = BTreeMap::new();
     let plan = plan_launch(
-        &argv(&[metachar_script, "plain"]),
+        &argv(&[safe_script, "plain"]),
         None,
         &BTreeMap::from([("ComSpec".into(), r"D:\Env\cmd.exe".into())]),
         &BTreeMap::from([("comspec".into(), r"E:\Secret\cmd.exe".into())]),
         Some(Path::new(r"C:\Fallback\cmd.exe")),
         &[],
         false,
-        |candidate| candidate == Path::new(metachar_script),
+        |candidate| candidate == Path::new(safe_script),
     )?;
     assert_eq!(plan.program, PathBuf::from(r"E:\Secret\cmd.exe"));
     assert_eq!(
         plan.args,
-        argv(&[
-            "/d",
-            "/e:on",
-            "/v:off",
-            "/c",
-            "@",
-            r"C:\tools\a^&b.cmd",
-            "plain"
-        ])
+        argv(&["/d", "/e:on", "/v:off", "/c", "@", safe_script, "plain"])
     );
     assert!(!plan.create_no_window);
 
     let fallback_plan = plan_launch(
-        &argv(&[metachar_script]),
+        &argv(&[safe_script]),
         None,
         &env,
         &secret_env,
         Some(Path::new(r"C:\Fallback\cmd.exe")),
         &[],
         true,
-        |candidate| candidate == Path::new(metachar_script),
+        |candidate| candidate == Path::new(safe_script),
     )?;
     assert_eq!(fallback_plan.program, PathBuf::from(r"C:\Fallback\cmd.exe"));
+
+    let Err(err) = plan_launch(
+        &argv(&[unquoted_metachar_script]),
+        None,
+        &env,
+        &secret_env,
+        None,
+        &[],
+        true,
+        |candidate| candidate == Path::new(unquoted_metachar_script),
+    ) else {
+        bail!("expected unquoted metacharacter batch script path to fail");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     Ok(())
 }
 
@@ -168,9 +167,19 @@ fn rejects_unsafe_batch_characters_without_leaking_values() -> Result<()> {
     for bad_arg in [
         format!(r#"{CANARY}"break"#),
         format!("%{CANARY}%"),
+        format!("!{CANARY}!"),
+        format!("hello !{CANARY}!"),
+        format!("hello %{CANARY}%"),
         format!("{CANARY}\rcalc"),
         format!("{CANARY}\ncalc"),
         format!("{CANARY}\0tail"),
+        format!("{CANARY}&ver"),
+        format!("{CANARY}|hostname"),
+        format!("{CANARY}>pwned.txt"),
+        format!("{CANARY}<in.txt"),
+        format!("{CANARY}^b"),
+        format!("({CANARY})"),
+        format!("{CANARY})"),
     ] {
         let result = plan_launch(
             &[safe_script.to_owned(), bad_arg],
@@ -195,9 +204,16 @@ fn rejects_unsafe_batch_characters_without_leaking_values() -> Result<()> {
     for bad_script in [
         format!(r#"C:\tools\{CANARY}"x.cmd"#),
         format!(r"C:\tools\%{CANARY}%.cmd"),
+        format!(r"C:\tools\!{CANARY}!.cmd"),
         format!("C:\\tools\\{CANARY}\r.cmd"),
         format!("C:\\tools\\{CANARY}\n.cmd"),
         format!("C:\\tools\\{CANARY}\0.cmd"),
+        format!(r"C:\tools\{CANARY}&x.cmd"),
+        format!(r"C:\tools\{CANARY}|x.cmd"),
+        format!(r"C:\tools\{CANARY}^x.cmd"),
+        format!(r"C:\tools\{CANARY}>x.cmd"),
+        format!(r"C:\tools\{CANARY}<x.cmd"),
+        format!(r"C:\tools\({CANARY}).cmd"),
     ] {
         let result = plan_launch(
             std::slice::from_ref(&bad_script),
@@ -382,8 +398,11 @@ fn validates_capture_dimensions_at_exact_pixel_boundary() -> Result<()> {
 fn evaluates_dxgi_idle_desktop_retry_and_access_lost_decisions() {
     assert!(!has_non_zero_pixel(&[]));
     assert!(!has_non_zero_pixel(&[0, 0, 0, 0, 0, 0, 0, 0]));
-    assert!(has_non_zero_pixel(&[0, 0, 0, 255]));
+    // Opaque all-black frames (alpha-only non-zero) are treated as blank.
+    assert!(!has_non_zero_pixel(&[0, 0, 0, 255]));
     assert!(has_non_zero_pixel(&[1, 0, 0, 0]));
+    assert!(has_non_zero_pixel(&[0, 1, 0, 255]));
+    assert!(has_non_zero_pixel(&[0, 0, 1, 255]));
 
     assert_eq!(evaluate_dxgi_frame(12_345, false), DxgiFrameAction::Accept);
     assert_eq!(evaluate_dxgi_frame(12_345, true), DxgiFrameAction::Accept);
@@ -436,27 +455,28 @@ fn filters_scm_session_changes_for_tracked_session() {
     let tracked_locked = [(1, "LogonUI.exe")];
     assert_eq!(
         filter_session_change(LOCK, Some(1), Some(1), Some(&tracked_locked)),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Lock {
             session_id: Some(1),
-            locked: true,
+            authoritative: true,
+        }
+    );
+    // Never drop an unlock solely because LogonUI.exe is still exiting.
+    assert_eq!(
+        filter_session_change(UNLOCK, Some(1), Some(1), Some(&tracked_locked)),
+        SessionChangeAction::Unlock {
+            session_id: Some(1),
         }
     );
     assert_eq!(
-        filter_session_change(UNLOCK, Some(1), Some(1), Some(&tracked_locked)),
-        SessionChangeAction::Ignore
-    );
-    assert_eq!(
         filter_session_change(UNLOCK, Some(1), Some(1), Some(&helper_alive)),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Unlock {
             session_id: Some(1),
-            locked: false,
         }
     );
     assert_eq!(
         filter_session_change(LOGON, Some(1), Some(1), Some(&helper_alive)),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Unlock {
             session_id: Some(1),
-            locked: false,
         }
     );
 
@@ -467,9 +487,9 @@ fn filters_scm_session_changes_for_tracked_session() {
     );
     assert_eq!(
         filter_session_change(LOCK, Some(1), Some(2), Some(&other_locked)),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Lock {
             session_id: Some(1),
-            locked: true,
+            authoritative: true,
         }
     );
     assert_eq!(
@@ -487,23 +507,22 @@ fn filters_scm_session_changes_when_untracked_or_snapshot_missing() {
     let helper_alive = [(1, "GANTRY-DESKTOP-HELPER.EXE")];
     let other_locked = [(1, "gantry-desktop-helper.exe"), (2, "LOGONUI.EXE")];
 
-    // Missing process snapshot fails closed on lock/logoff and permits active-console unlock.
+    // Missing process snapshot fails closed as an inferred lock (recoverable on DesktopReady).
     assert_eq!(
         filter_session_change(LOGOFF, Some(1), Some(1), None),
         SessionChangeAction::DisconnectSession(1)
     );
     assert_eq!(
         filter_session_change(LOCK, Some(1), Some(1), None),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Lock {
             session_id: Some(1),
-            locked: true,
+            authoritative: false,
         }
     );
     assert_eq!(
         filter_session_change(UNLOCK, Some(1), Some(1), None),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Unlock {
             session_id: Some(1),
-            locked: false,
         }
     );
     assert_eq!(
@@ -518,9 +537,9 @@ fn filters_scm_session_changes_when_untracked_or_snapshot_missing() {
     );
     assert_eq!(
         filter_session_change(LOCK, None, Some(1), None),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Lock {
             session_id: Some(1),
-            locked: true,
+            authoritative: false,
         }
     );
     assert_eq!(
@@ -537,17 +556,14 @@ fn filters_scm_session_changes_when_untracked_or_snapshot_missing() {
     );
     assert_eq!(
         filter_session_change(LOCK, None, None, None),
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Lock {
             session_id: None,
-            locked: true,
+            authoritative: false,
         }
     );
     assert_eq!(
         filter_session_change(UNLOCK, None, None, None),
-        SessionChangeAction::SetLocked {
-            session_id: None,
-            locked: false,
-        }
+        SessionChangeAction::Unlock { session_id: None }
     );
     assert_eq!(
         filter_session_change(99, Some(1), Some(1), Some(&helper_alive)),

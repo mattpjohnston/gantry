@@ -130,3 +130,98 @@ async fn exec_kills_descendants_on_cancel_timeout_and_disconnect() -> Result<()>
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn exec_runs_safe_batch_args_and_rejects_unquoted_metacharacters() -> Result<()> {
+    use gantry_guest_protocol::ProtocolErrorCode;
+
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("echo_args.cmd");
+    let marker = dir.path().join("pwned.txt");
+    std::fs::write(&script, "@echo off\r\necho FIRST=%1\r\necho ALL=%*\r\n")?;
+    let script_str = script.to_string_lossy().into_owned();
+
+    let (host, guest) = duplex(4096);
+    tokio::spawn(async move { AgentServer::new(Power).serve(guest).await });
+    let client = GuestClient::new(host);
+
+    let safe_request = AgentRequest::ExecStart {
+        argv: vec![
+            script_str.clone(),
+            "plain".into(),
+            "--mode=prod".into(),
+            "zz&ver x".into(),
+            String::new(),
+        ],
+        cwd: Some(dir.path().to_string_lossy().into_owned()),
+        env: BTreeMap::new(),
+        secret_env: SecretEnv::default(),
+        timeout_ms: 10_000,
+        session: ExecSession::Headless,
+        max_output_bytes: 4096,
+    };
+    let reply = client.call(safe_request, LIMIT).await?;
+    let mut stream = reply.stream.context("batch exec did not open")?;
+    let mut out = Vec::new();
+    loop {
+        match timeout(LIMIT, stream.output.recv()).await?? {
+            StreamEvent::Data(frame) if frame.kind == FrameKind::ExecStdout => {
+                out.extend(frame.payload);
+            }
+            StreamEvent::Data(frame) if frame.kind == FrameKind::ExecStderr => {}
+            StreamEvent::Finished(AgentResponse::ExecExit {
+                code: Some(0),
+                timed_out: false,
+                ..
+            }) => break,
+            event => bail!("unexpected safe batch exec event {event:?}"),
+        }
+    }
+    let stdout = String::from_utf8(out)?;
+    assert!(stdout.contains("FIRST=plain"), "stdout: {stdout}");
+    assert!(stdout.contains("--mode=prod"), "stdout: {stdout}");
+    assert!(stdout.contains("\"zz&ver x\""), "stdout: {stdout}");
+    assert!(!marker.exists(), "safe batch args created marker file");
+
+    for bad_arg in [
+        "zz&echo pwned",
+        "zz>pwned.txt",
+        "zz|hostname",
+        "a^b",
+        "(x)",
+        "%TEMP%",
+        "!TEMP!",
+        "a\"b",
+    ] {
+        let request = AgentRequest::ExecStart {
+            argv: vec![script_str.clone(), bad_arg.into()],
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            env: BTreeMap::new(),
+            secret_env: SecretEnv::default(),
+            timeout_ms: 10_000,
+            session: ExecSession::Headless,
+            max_output_bytes: 4096,
+        };
+        let reply = client.call(request, LIMIT).await?;
+        let body = if let Some(mut stream) = reply.stream {
+            match timeout(LIMIT, stream.output.recv()).await?? {
+                StreamEvent::Finished(body) => body,
+                event => bail!("expected ErrorReply for {bad_arg:?}, got {event:?}"),
+            }
+        } else {
+            reply.body
+        };
+        match body {
+            AgentResponse::ErrorReply {
+                code: ProtocolErrorCode::InvalidRequest | ProtocolErrorCode::Internal,
+                ..
+            } => {}
+            other => bail!("expected InvalidRequest/Internal for {bad_arg:?}, got {other:?}"),
+        }
+        assert!(
+            !marker.exists(),
+            "unsafe batch arg {bad_arg:?} created marker file"
+        );
+    }
+    Ok(())
+}

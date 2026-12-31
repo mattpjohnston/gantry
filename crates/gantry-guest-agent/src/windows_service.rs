@@ -181,14 +181,19 @@ fn handle_session_change(broker: &SessionBroker, event_type: u32) {
         process_refs.as_deref(),
     ) {
         SessionChangeAction::Ignore => {}
-        SessionChangeAction::SetLocked {
+        SessionChangeAction::Lock {
             session_id: Some(sid),
-            locked,
-        } => broker.set_locked_for_session(sid, locked),
-        SessionChangeAction::SetLocked {
+            authoritative: true,
+        } => broker.set_locked_for_session(sid, true),
+        SessionChangeAction::Lock {
             session_id: None,
-            locked,
-        } => broker.set_locked(locked),
+            authoritative: true,
+        } => broker.set_locked(true),
+        SessionChangeAction::Lock {
+            session_id,
+            authoritative: false,
+        } => broker.set_inferred_locked_for_session(session_id),
+        SessionChangeAction::Unlock { session_id } => broker.unlock_from_scm(session_id),
         SessionChangeAction::DisconnectSession(sid) => broker.disconnect_session(sid),
         SessionChangeAction::DisconnectAll => broker.disconnect(),
     }

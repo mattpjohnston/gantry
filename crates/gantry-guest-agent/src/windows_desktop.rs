@@ -17,6 +17,7 @@ use gantry_guest_protocol::{
 use std::{
     env, io,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant as StdInstant},
 };
 use tokio::{
@@ -251,6 +252,25 @@ async fn launch(mut command: Launch<'_>, job: &Job, wait_ms: u64) -> Result<u32,
     child.pid().map_err(|_| "could not query GUI PID")
 }
 
+static LAST_CAPTURE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn record_capture_error(event_type: EVENTLOG, detail: &str) {
+    let mut last = LAST_CAPTURE_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if last.as_deref() != Some(detail) {
+        log_event(EVENT_SOURCE, event_type, EVENT_CAPTURE_ERROR, detail);
+        *last = Some(detail.to_owned());
+    }
+}
+
+fn clear_capture_error() {
+    let mut last = LAST_CAPTURE_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *last = None;
+}
+
 async fn screenshot() -> DesktopReply {
     // A hung display driver must not stall probes or accumulate blocked threads.
     static SLOT: Semaphore = Semaphore::const_new(1);
@@ -262,7 +282,10 @@ async fn screenshot() -> DesktopReply {
         capture()
     });
     match timeout(Duration::from_secs(4), worker).await {
-        Ok(Ok(Ok(reply))) => reply,
+        Ok(Ok(Ok(reply))) => {
+            clear_capture_error();
+            reply
+        }
         Ok(Ok(Err(err))) => {
             let (code, message) = match err {
                 CaptureError::DisplayTooLarge(msg) => (Code::QuotaExceeded, msg),
@@ -270,29 +293,17 @@ async fn screenshot() -> DesktopReply {
                 CaptureError::TimedOut => (Code::Timeout, "DXGI capture timed out".into()),
                 CaptureError::Failed(msg) => (Code::Internal, msg),
             };
-            log_event(
-                EVENT_SOURCE,
-                EVENTLOG::WARNING_TYPE,
-                EVENT_CAPTURE_ERROR,
-                &message,
-            );
+            record_capture_error(EVENTLOG::WARNING_TYPE, &message);
             error(code, &message).into()
         }
         Ok(Err(join_err)) => {
             let message = format!("DXGI capture worker failed: {join_err}");
-            log_event(
-                EVENT_SOURCE,
-                EVENTLOG::ERROR_TYPE,
-                EVENT_CAPTURE_ERROR,
-                &message,
-            );
+            record_capture_error(EVENTLOG::ERROR_TYPE, &message);
             error(Code::Internal, "DXGI capture failed").into()
         }
         Err(_) => {
-            log_event(
-                EVENT_SOURCE,
+            record_capture_error(
                 EVENTLOG::WARNING_TYPE,
-                EVENT_CAPTURE_ERROR,
                 "DXGI capture timed out waiting for worker",
             );
             error(Code::Timeout, "DXGI capture timed out").into()

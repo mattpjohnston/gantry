@@ -46,9 +46,12 @@ pub enum DxgiFrameAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionChangeAction {
     Ignore,
-    SetLocked {
+    Lock {
         session_id: Option<u32>,
-        locked: bool,
+        authoritative: bool,
+    },
+    Unlock {
+        session_id: Option<u32>,
     },
     DisconnectSession(u32),
     DisconnectAll,
@@ -169,6 +172,7 @@ fn validate_batch_token(token: &str, label: &str) -> io::Result<()> {
             '\r' | '\n' => "CR/LF newline",
             '"' => "double quote",
             '%' => "percent sign (cmd.exe variable expansion)",
+            '!' => "exclamation mark (cmd.exe delayed expansion)",
             _ => continue,
         };
         return Err(io::Error::new(
@@ -176,31 +180,34 @@ fn validate_batch_token(token: &str, label: &str) -> io::Result<()> {
             format!("{label} cannot be passed safely to a Windows batch script: contains {reason}"),
         ));
     }
-    Ok(())
-}
-
-fn escape_batch_token(token: &str) -> String {
-    // Empty strings and strings containing whitespace are wrapped in `"..."` by
-    // `win-custody`. Because `"` and `%` were already rejected, `cmd.exe`
-    // metacharacters are inert inside those quotes.
-    if token.is_empty()
+    // `win-custody::Launch` only wraps empty strings and strings containing
+    // whitespace in double quotes. Caret-escaping unquoted tokens is unsafe
+    // because the outer `cmd.exe` strips carets before the batch script
+    // re-parses `%1`/`%*`.
+    let will_be_quoted = token.is_empty()
         || token
             .chars()
-            .any(|ch| matches!(ch, ' ' | '\t' | '\x0b' | '\x0c'))
-    {
-        return token.to_owned();
-    }
-    let mut escaped = String::with_capacity(token.len());
-    for ch in token.chars() {
-        if matches!(
-            ch,
-            '^' | '&' | '|' | '<' | '>' | '(' | ')' | '!' | ',' | ';' | '='
-        ) {
-            escaped.push('^');
+            .any(|ch| matches!(ch, ' ' | '\t' | '\x0b' | '\x0c'));
+    if !will_be_quoted {
+        for ch in token.chars() {
+            let reason = match ch {
+                '&' => "ampersand (&)",
+                '|' => "pipe (|)",
+                '<' => "input redirect (<)",
+                '>' => "output redirect (>)",
+                '^' => "caret (^)",
+                '(' | ')' => "parenthesis",
+                _ => continue,
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} cannot pass unquoted cmd.exe metacharacter {reason} to a Windows batch script without quotes"
+                ),
+            ));
         }
-        escaped.push(ch);
     }
-    escaped
+    Ok(())
 }
 
 /// Returns `true` when `path` names a Windows `.cmd` or `.bat` batch file after
@@ -345,10 +352,10 @@ pub fn plan_launch(
             .into_iter()
             .map(String::from),
     );
-    cmd_args.push(escape_batch_token(script));
+    cmd_args.push(script.to_owned());
     for arg in &argv[1..] {
         validate_batch_token(arg, "batch argument")?;
-        cmd_args.push(escape_batch_token(arg));
+        cmd_args.push(arg.clone());
     }
 
     Ok(WindowsLaunchPlan {
@@ -374,10 +381,14 @@ pub fn validate_capture_dimensions(width: u32, height: u32) -> Result<(), String
     Ok(())
 }
 
-/// Returns `true` when at least one byte in a BGRA frame buffer is non-zero,
-/// distinguishing a rendered desktop image from an uninitialized all-zero frame.
+/// Returns `true` when at least one pixel in a packed BGRA frame buffer has a
+/// non-zero color channel (B, G, or R), ignoring alpha so opaque all-black
+/// frames are treated as blank.
 pub fn has_non_zero_pixel(bgra: &[u8]) -> bool {
-    bgra.iter().any(|&byte| byte != 0)
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| (pixel[0] | pixel[1] | pixel[2]) != 0)
 }
 
 /// Decides how to handle a DXGI frame based on `LastPresentTime` and whether
@@ -451,30 +462,29 @@ pub fn filter_session_change(
                 }
             }
             WTS_SESSION_LOCK => {
+                let tracked_has_logon_ui =
+                    processes.is_some_and(|list| has_process_in_session(list, sid, LOGON_UI_IMAGE));
                 let other_session_locked = is_active_console
                     && processes.is_some_and(|list| {
                         has_process_in_other_session(list, sid, LOGON_UI_IMAGE)
-                            && !has_process_in_session(list, sid, LOGON_UI_IMAGE)
+                            && !tracked_has_logon_ui
                     });
                 if other_session_locked {
                     SessionChangeAction::Ignore
                 } else {
-                    SessionChangeAction::SetLocked {
+                    SessionChangeAction::Lock {
                         session_id: Some(sid),
-                        locked: true,
+                        authoritative: !is_active_console || tracked_has_logon_ui,
                     }
                 }
             }
             WTS_SESSION_LOGON | WTS_SESSION_UNLOCK => {
-                let target_still_locked = !is_active_console
-                    || processes
-                        .is_some_and(|list| has_process_in_session(list, sid, LOGON_UI_IMAGE));
-                if target_still_locked {
+                if tracked_session.is_some() && !is_active_console {
                     SessionChangeAction::Ignore
                 } else {
-                    SessionChangeAction::SetLocked {
+                    // Never drop an unlock solely because LogonUI.exe is still exiting.
+                    SessionChangeAction::Unlock {
                         session_id: Some(sid),
-                        locked: false,
                     }
                 }
             }
@@ -484,14 +494,11 @@ pub fn filter_session_change(
 
     match event_type {
         WTS_SESSION_LOGOFF => SessionChangeAction::DisconnectAll,
-        WTS_SESSION_LOCK => SessionChangeAction::SetLocked {
+        WTS_SESSION_LOCK => SessionChangeAction::Lock {
             session_id: None,
-            locked: true,
+            authoritative: false,
         },
-        WTS_SESSION_LOGON | WTS_SESSION_UNLOCK => SessionChangeAction::SetLocked {
-            session_id: None,
-            locked: false,
-        },
+        WTS_SESSION_LOGON | WTS_SESSION_UNLOCK => SessionChangeAction::Unlock { session_id: None },
         _ => SessionChangeAction::Ignore,
     }
 }

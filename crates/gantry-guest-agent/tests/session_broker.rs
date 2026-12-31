@@ -473,3 +473,116 @@ async fn session_scoped_lock_and_disconnect_isolate_sessions() -> Result<()> {
     timeout(LIMIT, agent).await???;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn inferred_locks_and_lingering_logon_ui_unlocks_recover_and_legacy_helpers_follow_console()
+-> Result<()> {
+    use gantry_guest_agent::windows_command::{SessionChangeAction, filter_session_change};
+
+    const LOCK: u32 = 7;
+    const UNLOCK: u32 = 8;
+
+    let broker = SessionBroker::new();
+    broker.service_ready();
+    let server = AgentServer::new(Power).with_desktop(broker.clone());
+    let (host, guest) = duplex(4096);
+    let host = GuestClient::new(host);
+    let agent = tokio::spawn(async move { server.serve_persistent(guest).await });
+
+    // 1. Pre-console global lock followed by session-scoped unlock clears the global lock.
+    assert_eq!(
+        filter_session_change(LOCK, None, None, None),
+        SessionChangeAction::Lock {
+            session_id: None,
+            authoritative: false,
+        }
+    );
+    broker.set_inferred_locked_for_session(None);
+
+    let (helper_io, token, service) = pipe(&broker)?;
+    let (_probe, state) = watch::channel(State::DesktopReady);
+    let (launches, _started) = mpsc::unbounded_channel();
+    let desktop = DesktopStub {
+        session_id: Some(1),
+        state,
+        launches,
+    };
+    let helper = tokio::spawn(async move { serve_helper(helper_io, &token, desktop).await });
+    timeout(LIMIT, async {
+        while broker.active_session() != Some(1) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    // Inferred lock clears on the helper's fresh DesktopReady probe.
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    // 2. Authoritative global lock followed by session-scoped SCM unlock clears global lock too.
+    broker.set_locked(true);
+    wait_for_state(&host, State::DesktopLocked).await?;
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(broker.state(), State::DesktopLocked);
+
+    let lingering = [(1, "LogonUI.exe")];
+    let SessionChangeAction::Unlock { session_id } =
+        filter_session_change(UNLOCK, Some(1), Some(1), Some(&lingering))
+    else {
+        bail!("expected Unlock even while LogonUI.exe lingers");
+    };
+    assert_eq!(session_id, Some(1));
+    broker.unlock_from_scm(session_id);
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    // 3. Inferred session lock fails closed immediately, then clears on next DesktopReady probe.
+    let SessionChangeAction::Lock {
+        session_id,
+        authoritative,
+    } = filter_session_change(LOCK, Some(1), Some(1), None)
+    else {
+        bail!("expected inferred Lock when WTS snapshot is missing");
+    };
+    assert_eq!((session_id, authoritative), (Some(1), false));
+    broker.set_inferred_locked_for_session(session_id);
+    assert_eq!(broker.state(), State::DesktopLocked);
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    // 4. Authoritative session lock does NOT clear on DesktopReady probes, and does NOT downgrade.
+    broker.set_locked_for_session(1, true);
+    broker.set_inferred_locked_for_session(Some(1));
+    wait_for_state(&host, State::DesktopLocked).await?;
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(broker.state(), State::DesktopLocked);
+    broker.unlock_from_scm(Some(1));
+    wait_for_state(&host, State::DesktopReady).await?;
+
+    broker.disconnect_session(1);
+    timeout(LIMIT, service).await???;
+    let _ = timeout(LIMIT, helper).await??;
+    assert_eq!(broker.state(), State::ServiceReady);
+
+    // 5. Legacy 64-byte helper (session_id == None) still receives console-targeted lock/unlock/disconnect.
+    let (legacy_io, token, legacy_service) = pipe(&broker)?;
+    let (_probe, state) = watch::channel(State::DesktopReady);
+    let (launches, _started) = mpsc::unbounded_channel();
+    let legacy = DesktopStub {
+        session_id: None,
+        state,
+        launches,
+    };
+    let legacy_helper = tokio::spawn(async move { serve_helper(legacy_io, &token, legacy).await });
+    wait_for_state(&host, State::DesktopReady).await?;
+    assert_eq!(broker.active_session(), None);
+
+    broker.set_locked_for_session(1, true);
+    wait_for_state(&host, State::DesktopLocked).await?;
+    broker.unlock_from_scm(Some(1));
+    wait_for_state(&host, State::DesktopReady).await?;
+    broker.disconnect_session(1);
+    timeout(LIMIT, legacy_service).await???;
+    let _ = timeout(LIMIT, legacy_helper).await??;
+    assert_eq!(broker.state(), State::ServiceReady);
+
+    drop(host);
+    timeout(LIMIT, agent).await???;
+    Ok(())
+}

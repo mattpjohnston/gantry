@@ -7,7 +7,7 @@ use gantry_guest_protocol::{
     ProtocolErrorCode as Code, read_frame, write_frame,
 };
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fmt,
     fs::OpenOptions,
     io::{self, Write},
@@ -94,22 +94,44 @@ pub trait Desktop: Send + Sync {
 
 type Call = (Request, oneshot::Sender<DesktopReply>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockStrength {
+    Inferred,
+    Authoritative,
+}
+
 #[derive(Debug)]
 struct Status {
     state: DesktopState,
     calls: Option<mpsc::Sender<Call>>,
     stop: Option<oneshot::Sender<()>>,
-    locked: bool,
+    locked: Option<LockStrength>,
+    legacy_locked: Option<LockStrength>,
     session_id: Option<u32>,
-    locked_sessions: BTreeSet<u32>,
+    locked_sessions: BTreeMap<u32, LockStrength>,
 }
 
 impl Status {
     fn is_locked(&self) -> bool {
-        self.locked
+        self.locked.is_some()
+            || self.legacy_locked.is_some()
             || self
                 .session_id
-                .is_some_and(|sid| self.locked_sessions.contains(&sid))
+                .is_some_and(|sid| self.locked_sessions.contains_key(&sid))
+    }
+
+    fn has_authoritative_lock(&self) -> bool {
+        self.locked == Some(LockStrength::Authoritative)
+            || self.legacy_locked == Some(LockStrength::Authoritative)
+            || self.session_id.is_some_and(|sid| {
+                self.locked_sessions.get(&sid) == Some(&LockStrength::Authoritative)
+            })
+    }
+
+    fn matches_session(&self, session_id: u32) -> bool {
+        // Legacy 64-byte helpers omit their session ID, so console-targeted
+        // events apply to them while 68-byte helpers stay isolated per session.
+        self.session_id == Some(session_id) || self.session_id.is_none()
     }
 }
 
@@ -122,9 +144,10 @@ impl Default for SessionBroker {
             state: DesktopState::Booting,
             calls: None,
             stop: None,
-            locked: false,
+            locked: None,
+            legacy_locked: None,
             session_id: None,
-            locked_sessions: BTreeSet::new(),
+            locked_sessions: BTreeMap::new(),
         })))
     }
 }
@@ -136,6 +159,7 @@ impl Drop for Connection<'_> {
         let mut status = self.0.status();
         status.calls = None;
         status.stop = None;
+        status.legacy_locked = None;
         status.session_id = None;
         status.state = DesktopState::ServiceReady;
     }
@@ -168,7 +192,7 @@ impl SessionBroker {
     /// A lock notification overrides probes until Windows reports unlock.
     pub fn set_locked(&self, locked: bool) {
         let mut status = self.status();
-        status.locked = locked;
+        status.locked = locked.then_some(LockStrength::Authoritative);
         if status.stop.is_some() {
             status.state = if status.is_locked() {
                 DesktopState::DesktopLocked
@@ -183,11 +207,62 @@ impl SessionBroker {
     pub fn set_locked_for_session(&self, session_id: u32, locked: bool) {
         let mut status = self.status();
         if locked {
-            status.locked_sessions.insert(session_id);
+            status
+                .locked_sessions
+                .insert(session_id, LockStrength::Authoritative);
         } else {
             status.locked_sessions.remove(&session_id);
         }
-        if status.stop.is_some() && status.session_id == Some(session_id) {
+        if status.stop.is_some() && status.session_id.is_none() {
+            status.legacy_locked = locked.then_some(LockStrength::Authoritative);
+        }
+        if status.stop.is_some() && status.matches_session(session_id) {
+            status.state = if status.is_locked() {
+                DesktopState::DesktopLocked
+            } else {
+                DesktopState::UserLoggedOn
+            };
+        }
+    }
+
+    /// Records a fail-closed lock inferred without confirming `LogonUI.exe` in
+    /// the target session. Never downgrades an authoritative lock, and clears
+    /// automatically on a fresh `DesktopReady` probe from the active console.
+    pub fn set_inferred_locked_for_session(&self, session_id: Option<u32>) {
+        let mut status = self.status();
+        if let Some(sid) = session_id {
+            status
+                .locked_sessions
+                .entry(sid)
+                .or_insert(LockStrength::Inferred);
+            if status.stop.is_some() && status.session_id.is_none() {
+                status.legacy_locked.get_or_insert(LockStrength::Inferred);
+            }
+            if status.stop.is_some() && status.matches_session(sid) {
+                status.state = DesktopState::DesktopLocked;
+            }
+        } else {
+            status.locked.get_or_insert(LockStrength::Inferred);
+            if status.stop.is_some() {
+                status.state = DesktopState::DesktopLocked;
+            }
+        }
+    }
+
+    /// Clears global and matching session locks on SCM logon/unlock so a
+    /// pre-console global lock cannot remain stuck after a session unlocks.
+    pub fn unlock_from_scm(&self, session_id: Option<u32>) {
+        let mut status = self.status();
+        status.locked = None;
+        if let Some(sid) = session_id {
+            status.locked_sessions.remove(&sid);
+        }
+        if session_id.is_none() || status.session_id.is_none() {
+            status.legacy_locked = None;
+        }
+        let applies =
+            status.stop.is_some() && session_id.is_none_or(|sid| status.matches_session(sid));
+        if applies {
             status.state = if status.is_locked() {
                 DesktopState::DesktopLocked
             } else {
@@ -199,15 +274,18 @@ impl SessionBroker {
     pub fn disconnect(&self) {
         let mut status = self.status();
         status.stop.take();
+        status.legacy_locked = None;
         status.session_id = None;
         status.state = DesktopState::ServiceReady;
     }
 
-    /// Disconnects the active helper only if it belongs to `session_id`.
+    /// Disconnects the active helper if it belongs to `session_id` or uses the
+    /// legacy 64-byte handshake without a session ID.
     pub fn disconnect_session(&self, session_id: u32) {
         let mut status = self.status();
-        if status.session_id == Some(session_id) {
+        if status.stop.is_some() && status.matches_session(session_id) {
             status.stop.take();
+            status.legacy_locked = None;
             status.session_id = None;
             status.state = DesktopState::ServiceReady;
         }
@@ -218,8 +296,23 @@ impl SessionBroker {
             return Err(BAD.into());
         }
         let mut status = self.status();
-        if status.stop.is_some() && !status.is_locked() {
-            status.state = state;
+        if status.stop.is_some() {
+            if state == DesktopState::DesktopReady && !status.has_authoritative_lock() {
+                if status.locked == Some(LockStrength::Inferred) {
+                    status.locked = None;
+                }
+                if status.legacy_locked == Some(LockStrength::Inferred) {
+                    status.legacy_locked = None;
+                }
+                if let Some(sid) = status.session_id
+                    && status.locked_sessions.get(&sid) == Some(&LockStrength::Inferred)
+                {
+                    status.locked_sessions.remove(&sid);
+                }
+            }
+            if !status.is_locked() {
+                status.state = state;
+            }
         }
         Ok(())
     }
