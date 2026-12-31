@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -99,6 +103,7 @@ def record_pid(pid: int) -> None:
 def generate_git_diff(baseline_dir: Path, guest_dir: Path) -> str:
     if os.environ.get("FAKE_GANTRY_EMPTY_DIFF") == "1":
         return ""
+    drop_mode_diff = os.environ.get("FAKE_GANTRY_DROP_MODE_DIFF") == "1"
     base_files = {
         p.relative_to(baseline_dir).as_posix(): p
         for p in sorted(baseline_dir.rglob("*"))
@@ -113,6 +118,16 @@ def generate_git_diff(baseline_dir: Path, guest_dir: Path) -> str:
     for rel in sorted(set(base_files) | set(guest_files)):
         old_p = base_files.get(rel)
         new_p = guest_files.get(rel)
+        old_mode = (
+            ("100755" if (old_p.stat().st_mode & 0o111) else "100644")
+            if old_p is not None
+            else None
+        )
+        new_mode = (
+            ("100755" if (new_p.stat().st_mode & 0o111) else "100644")
+            if new_p is not None
+            else None
+        )
         old_lines = (
             old_p.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
             if old_p is not None
@@ -123,18 +138,32 @@ def generate_git_diff(baseline_dir: Path, guest_dir: Path) -> str:
             if new_p is not None
             else []
         )
-        if old_lines == new_lines:
+        mode_changed = (
+            not drop_mode_diff
+            and old_mode is not None
+            and new_mode is not None
+            and old_mode != new_mode
+        )
+        if old_lines == new_lines and not mode_changed:
             continue
         chunks.append(f"diff --git a/{rel} b/{rel}\n")
-        diff_lines = list(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{rel}" if old_p is not None else "/dev/null",
-                tofile=f"b/{rel}" if new_p is not None else "/dev/null",
+        if old_mode is None and new_mode is not None:
+            chunks.append(f"new file mode {new_mode}\n")
+        elif new_mode is None and old_mode is not None:
+            chunks.append(f"deleted file mode {old_mode}\n")
+        elif mode_changed:
+            chunks.append(f"old mode {old_mode}\n")
+            chunks.append(f"new mode {new_mode}\n")
+        if old_lines != new_lines:
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile=f"a/{rel}" if old_p is not None else "/dev/null",
+                    tofile=f"b/{rel}" if new_p is not None else "/dev/null",
+                )
             )
-        )
-        chunks.extend(diff_lines)
+            chunks.extend(diff_lines)
     return "".join(chunks)
 
 
@@ -166,6 +195,8 @@ def run_daemon_serve(args: argparse.Namespace) -> int:
     server.bind(str(sock_path))
     server.listen(16)
     server.settimeout(0.2)
+    sys.stderr.write(f"fake-gantry daemon listening on {sock_path}\n")
+    sys.stderr.flush()
 
     try:
         while not shutdown_flag:
@@ -200,7 +231,13 @@ def run_daemon_serve(args: argparse.Namespace) -> int:
                     if delay_ms > 0:
                         time.sleep(delay_ms / 1000.0)
                     if os.environ.get("FAKE_GANTRY_FAIL_BOOT") == "1":
-                        resp = {"exit_code": 70, "error": "simulated boot failure"}
+                        fail_code = int(
+                            os.environ.get("FAKE_GANTRY_FAIL_BOOT_CODE", "70")
+                        )
+                        fail_err = os.environ.get(
+                            "FAKE_GANTRY_FAIL_BOOT_ERROR", "simulated boot failure"
+                        )
+                        resp = {"exit_code": fail_code, "error": fail_err}
                     else:
                         lease_id = f"lease-{uuid.uuid4().hex[:8]}"
                         vmm = subprocess.Popen(
@@ -332,32 +369,41 @@ def run_daemon_serve(args: argparse.Namespace) -> int:
                     }
                 elif op == "destroy":
                     lid = req["lease"]
-                    proc = vmm_procs.pop(lid, None)
-                    if proc is not None and proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=5.0)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=5.0)
-                    rec = leases.get(lid, {"lease_id": lid, "state": "released"})
-                    rec["state"] = "released"
-                    (leases_dir / f"{lid}.json").write_text(
-                        json.dumps(rec, indent=2), encoding="utf-8"
-                    )
-                    ws_dir = guest_root / lid
-                    if ws_dir.exists():
-                        shutil.rmtree(ws_dir, ignore_errors=True)
-                    resp = {
-                        "exit_code": 0,
-                        "payload": {"type": "lease_destroyed", "lease": rec},
-                    }
+                    if os.environ.get("FAKE_GANTRY_FAIL_DESTROY") == "1":
+                        resp = {
+                            "exit_code": 70,
+                            "error": "simulated destroy failure",
+                        }
+                    else:
+                        proc = vmm_procs.pop(lid, None)
+                        if proc is not None and proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=5.0)
+                        rec = leases.get(lid, {"lease_id": lid, "state": "released"})
+                        rec["state"] = "released"
+                        (leases_dir / f"{lid}.json").write_text(
+                            json.dumps(rec, indent=2), encoding="utf-8"
+                        )
+                        ws_dir = guest_root / lid
+                        if ws_dir.exists():
+                            shutil.rmtree(ws_dir, ignore_errors=True)
+                        resp = {
+                            "exit_code": 0,
+                            "payload": {"type": "lease_destroyed", "lease": rec},
+                        }
                 elif op == "stop":
                     shutdown_flag = True
                     resp = {"exit_code": 0, "payload": {"type": "shutting_down"}}
                 else:
                     resp = {"exit_code": 2, "error": f"unknown op {op}"}
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                try:
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
     finally:
         for proc in vmm_procs.values():
             if proc.poll() is None:
@@ -604,19 +650,40 @@ def is_pid_alive(pid: int) -> bool:
 
 
 class BenchUnitTests(unittest.TestCase):
-    def test_interleave_schedule_alternates_round_robin(self) -> None:
-        sched = BENCH.interleave_schedule(["prev", "current"], iterations=3, warmup=1)
+    def test_timeout_and_sampler_constants(self) -> None:
+        self.assertEqual(BENCH.DESTROY_TIMEOUT_SECS, 95.0)
+        self.assertEqual(BENCH.DAEMON_STOP_TIMEOUT_SECS, 30.0)
+        self.assertEqual(BENCH.SAMPLER_INTERVAL_SECS, 0.100)
+        self.assertEqual(BENCH.MIN_COMPARE_SAMPLES, 3)
+
+    def test_interleave_schedule_uses_abba_round_ordering(self) -> None:
+        sched = BENCH.interleave_schedule(["prev", "current"], iterations=3, warmup=2)
         expected = [
             ("warmup", 0, "prev"),
             ("warmup", 0, "current"),
+            ("warmup", 1, "current"),
+            ("warmup", 1, "prev"),
             ("measured", 0, "prev"),
             ("measured", 0, "current"),
-            ("measured", 1, "prev"),
             ("measured", 1, "current"),
+            ("measured", 1, "prev"),
             ("measured", 2, "prev"),
             ("measured", 2, "current"),
         ]
         self.assertEqual(sched, expected)
+
+        sched_three = BENCH.interleave_schedule(["a", "b", "c"], iterations=2, warmup=0)
+        self.assertEqual(
+            sched_three,
+            [
+                ("measured", 0, "a"),
+                ("measured", 0, "b"),
+                ("measured", 0, "c"),
+                ("measured", 1, "c"),
+                ("measured", 1, "b"),
+                ("measured", 1, "a"),
+            ],
+        )
 
     def test_interleave_schedule_validates_inputs(self) -> None:
         with self.assertRaises(ValueError):
@@ -701,13 +768,16 @@ class BenchUnitTests(unittest.TestCase):
         res_faster = BENCH.compare_series(prev, faster, lower_is_better=True)
         self.assertEqual(res_faster["verdict"], "faster")
         self.assertEqual(res_faster["delta"], -20.0)
+        self.assertIsNone(res_faster["reason"])
 
         res_slower = BENCH.compare_series(prev, slower, lower_is_better=True)
         self.assertEqual(res_slower["verdict"], "slower")
         self.assertEqual(res_slower["delta"], 20.0)
+        self.assertIsNone(res_slower["reason"])
 
         res_noisy = BENCH.compare_series(prev, noisy, lower_is_better=True)
         self.assertEqual(res_noisy["verdict"], "no_measurable_difference")
+        self.assertIsNone(res_noisy["reason"])
 
         res_lower = BENCH.compare_series(
             prev, faster, lower_is_better=True, kind="quantity"
@@ -723,7 +793,24 @@ class BenchUnitTests(unittest.TestCase):
         res_unverified = BENCH.compare_series(prev, faster, verified=False)
         self.assertEqual(res_unverified["verdict"], "inconclusive")
 
-    def test_compute_cede_sizing_lazy_ram_and_exceeds_limit(self) -> None:
+        # Require n >= 3 per candidate so n=1 (zero spread) and n=2 stay inconclusive.
+        prev_one = BENCH.summarize_series([100.0])
+        curr_one = BENCH.summarize_series([50.0])
+        res_n1 = BENCH.compare_series(prev_one, curr_one, lower_is_better=True)
+        self.assertEqual(res_n1["verdict"], "inconclusive")
+        self.assertIn("fewer than 3", res_n1["reason"])
+
+        prev_two = BENCH.summarize_series([100.0, 101.0])
+        curr_two = BENCH.summarize_series([50.0, 51.0])
+        res_n2 = BENCH.compare_series(prev_two, curr_two, lower_is_better=True)
+        self.assertEqual(res_n2["verdict"], "inconclusive")
+        self.assertIn("fewer than 3", res_n2["reason"])
+
+        res_mixed_n = BENCH.compare_series(prev, curr_two, lower_is_better=True)
+        self.assertEqual(res_mixed_n["verdict"], "inconclusive")
+        self.assertIn("fewer than 3", res_mixed_n["reason"])
+
+    def test_compute_cede_sizing_vmm_scoped_fallback_and_page_cache(self) -> None:
         lazy = BENCH.compute_cede_sizing(
             guest_memory_mib=2048,
             current_overhead_mib=512,
@@ -735,12 +822,28 @@ class BenchUnitTests(unittest.TestCase):
         self.assertEqual(lazy["current_vmm_overhead_mib"], 512)
         self.assertEqual(lazy["current_need_mib"], 2560)
         self.assertEqual(lazy["current_limit_mib"], 2560)
+        self.assertEqual(lazy["observed_vmm_peak_max_mib"], 220.0)
+        self.assertEqual(lazy["observed_total_peak_max_mib"], 260.0)
         self.assertEqual(lazy["observed_overhead_over_guest_mib"], 0.0)
-        self.assertEqual(lazy["recommended_need_mib"], 299)
+        self.assertEqual(lazy["sizing_basis"], "vmm_peak")
+        self.assertEqual(lazy["recommended_need_mib"], 253)
         self.assertEqual(lazy["recommended_limit_mib"], 2637)
         self.assertFalse(lazy["exceeds_current_limit"])
-        self.assertEqual(lazy["cede_run_flags"], "--need-mib 299 --limit-mib 2637")
+        self.assertEqual(lazy["cede_run_flags"], "--need-mib 253 --limit-mib 2637")
         self.assertIn("lazily allocated", lazy["note"])
+        self.assertIn("page cache", lazy["note"].lower())
+
+        # Daemon memory pushing total past current_limit_mib must not trip VMM-scoped limit.
+        daemon_pushed = BENCH.compute_cede_sizing(
+            guest_memory_mib=2048,
+            current_overhead_mib=512,
+            observed_vmm_peak_mib=2550.0,
+            observed_total_peak_mib=2620.0,
+            safety_margin_pct=15.0,
+        )
+        self.assertFalse(daemon_pushed["exceeds_current_limit"])
+        self.assertEqual(daemon_pushed["recommended_need_mib"], 2933)
+        self.assertEqual(daemon_pushed["observed_total_peak_max_mib"], 2620.0)
 
         exceeded = BENCH.compute_cede_sizing(
             guest_memory_mib=2048,
@@ -751,10 +854,209 @@ class BenchUnitTests(unittest.TestCase):
         )
         self.assertEqual(exceeded["observed_overhead_over_guest_mib"], 652.0)
         self.assertTrue(exceeded["exceeds_current_limit"])
-        self.assertEqual(exceeded["recommended_need_mib"], 3174)
-        self.assertEqual(exceeded["recommended_limit_mib"], 3174)
-        self.assertEqual(exceeded["cede_run_flags"], "--need-mib 3174 --limit-mib 3174")
+        self.assertEqual(exceeded["recommended_need_mib"], 3105)
+        self.assertEqual(exceeded["recommended_limit_mib"], 3105)
+        self.assertEqual(exceeded["cede_run_flags"], "--need-mib 3105 --limit-mib 3105")
         self.assertIn("exceeded", exceeded["note"].lower())
+        self.assertIn("page cache", exceeded["note"].lower())
+
+        # Non-Linux / missing VMM peak falls back to total peak and documents it.
+        fallback = BENCH.compute_cede_sizing(
+            guest_memory_mib=2048,
+            current_overhead_mib=512,
+            observed_vmm_peak_mib=0.0,
+            observed_total_peak_mib=300.0,
+            safety_margin_pct=15.0,
+        )
+        self.assertEqual(fallback["sizing_basis"], "total_peak_fallback")
+        self.assertEqual(fallback["recommended_need_mib"], 345)
+        self.assertFalse(fallback["exceeds_current_limit"])
+        self.assertIn("fell back", fallback["note"].lower())
+        self.assertIn("page cache", fallback["note"].lower())
+
+    def test_populate_baseline_workspace_writes_script_mode_0644(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "baseline"
+            BENCH.populate_baseline_workspace(baseline)
+            mode = stat.S_IMODE((baseline / "script.sh").stat().st_mode)
+            self.assertEqual(mode, 0o644)
+
+    def test_aggregate_report_excludes_failed_samples_and_formats_errors(self) -> None:
+        dummy_args = argparse.Namespace(
+            iterations=3,
+            warmup=1,
+            os="linux",
+            boot_json=None,
+            templates_dir=Path("/var/tmp/gantry/templates"),
+            vcpus=2,
+            memory_mib=2048,
+            admission="fallback-host",
+            cede_bin="cede",
+            clone_policy="reflink-only",
+            ttl_secs=300,
+            exec_cmd="printf gantry-bench-ok",
+            expected_exec_substr="gantry-bench-ok",
+            current_overhead_mib=512,
+            safety_margin_pct=15.0,
+            no_cgroup=True,
+        )
+        candidates_info = {
+            "broken": {"path": "/bin/true", "admission": "fallback-host"},
+            "healthy": {"path": "/bin/true", "admission": "fallback-host"},
+        }
+
+        def make_sample(
+            *,
+            step: int,
+            phase: str,
+            rnd: int,
+            cand: str,
+            ok: bool,
+            verified: bool,
+            cleanup_ok: bool = True,
+            retained_dir: str | None = None,
+            errors: list[str] | None = None,
+            vmm_mib: float = 200.0,
+            total_mib: float = 240.0,
+            daemon_mib: float = 40.0,
+            cpu_ms: float = 50.0,
+        ) -> dict[str, object]:
+            return {
+                "step": step,
+                "phase": phase,
+                "round": rnd,
+                "candidate": cand,
+                "admission": "fallback-host",
+                "ok": ok,
+                "verified": verified,
+                "cleanup_ok": cleanup_ok,
+                "retained_dir": retained_dir,
+                "errors": list(errors or []),
+                "ops": {
+                    "boot": {
+                        "wall_ms": 120.0,
+                        "ok": ok,
+                        "verified": verified,
+                    }
+                },
+                "telemetry": {
+                    "memory_source": "proc_rss_sampler",
+                    "total_peak_memory_mib": total_mib,
+                    "vmm_peak_memory_mib": vmm_mib,
+                    "daemon_peak_memory_mib": daemon_mib,
+                    "total_cpu_ms": cpu_ms,
+                    "loadavg_1m_max": 0.5,
+                },
+            }
+
+        # Case 1: Only failed/unverified candidate -> cede_sizing is None everywhere.
+        failed_only_samples = [
+            make_sample(
+                step=0,
+                phase="warmup",
+                rnd=0,
+                cand="broken",
+                ok=False,
+                verified=False,
+                errors=["boot failed (exit 75): IoPressure warmup"],
+                vmm_mib=0.0,
+                total_mib=35.0,
+                daemon_mib=35.0,
+                cpu_ms=10.0,
+            ),
+            make_sample(
+                step=1,
+                phase="measured",
+                rnd=0,
+                cand="broken",
+                ok=False,
+                verified=False,
+                cleanup_ok=False,
+                retained_dir="/var/tmp/gb-test/i001",
+                errors=[
+                    "boot failed (exit 75): IoPressure",
+                    "cleanup destroy failed: timeout",
+                ],
+                vmm_mib=0.0,
+                total_mib=35.0,
+                daemon_mib=35.0,
+                cpu_ms=12.0,
+            ),
+        ]
+        failed_report = BENCH.aggregate_report(
+            candidates_info={"broken": candidates_info["broken"]},
+            interleave_order=["broken"],
+            selected_ops=["boot"],
+            schedule=[("warmup", 0, "broken"), ("measured", 0, "broken")],
+            samples=failed_only_samples,
+            args=dummy_args,
+            template_name="linux",
+            cgroup_available=False,
+            systemd_run_used=False,
+        )
+        broken_summary = failed_report["candidates"]["broken"]
+        self.assertIsNone(broken_summary["cede_sizing"])
+        self.assertIsNone(failed_report["cede_sizing"])
+        self.assertEqual(broken_summary["telemetry"]["total_peak_memory_mib"]["n"], 0)
+        self.assertEqual(broken_summary["telemetry"]["vmm_peak_memory_mib"]["n"], 0)
+        self.assertEqual(broken_summary["telemetry"]["daemon_peak_memory_mib"]["n"], 0)
+        self.assertEqual(broken_summary["telemetry"]["total_cpu_ms"]["n"], 0)
+
+        text = BENCH.format_text_report(failed_report)
+        self.assertIn("no verified samples; no sizing recommendation", text)
+        self.assertNotIn("--need-mib 0", text)
+        self.assertNotIn("--need-mib 35", text)
+        self.assertIn("boot failed (exit 75): IoPressure warmup", text)
+        self.assertIn("boot failed (exit 75): IoPressure", text)
+        self.assertIn("cleanup destroy failed: timeout", text)
+        self.assertIn("/var/tmp/gb-test/i001", text)
+
+        # Case 2: Failed candidate with huge bogus peak must not contaminate overall sizing.
+        mixed_samples = [
+            make_sample(
+                step=0,
+                phase="measured",
+                rnd=0,
+                cand="broken",
+                ok=False,
+                verified=False,
+                errors=["boot failed (exit 75): IoPressure"],
+                vmm_mib=4000.0,
+                total_mib=4100.0,
+                daemon_mib=100.0,
+                cpu_ms=999.0,
+            ),
+            make_sample(
+                step=1,
+                phase="measured",
+                rnd=0,
+                cand="healthy",
+                ok=True,
+                verified=True,
+                vmm_mib=200.0,
+                total_mib=240.0,
+                daemon_mib=40.0,
+                cpu_ms=50.0,
+            ),
+        ]
+        mixed_report = BENCH.aggregate_report(
+            candidates_info=candidates_info,
+            interleave_order=["broken", "healthy"],
+            selected_ops=["boot"],
+            schedule=[("measured", 0, "broken"), ("measured", 0, "healthy")],
+            samples=mixed_samples,
+            args=dummy_args,
+            template_name="linux",
+            cgroup_available=False,
+            systemd_run_used=False,
+        )
+        self.assertIsNone(mixed_report["candidates"]["broken"]["cede_sizing"])
+        self.assertIsNotNone(mixed_report["candidates"]["healthy"]["cede_sizing"])
+        self.assertIsNotNone(mixed_report["cede_sizing"])
+        self.assertEqual(
+            mixed_report["cede_sizing"]["observed_vmm_peak_max_mib"], 200.0
+        )
+        self.assertEqual(mixed_report["cede_sizing"]["recommended_need_mib"], 230)
 
     def test_resolve_default_work_dir_avoids_tmp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -865,14 +1167,14 @@ class BenchEndToEndTests(unittest.TestCase):
         self.assertEqual(report["overall"]["measured_failed"], 0)
         self.assertEqual(report["overall"]["measured_unverified"], 0)
 
-        # Verify warmup + alternating round-robin schedule.
+        # Verify warmup + AB/BA counterbalanced round schedule.
         expected_pairs = [
             ("warmup", "prev"),
             ("warmup", "current"),
             ("measured", "prev"),
             ("measured", "current"),
-            ("measured", "prev"),
             ("measured", "current"),
+            ("measured", "prev"),
             ("measured", "prev"),
             ("measured", "current"),
         ]
@@ -1240,6 +1542,318 @@ class BenchEndToEndTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc_mutex.returncode, 2)
+
+        # Reject --os windows whenever exec or diff is requested.
+        for extra_args in (
+            ["--os", "windows"],
+            ["--os", "windows", "--ops", "exec"],
+            ["--os", "windows", "--ops", "diff"],
+        ):
+            proc_win = subprocess.run(
+                [
+                    sys.executable,
+                    str(BENCH_PATH),
+                    "--candidate",
+                    f"a={self.fake_gantry}",
+                    *extra_args,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_win.returncode, 2, f"expected exit 2 for {extra_args}"
+            )
+            self.assertIn("windows", proc_win.stderr.lower())
+
+        # Reject unwritable --json-out before running any iterations.
+        pid_log = self.root / "pids-unwritable.log"
+        cand_bin = make_wrapper_executable(
+            self.root / "gantry-unwritable",
+            self.fake_gantry,
+            {"FAKE_GANTRY_PID_LOG": str(pid_log)},
+        )
+        bad_parent_file = self.root / "not-a-dir"
+        bad_parent_file.write_text("file", encoding="utf-8")
+        proc_bad_out = subprocess.run(
+            [
+                sys.executable,
+                str(BENCH_PATH),
+                "--candidate",
+                f"a={cand_bin}",
+                "--iterations",
+                "1",
+                "--json-out",
+                str(bad_parent_file / "report.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad_out.returncode, 2)
+        self.assertFalse(pid_log.exists())
+
+        out_dir = self.root / "existing-dir"
+        out_dir.mkdir()
+        proc_dir_out = subprocess.run(
+            [
+                sys.executable,
+                str(BENCH_PATH),
+                "--candidate",
+                f"a={cand_bin}",
+                "--iterations",
+                "1",
+                "--json-out",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_dir_out.returncode, 2)
+        self.assertFalse(pid_log.exists())
+
+    def test_e2e_retains_iter_dir_on_destroy_failure(self) -> None:
+        work_dir = self.root / "work-retain"
+        work_dir.mkdir()
+        pid_log = self.root / "pids-retain.log"
+        json_out = self.root / "report-retain.json"
+
+        fail_destroy_bin = make_wrapper_executable(
+            self.root / "gantry-fail-destroy",
+            self.fake_gantry,
+            {
+                "FAKE_GANTRY_PID_LOG": str(pid_log),
+                "FAKE_GANTRY_FAIL_DESTROY": "1",
+            },
+        )
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BENCH_PATH),
+                    "--candidate",
+                    f"broken={fail_destroy_bin}",
+                    "--ops",
+                    "boot",
+                    "--iterations",
+                    "1",
+                    "--no-cgroup",
+                    "--templates-dir",
+                    str(self.templates_dir),
+                    "--work-dir",
+                    str(work_dir),
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertTrue(json_out.is_file())
+
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertFalse(report["overall"]["ok"])
+            sample = report["samples"][0]
+            self.assertFalse(sample["cleanup_ok"])
+            self.assertFalse(sample["ok"])
+            retained_str = sample["retained_dir"]
+            self.assertIsInstance(retained_str, str)
+            retained_path = Path(retained_str)
+            self.assertTrue(retained_path.is_dir())
+
+            lease_id = sample["lease_id"]
+            self.assertIsNotNone(lease_id)
+            lease_file = retained_path / "s" / "leases" / f"{lease_id}.json"
+            self.assertTrue(lease_file.is_file())
+            lease_data = json.loads(lease_file.read_text(encoding="utf-8"))
+            self.assertEqual(lease_data["lease_id"], lease_id)
+            self.assertEqual(lease_data["state"], "ready")
+
+            daemon_log = retained_path / "w" / "daemon.log"
+            self.assertTrue(daemon_log.is_file())
+            self.assertGreater(len(daemon_log.read_text(encoding="utf-8").strip()), 0)
+
+            self.assertIn(retained_str, proc.stderr)
+            self.assertIn(retained_str, proc.stdout)
+            self.assertIn("simulated destroy failure", proc.stdout)
+            self.assertIn("no verified samples; no sizing recommendation", proc.stdout)
+            self.assertIsNone(report["candidates"]["broken"]["cede_sizing"])
+            self.assertIsNone(report["cede_sizing"])
+            self.assert_no_leaked_pids(pid_log)
+        finally:
+            if work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_e2e_boot_failure_prints_error_and_omits_sizing(self) -> None:
+        work_dir = self.root / "work-iopressure"
+        work_dir.mkdir()
+        pid_log = self.root / "pids-iopressure.log"
+        json_out = self.root / "report-iopressure.json"
+
+        fail_boot_bin = make_wrapper_executable(
+            self.root / "gantry-fail-boot",
+            self.fake_gantry,
+            {
+                "FAKE_GANTRY_PID_LOG": str(pid_log),
+                "FAKE_GANTRY_FAIL_BOOT": "1",
+                "FAKE_GANTRY_FAIL_BOOT_CODE": "75",
+                "FAKE_GANTRY_FAIL_BOOT_ERROR": "IoPressure: host storage busy",
+            },
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BENCH_PATH),
+                "--candidate",
+                f"pressured={fail_boot_bin}",
+                "--ops",
+                "boot",
+                "--iterations",
+                "1",
+                "--warmup",
+                "1",
+                "--no-cgroup",
+                "--templates-dir",
+                str(self.templates_dir),
+                "--work-dir",
+                str(work_dir),
+                "--json-out",
+                str(json_out),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("IoPressure: host storage busy", proc.stdout)
+        self.assertIn("exit 75", proc.stdout)
+        self.assertIn("no verified samples; no sizing recommendation", proc.stdout)
+
+        report = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertIsNone(report["candidates"]["pressured"]["cede_sizing"])
+        self.assertIsNone(report["cede_sizing"])
+        self.assertEqual(list(work_dir.iterdir()), [])
+        self.assert_no_leaked_pids(pid_log)
+
+    def test_e2e_diff_missing_mode_change_fails_verification(self) -> None:
+        work_dir = self.root / "work-nomode"
+        work_dir.mkdir()
+        pid_log = self.root / "pids-nomode.log"
+        json_out = self.root / "report-nomode.json"
+
+        no_mode_bin = make_wrapper_executable(
+            self.root / "gantry-no-mode-diff",
+            self.fake_gantry,
+            {
+                "FAKE_GANTRY_PID_LOG": str(pid_log),
+                "FAKE_GANTRY_DROP_MODE_DIFF": "1",
+            },
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BENCH_PATH),
+                "--candidate",
+                f"nomode={no_mode_bin}",
+                "--ops",
+                "diff",
+                "--iterations",
+                "1",
+                "--no-cgroup",
+                "--templates-dir",
+                str(self.templates_dir),
+                "--work-dir",
+                str(work_dir),
+                "--json-out",
+                str(json_out),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("new mode 100755", proc.stdout)
+        report = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertFalse(report["samples"][0]["ops"]["diff"]["verified"])
+        self.assertIsNone(report["candidates"]["nomode"]["cede_sizing"])
+        self.assertEqual(list(work_dir.iterdir()), [])
+        self.assert_no_leaked_pids(pid_log)
+
+    def test_e2e_sigterm_runs_teardown_and_leaves_no_leaked_pids(self) -> None:
+        work_dir = self.root / "work-sigterm"
+        work_dir.mkdir()
+        pid_log = self.root / "pids-sigterm.log"
+
+        slow_bin = make_wrapper_executable(
+            self.root / "gantry-slow-exec",
+            self.fake_gantry,
+            {"FAKE_GANTRY_PID_LOG": str(pid_log)},
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(BENCH_PATH),
+                "--candidate",
+                f"slow={slow_bin}",
+                "--ops",
+                "boot,exec",
+                "--exec-cmd",
+                "sleep 1.5; printf gantry-bench-ok",
+                "--iterations",
+                "3",
+                "--no-cgroup",
+                "--templates-dir",
+                str(self.templates_dir),
+                "--work-dir",
+                str(work_dir),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if pid_log.exists():
+                    lines = [
+                        ln.strip()
+                        for ln in pid_log.read_text(encoding="utf-8").splitlines()
+                        if ln.strip().isdigit()
+                    ]
+                    if len(lines) >= 2:
+                        break
+                self.assertIsNone(
+                    proc.poll(),
+                    "bench exited before spawning daemon and VMM worker",
+                )
+                time.sleep(0.05)
+            else:
+                self.fail("timed out waiting for daemon and VMM worker to start")
+
+            time.sleep(0.1)
+            proc.send_signal(signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=20)
+            self.assertEqual(
+                proc.returncode,
+                128 + int(signal.SIGTERM),
+                f"unexpected returncode on SIGTERM; stderr:\n{stderr}",
+            )
+            self.assertEqual(
+                list(work_dir.iterdir()),
+                [],
+                f"expected clean work_dir after SIGTERM; stderr:\n{stderr}",
+            )
+            self.assert_no_leaked_pids(pid_log)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
 
 
 if __name__ == "__main__":

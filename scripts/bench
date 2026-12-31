@@ -28,9 +28,18 @@ VALID_ADMISSIONS = ("fallback-host", "cede")
 VALID_CLONE_POLICIES = ("reflink-only", "allow-full-copy")
 VALID_GUEST_OS = ("linux", "windows", "macos")
 MIB_BYTES = 1024 * 1024
-SAMPLER_INTERVAL_SECS = 0.025
+SAMPLER_INTERVAL_SECS = 0.100
 DAEMON_READY_TIMEOUT_SECS = 15.0
-DAEMON_STOP_TIMEOUT_SECS = 10.0
+# Longer than gantryd's 75 s VM teardown window so destroy can prove completion.
+DESTROY_TIMEOUT_SECS = 95.0
+DAEMON_STOP_TIMEOUT_SECS = 30.0
+MIN_COMPARE_SAMPLES = 3
+REQUIRED_DIFF_MARKERS = (
+    "diff --git",
+    "added.txt",
+    "bench-edit",
+    "new mode 100755",
+)
 GUEST_WORKSPACE_DIR = "/tmp/gantry-bench-ws"
 GUEST_MUTATE_CMD = (
     f'printf "\\nbench-edit\\n" >> {GUEST_WORKSPACE_DIR}/file_00.txt '
@@ -44,19 +53,23 @@ def interleave_schedule(
     iterations: int,
     warmup: int,
 ) -> list[tuple[str, int, str]]:
-    """Return an alternating round-robin schedule of (phase, round_idx, candidate)."""
+    """Return an AB/BA counterbalanced schedule of (phase, round_idx, candidate)."""
     if not candidates:
         raise ValueError("candidates must be non-empty")
     if iterations < 1:
         raise ValueError("iterations must be >= 1")
     if warmup < 0:
         raise ValueError("warmup must be >= 0")
+    forward = list(candidates)
+    reverse = list(reversed(forward))
     schedule: list[tuple[str, int, str]] = []
     for round_idx in range(warmup):
-        for name in candidates:
+        order = reverse if (round_idx % 2 == 1) else forward
+        for name in order:
             schedule.append(("warmup", round_idx, name))
     for round_idx in range(iterations):
-        for name in candidates:
+        order = reverse if (round_idx % 2 == 1) else forward
+        for name in order:
             schedule.append(("measured", round_idx, name))
     return schedule
 
@@ -224,16 +237,25 @@ def compare_series(
     if isinstance(prev_spread, (int, float)) and isinstance(curr_spread, (int, float)):
         noise_floor = round(max(float(prev_spread), float(curr_spread)), 3)
 
-    if (
-        prev_errors > 0
-        or curr_errors > 0
-        or not verified
-        or prev_stats.get("n", 0) == 0
-        or curr_stats.get("n", 0) == 0
-        or delta is None
-        or noise_floor is None
-    ):
+    prev_n = int(prev_stats.get("n", 0) or 0)
+    curr_n = int(curr_stats.get("n", 0) or 0)
+    reason: str | None = None
+
+    if prev_errors > 0 or curr_errors > 0:
         verdict = "inconclusive"
+        reason = f"candidate errors present (prev={prev_errors}, curr={curr_errors})"
+    elif not verified:
+        verdict = "inconclusive"
+        reason = "work verification failed for one or more iterations"
+    elif prev_n < MIN_COMPARE_SAMPLES or curr_n < MIN_COMPARE_SAMPLES:
+        verdict = "inconclusive"
+        reason = (
+            f"fewer than {MIN_COMPARE_SAMPLES} samples per candidate "
+            f"(prev n={prev_n}, curr n={curr_n}) cannot separate drift/jitter from signal"
+        )
+    elif delta is None or noise_floor is None:
+        verdict = "inconclusive"
+        reason = "missing summary statistics"
     elif abs(delta) <= noise_floor:
         verdict = "no_measurable_difference"
     elif lower_is_better and kind == "latency":
@@ -248,6 +270,7 @@ def compare_series(
         "pct_change": pct_change,
         "noise_floor": noise_floor,
         "verdict": verdict,
+        "reason": reason,
     }
 
 
@@ -258,7 +281,7 @@ def compute_cede_sizing(
     observed_total_peak_mib: float,
     safety_margin_pct: float,
 ) -> dict[str, Any]:
-    """Compute Cede admission sizing feedback from observed VMM and total peaks."""
+    """Compute VMM-scoped Cede admission sizing feedback from observed peaks."""
     guest_mib = int(guest_memory_mib)
     overhead_mib = int(current_overhead_mib)
     current_need_mib = guest_mib + overhead_mib
@@ -266,46 +289,65 @@ def compute_cede_sizing(
 
     obs_vmm = max(0.0, float(observed_vmm_peak_mib))
     obs_total = max(0.0, float(observed_total_peak_mib))
-    obs_overhead = max(0.0, obs_vmm - float(guest_mib))
+    used_total_fallback = obs_vmm == 0.0 and obs_total > 0.0
+    sizing_basis_mib = obs_total if used_total_fallback else obs_vmm
+    obs_overhead = max(0.0, sizing_basis_mib - float(guest_mib))
 
     margin_factor = 1.0 + (float(safety_margin_pct) / 100.0)
-    recommended_need_mib = math.ceil(round(obs_total * margin_factor, 9))
+    recommended_need_mib = math.ceil(round(sizing_basis_mib * margin_factor, 9))
     limit_from_overhead = float(guest_mib) + (
         max(float(overhead_mib), obs_overhead) * margin_factor
     )
     recommended_limit_mib = math.ceil(
         round(max(limit_from_overhead, float(recommended_need_mib)), 9)
     )
-    exceeds_current_limit = max(obs_vmm, obs_total) > float(current_limit_mib)
+    exceeds_current_limit = sizing_basis_mib > float(current_limit_mib)
     cede_run_flags = (
         f"--need-mib {recommended_need_mib} --limit-mib {recommended_limit_mib}"
     )
 
+    page_cache_note = (
+        " Note: Linux cgroup v2 memory.peak includes reclaimable page cache."
+    )
+    if used_total_fallback:
+        basis_note = (
+            f" Separate VMM peak was unavailable (0 MiB), so sizing fell back to "
+            f"observed total peak ({obs_total:.1f} MiB) instead of VMM-only peak."
+        )
+    else:
+        basis_note = (
+            f" Sized from VMM peak ({obs_vmm:.1f} MiB; total including daemon "
+            f"{obs_total:.1f} MiB) because Cede's job scope wraps only the VMM."
+        )
+
     if exceeds_current_limit:
         note = (
-            f"Observed peak memory ({obs_total:.1f} MiB total, {obs_vmm:.1f} MiB VMM) "
+            f"Observed peak memory ({sizing_basis_mib:.1f} MiB) "
             f"exceeded the current limit of {current_limit_mib} MiB "
             f"({guest_mib} MiB guest + {overhead_mib} MiB VMM overhead). "
             f"Raise limit_mib to at least {recommended_limit_mib} MiB so a workload "
             f"touching full guest RAM does not hit the cgroup cap."
+            f"{basis_note}{page_cache_note}"
         )
-    elif obs_vmm < float(guest_mib):
+    elif sizing_basis_mib < float(guest_mib):
         note = (
             f"Guest RAM is lazily allocated by KVM/Linux, so observed peak "
-            f"({obs_vmm:.1f} MiB VMM, {obs_total:.1f} MiB total) stayed below "
+            f"({sizing_basis_mib:.1f} MiB) stayed below "
             f"configured guest memory ({guest_mib} MiB). "
             f"--need-mib {recommended_need_mib} reflects the observed working set plus "
             f"{safety_margin_pct:g}% margin, while --limit-mib {recommended_limit_mib} "
             f"retains the full {guest_mib} MiB guest ceiling plus VMM overhead if a "
             f"workload later touches all guest pages."
+            f"{basis_note}{page_cache_note}"
         )
     else:
         note = (
-            f"Guest touched configured RAM with {obs_overhead:.1f} MiB observed VMM "
+            f"Guest touched configured RAM with {obs_overhead:.1f} MiB observed "
             f"overhead over {guest_mib} MiB guest memory (within the current "
             f"{overhead_mib} MiB overhead budget). Use --need-mib {recommended_need_mib} "
             f"and --limit-mib {recommended_limit_mib} to preserve a "
             f"{safety_margin_pct:g}% safety margin."
+            f"{basis_note}{page_cache_note}"
         )
 
     return {
@@ -316,6 +358,7 @@ def compute_cede_sizing(
         "observed_vmm_peak_max_mib": round(obs_vmm, 2),
         "observed_total_peak_max_mib": round(obs_total, 2),
         "observed_overhead_over_guest_mib": round(obs_overhead, 2),
+        "sizing_basis": "total_peak_fallback" if used_total_fallback else "vmm_peak",
         "recommended_need_mib": recommended_need_mib,
         "recommended_limit_mib": recommended_limit_mib,
         "exceeds_current_limit": exceeds_current_limit,
@@ -480,7 +523,31 @@ def populate_baseline_workspace(baseline_dir: Path) -> None:
     script_path.write_text(
         "#!/bin/sh\nprintf 'gantry-bench-script\\n'\n", encoding="utf-8"
     )
-    os.chmod(script_path, 0o755)
+    os.chmod(script_path, 0o644)
+
+
+def validate_json_out_path(raw_path: Path) -> Path:
+    """Create parent dirs and probe writability for --json-out before running."""
+    out_path = raw_path.expanduser().resolve()
+    if out_path.is_dir():
+        raise ValueError(f"--json-out path is a directory: {out_path}")
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            fd = os.open(out_path, os.O_WRONLY | os.O_APPEND)
+            os.close(fd)
+        else:
+            fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            os.close(fd)
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+    except OSError as err:
+        raise ValueError(
+            f"--json-out path is not writable ({out_path}): {err}"
+        ) from err
+    return out_path
 
 
 def probe_systemd_run() -> tuple[bool, bool]:
@@ -566,7 +633,7 @@ def read_cgroup_snapshot(cgroup_dir: Path) -> tuple[int | None, dict[str, int] |
 
 
 class TelemetrySampler:
-    """Background 25 ms sampler for /proc process trees and cgroup v2 scopes."""
+    """Background 100 ms sampler for /proc process trees and cgroup v2 scopes."""
 
     def __init__(
         self,
@@ -1202,6 +1269,7 @@ def run_iteration(
 
     errors: list[str] = []
     cleanup_ok = True
+    retained_dir: str | None = None
     op_results: dict[str, dict[str, Any]] = {}
     boot_ok = False
     boot_verified = False
@@ -1604,11 +1672,20 @@ def run_iteration(
                                     diff_text = raw_diff.decode(
                                         "utf-8", errors="replace"
                                     )
-                                    if diff_bytes > 0 and "diff --git" in diff_text:
+                                    missing_markers = [
+                                        marker
+                                        for marker in REQUIRED_DIFF_MARKERS
+                                        if marker not in diff_text
+                                    ]
+                                    if diff_bytes > 0 and not missing_markers:
                                         diff_verified = True
                                     else:
+                                        missing_desc = ", ".join(
+                                            repr(m) for m in missing_markers
+                                        )
                                         errors.append(
-                                            "diff verification failed: output is empty or missing 'diff --git'"
+                                            "diff verification failed: output is empty "
+                                            f"or missing required markers ({missing_desc})"
                                         )
                                 else:
                                     errors.append(
@@ -1641,7 +1718,9 @@ def run_iteration(
                 str(iter_sock),
             ]
             try:
-                destroy_proc = run_cli(destroy_cmd, env=env, timeout_secs=30.0)
+                destroy_proc = run_cli(
+                    destroy_cmd, env=env, timeout_secs=DESTROY_TIMEOUT_SECS
+                )
                 if destroy_proc.returncode != 0:
                     cleanup_ok = False
                     detail = (
@@ -1667,12 +1746,14 @@ def run_iteration(
                     "--socket",
                     str(iter_sock),
                 ]
+                stop_deadline = time.monotonic() + DAEMON_STOP_TIMEOUT_SECS
                 try:
                     run_cli(stop_cmd, env=env, timeout_secs=DAEMON_STOP_TIMEOUT_SECS)
                 except (OSError, subprocess.SubprocessError):
                     pass
+                wait_timeout = max(1.0, stop_deadline - time.monotonic())
                 try:
-                    daemon_proc.wait(timeout=DAEMON_STOP_TIMEOUT_SECS)
+                    daemon_proc.wait(timeout=wait_timeout)
                 except subprocess.TimeoutExpired:
                     cleanup_ok = False
                     errors.append(
@@ -1708,12 +1789,21 @@ def run_iteration(
             except OSError:
                 pass
 
-        if not args.keep_work_dir:
+        if not cleanup_ok:
+            retained_dir = str(iter_dir)
+            sys.stderr.write(
+                f"warning: retaining {iter_dir} because teardown was not proven clean\n"
+            )
+        elif not args.keep_work_dir:
             try:
                 shutil.rmtree(iter_dir)
             except OSError as err:
                 cleanup_ok = False
+                retained_dir = str(iter_dir)
                 errors.append(f"cleanup rmtree {iter_dir} failed: {err}")
+                sys.stderr.write(
+                    f"warning: retaining {iter_dir} because cleanup rmtree failed: {err}\n"
+                )
 
     rusage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     rusage_user_ms = max(0.0, (rusage_after.ru_utime - rusage_before.ru_utime) * 1000.0)
@@ -1785,6 +1875,7 @@ def run_iteration(
         "ok": iteration_ok,
         "verified": all_ops_verified,
         "cleanup_ok": cleanup_ok,
+        "retained_dir": retained_dir,
         "errors": errors,
         "lease_id": lease_id,
         "vmm_pid": vmm_pids[0] if vmm_pids else None,
@@ -1813,15 +1904,29 @@ def aggregate_report(
     candidate_summaries: dict[str, dict[str, Any]] = {}
     all_vmm_peaks: list[float] = []
     all_total_peaks: list[float] = []
+    all_retained_dirs: list[str] = []
 
     for name in interleave_order:
-        measured = [
-            s for s in samples if s["phase"] == "measured" and s["candidate"] == name
-        ]
+        cand_samples = [s for s in samples if s["candidate"] == name]
+        measured = [s for s in cand_samples if s["phase"] == "measured"]
+        verified_measured = [s for s in measured if s["ok"] and s["verified"]]
         ok_count = sum(1 for s in measured if s["ok"])
         verified_count = sum(1 for s in measured if s["verified"])
         error_count = sum(1 for s in measured if not s["ok"])
-        cleanup_failures = sum(1 for s in measured if not s["cleanup_ok"])
+        cleanup_failures = sum(1 for s in cand_samples if not s["cleanup_ok"])
+
+        distinct_errors: list[str] = []
+        retained_dirs: list[str] = []
+        for s in cand_samples:
+            for err in s.get("errors", ()):
+                if err not in distinct_errors:
+                    distinct_errors.append(err)
+            rdir = s.get("retained_dir")
+            if isinstance(rdir, str) and rdir:
+                if rdir not in retained_dirs:
+                    retained_dirs.append(rdir)
+                if rdir not in all_retained_dirs:
+                    all_retained_dirs.append(rdir)
 
         op_summaries: dict[str, dict[str, Any]] = {}
         for op in selected_ops:
@@ -1837,22 +1942,22 @@ def aggregate_report(
 
         total_mem_vals = [
             float(s["telemetry"]["total_peak_memory_mib"])
-            for s in measured
+            for s in verified_measured
             if s["telemetry"].get("total_peak_memory_mib") is not None
         ]
         vmm_mem_vals = [
             float(s["telemetry"]["vmm_peak_memory_mib"])
-            for s in measured
+            for s in verified_measured
             if s["telemetry"].get("vmm_peak_memory_mib") is not None
         ]
         daemon_mem_vals = [
             float(s["telemetry"]["daemon_peak_memory_mib"])
-            for s in measured
+            for s in verified_measured
             if s["telemetry"].get("daemon_peak_memory_mib") is not None
         ]
         cpu_vals = [
             float(s["telemetry"]["total_cpu_ms"])
-            for s in measured
+            for s in verified_measured
             if s["telemetry"].get("total_cpu_ms") is not None
         ]
         load_vals = [
@@ -1861,18 +1966,21 @@ def aggregate_report(
             if s["telemetry"].get("loadavg_1m_max") is not None
         ]
 
-        all_vmm_peaks.extend(vmm_mem_vals)
-        all_total_peaks.extend(total_mem_vals)
-
-        max_vmm_peak = max(vmm_mem_vals) if vmm_mem_vals else 0.0
-        max_total_peak = max(total_mem_vals) if total_mem_vals else 0.0
-        sizing = compute_cede_sizing(
-            guest_memory_mib=args.memory_mib,
-            current_overhead_mib=args.current_overhead_mib,
-            observed_vmm_peak_mib=max_vmm_peak,
-            observed_total_peak_mib=max_total_peak,
-            safety_margin_pct=args.safety_margin_pct,
-        )
+        sizing: dict[str, Any] | None
+        if verified_measured and (vmm_mem_vals or total_mem_vals):
+            all_vmm_peaks.extend(vmm_mem_vals)
+            all_total_peaks.extend(total_mem_vals)
+            max_vmm_peak = max(vmm_mem_vals) if vmm_mem_vals else 0.0
+            max_total_peak = max(total_mem_vals) if total_mem_vals else 0.0
+            sizing = compute_cede_sizing(
+                guest_memory_mib=args.memory_mib,
+                current_overhead_mib=args.current_overhead_mib,
+                observed_vmm_peak_mib=max_vmm_peak,
+                observed_total_peak_mib=max_total_peak,
+                safety_margin_pct=args.safety_margin_pct,
+            )
+        else:
+            sizing = None
 
         memory_sources = sorted(
             {str(s["telemetry"]["memory_source"]) for s in measured}
@@ -1884,6 +1992,8 @@ def aggregate_report(
             "verified_iterations": verified_count,
             "all_verified": len(measured) > 0 and verified_count == len(measured),
             "cleanup_failures": cleanup_failures,
+            "errors": distinct_errors,
+            "retained_dirs": retained_dirs,
             "memory_sources": memory_sources,
             "ops": op_summaries,
             "telemetry": {
@@ -1951,19 +2061,28 @@ def aggregate_report(
             )
 
     measured_all = [s for s in samples if s["phase"] == "measured"]
+    verified_measured_all = [s for s in measured_all if s["ok"] and s["verified"]]
     measured_failed = sum(1 for s in measured_all if not s["ok"])
     measured_unverified = sum(1 for s in measured_all if not s["verified"])
+    any_cleanup_failed = any(not s.get("cleanup_ok", True) for s in samples)
     overall_ok = (
-        len(measured_all) > 0 and measured_failed == 0 and measured_unverified == 0
+        len(measured_all) > 0
+        and measured_failed == 0
+        and measured_unverified == 0
+        and not any_cleanup_failed
     )
 
-    overall_sizing = compute_cede_sizing(
-        guest_memory_mib=args.memory_mib,
-        current_overhead_mib=args.current_overhead_mib,
-        observed_vmm_peak_mib=max(all_vmm_peaks) if all_vmm_peaks else 0.0,
-        observed_total_peak_mib=max(all_total_peaks) if all_total_peaks else 0.0,
-        safety_margin_pct=args.safety_margin_pct,
-    )
+    overall_sizing: dict[str, Any] | None
+    if verified_measured_all and (all_vmm_peaks or all_total_peaks):
+        overall_sizing = compute_cede_sizing(
+            guest_memory_mib=args.memory_mib,
+            current_overhead_mib=args.current_overhead_mib,
+            observed_vmm_peak_mib=max(all_vmm_peaks) if all_vmm_peaks else 0.0,
+            observed_total_peak_mib=max(all_total_peaks) if all_total_peaks else 0.0,
+            safety_margin_pct=args.safety_margin_pct,
+        )
+    else:
+        overall_sizing = None
 
     return {
         "schema": SCHEMA_V1,
@@ -2009,6 +2128,7 @@ def aggregate_report(
             "measured_total": len(measured_all),
             "measured_failed": measured_failed,
             "measured_unverified": measured_unverified,
+            "retained_dirs": all_retained_dirs,
             "exit_code": 0 if overall_ok else 1,
         },
     }
@@ -2035,6 +2155,9 @@ def format_text_report(report: Mapping[str, Any]) -> str:
         if val is None:
             return "-"
         return f"{float(val):.2f}"
+
+    all_retained: list[str] = []
+    report_samples = report.get("samples", ())
 
     for name in cfg["interleave"]:
         cand = report["candidates"][name]
@@ -2073,6 +2196,53 @@ def format_text_report(report: Mapping[str, Any]) -> str:
                 f"{fmt_num(st['max']):>9} {fmt_num(st['spread']):>9}"
             )
 
+        error_entries: dict[str, dict[str, Any]] = {}
+        retained_for_cand: list[str] = []
+        for s in report_samples:
+            if s.get("candidate") != name:
+                continue
+            phase = str(s.get("phase", "")).strip()
+            for err_msg in s.get("errors", ()):
+                entry = error_entries.setdefault(err_msg, {"count": 0, "phases": []})
+                entry["count"] += 1
+                if phase and phase not in entry["phases"]:
+                    entry["phases"].append(phase)
+            rdir = s.get("retained_dir")
+            if isinstance(rdir, str) and rdir:
+                if rdir not in retained_for_cand:
+                    retained_for_cand.append(rdir)
+                if rdir not in all_retained:
+                    all_retained.append(rdir)
+
+        for err_msg in cand.get("errors", ()):
+            if err_msg not in error_entries:
+                error_entries[err_msg] = {"count": 1, "phases": []}
+        for rdir in cand.get("retained_dirs", ()):
+            if isinstance(rdir, str) and rdir:
+                if rdir not in retained_for_cand:
+                    retained_for_cand.append(rdir)
+                if rdir not in all_retained:
+                    all_retained.append(rdir)
+
+        if error_entries:
+            lines.append("  errors:")
+            for err_msg, meta in error_entries.items():
+                phases_label = ",".join(meta["phases"])
+                count = int(meta["count"])
+                if phases_label and count > 1:
+                    prefix = f"[{phases_label}, x{count}] "
+                elif phases_label:
+                    prefix = f"[{phases_label}] "
+                elif count > 1:
+                    prefix = f"[x{count}] "
+                else:
+                    prefix = ""
+                lines.append(f"    - {prefix}{err_msg}")
+        if retained_for_cand:
+            lines.append("  retained_dirs (teardown unproven):")
+            for path_str in retained_for_cand:
+                lines.append(f"    - {path_str}")
+
     if report["comparisons"]:
         lines.append("")
         lines.append("Comparisons (spread-aware):")
@@ -2091,17 +2261,23 @@ def format_text_report(report: Mapping[str, Any]) -> str:
                 delta_str = (
                     f"{data['delta']:+.2f}" if data["delta"] is not None else "-"
                 )
+                verdict_str = str(data["verdict"])
+                if data.get("reason"):
+                    verdict_str = f"{verdict_str} ({data['reason']})"
                 lines.append(
                     f"    {metric:<24} {fmt_num(data['prev_median']):>9} "
                     f"{fmt_num(data['curr_median']):>9} {delta_str:>9} "
                     f"{pct_str:>8} {fmt_num(data['noise_floor']):>9}  "
-                    f"{data['verdict']}"
+                    f"{verdict_str}"
                 )
 
     lines.append("")
     lines.append("Cede admission sizing feedback:")
     for name in cfg["interleave"]:
         sizing = report["candidates"][name]["cede_sizing"]
+        if sizing is None:
+            lines.append(f"  {name}: no verified samples; no sizing recommendation")
+            continue
         status = (
             "EXCEEDS CURRENT LIMIT"
             if sizing["exceeds_current_limit"]
@@ -2117,13 +2293,25 @@ def format_text_report(report: Mapping[str, Any]) -> str:
         lines.append(f"    {sizing['note']}")
 
     overall = report["overall"]
+    for rdir in overall.get("retained_dirs", ()):
+        if isinstance(rdir, str) and rdir and rdir not in all_retained:
+            all_retained.append(rdir)
+    if all_retained:
+        lines.append("")
+        lines.append(
+            "Retained directories (teardown unproven; inspect before deleting):"
+        )
+        for path_str in all_retained:
+            lines.append(f"  - {path_str}")
+
     lines.append("")
     verdict_word = "OK" if overall["ok"] else "FAILED"
+    retained_suffix = f", retained_dirs={len(all_retained)}" if all_retained else ""
     lines.append(
         f"Overall: {verdict_word} "
         f"(measured={overall['measured_total']}, "
         f"failed={overall['measured_failed']}, "
-        f"unverified={overall['measured_unverified']})"
+        f"unverified={overall['measured_unverified']}{retained_suffix})"
     )
     return "\n".join(lines) + "\n"
 
@@ -2305,6 +2493,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--safety-margin-pct must be a finite number >= 0")
 
         selected_ops = parse_ops(args.ops)
+        if args.os == "windows" and ("exec" in selected_ops or "diff" in selected_ops):
+            raise ValueError(
+                "--os windows is only supported with --ops boot "
+                "(exec and diff invoke /bin/sh inside the guest)"
+            )
         raw_candidates, interleave_order = parse_candidates_and_interleave(
             args.candidate, args.interleave
         )
@@ -2334,6 +2527,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if os.sep in args.cede_bin or (os.altsep and os.altsep in args.cede_bin):
             args.cede_bin = str(Path(args.cede_bin).expanduser().resolve())
         work_base = resolve_default_work_dir(args.work_dir)
+        json_out_path = (
+            validate_json_out_path(args.json_out) if args.json_out is not None else None
+        )
     except ValueError as err:
         parser.error(str(err))
 
@@ -2345,6 +2541,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     work_base.mkdir(parents=True, exist_ok=True)
     run_id = secrets.token_hex(4)
     run_dir = make_private_dir(work_base / f"gb-{run_id}")
+
+    interrupted_signal: int | None = None
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def handle_sigterm(signum: int, _frame: Any) -> None:
+            nonlocal interrupted_signal
+            interrupted_signal = signum
+            raise KeyboardInterrupt(f"terminated by signal {signum}")
+
+        signal.signal(signal.SIGTERM, handle_sigterm)
+        installed_sigterm = True
 
     samples: list[dict[str, Any]] = []
     try:
@@ -2366,9 +2576,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cgroup_supports_collect=cgroup_supports_collect,
             )
             samples.append(sample)
+    except KeyboardInterrupt:
+        sig = interrupted_signal if interrupted_signal is not None else signal.SIGINT
+        sys.stderr.write(f"interrupted by signal {sig}; teardown complete\n")
+        return 128 + int(sig)
     finally:
-        if not args.keep_work_dir:
-            shutil.rmtree(run_dir, ignore_errors=True)
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        has_retained = any(
+            (not s.get("cleanup_ok", True)) or s.get("retained_dir") for s in samples
+        )
+        if not args.keep_work_dir and not has_retained:
+            try:
+                run_dir.rmdir()
+            except OSError:
+                # Non-empty run_dir indicates at least one retained iter_dir;
+                # leave it intact for inspection.
+                pass
 
     report = aggregate_report(
         candidates_info=resolved_candidates,
@@ -2383,17 +2607,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     serialized_json = json.dumps(report, indent=2) + "\n"
-    if args.json_out is not None:
-        out_path = args.json_out.expanduser().resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(serialized_json, encoding="utf-8")
-
     if args.json:
         sys.stdout.write(serialized_json)
     else:
         sys.stdout.write(format_text_report(report))
+    sys.stdout.flush()
 
-    return int(report["overall"]["exit_code"])
+    exit_code = int(report["overall"]["exit_code"])
+    if json_out_path is not None:
+        try:
+            json_out_path.parent.mkdir(parents=True, exist_ok=True)
+            json_out_path.write_text(serialized_json, encoding="utf-8")
+        except OSError as err:
+            sys.stderr.write(
+                f"error: failed to write --json-out {json_out_path}: {err}\n"
+            )
+            return 1
+
+    return exit_code
 
 
 if __name__ == "__main__":
