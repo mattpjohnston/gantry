@@ -195,10 +195,28 @@ fn host_commands_tell_usage_errors_from_host_failures() -> TestResult {
     Ok(())
 }
 
-/// Runs a probe that must fail, with and without `--json`, and returns what it printed to stderr.
-/// No output may contain a canary.
-fn failed_probe(target: &str, code: i32) -> Result<String, Box<dyn Error>> {
-    let mut shown = String::new();
+struct ProbeFailure {
+    stderr: String,
+    json_stderr: String,
+    json_message: String,
+}
+
+impl ProbeFailure {
+    fn channels(&self) -> [(&'static str, &str); 3] {
+        [
+            ("stderr", self.stderr.as_str()),
+            ("json.stderr", self.json_stderr.as_str()),
+            ("json.message", self.json_message.as_str()),
+        ]
+    }
+}
+
+/// Runs a probe that must fail, with and without `--json`, and returns stderr and the JSON error
+/// `message` separately. No output may contain a canary.
+fn failed_probe(target: &str, code: i32) -> Result<ProbeFailure, Box<dyn Error>> {
+    let mut stderr_plain = None;
+    let mut json_stderr = None;
+    let mut json_message = None;
     for options in [&["--json"][..], &[]] {
         let out = Command::new(gantry_bin())
             .args(["probe-scaleset", target])
@@ -214,14 +232,54 @@ fn failed_probe(target: &str, code: i32) -> Result<String, Box<dyn Error>> {
         assert!(!stderr.contains("CANARY"), "{target}: {stderr}");
         if options.is_empty() {
             assert!(stdout.is_empty(), "{target}: {stdout}");
+            assert!(!stderr.is_empty(), "{target}: expected non-empty stderr");
+            stderr_plain = Some(stderr);
         } else {
             let err: serde_json::Value = serde_json::from_str(&stdout)?;
             let kind = if code == 2 { "usage" } else { "infra_failed" };
             assert_eq!(err["outcome_kind"], kind, "{err}");
+            let message = err["message"]
+                .as_str()
+                .ok_or_else(|| format!("{target}: missing JSON error message in {err}"))?;
+            assert!(
+                !message.is_empty(),
+                "{target}: empty JSON error message in {err}"
+            );
+            assert!(
+                !stderr.is_empty(),
+                "{target}: expected non-empty --json stderr"
+            );
+            json_message = Some(message.to_owned());
+            json_stderr = Some(stderr);
         }
-        shown.push_str(&stderr);
     }
-    Ok(shown)
+    Ok(ProbeFailure {
+        stderr: stderr_plain.ok_or("missing plain stderr")?,
+        json_stderr: json_stderr.ok_or("missing --json stderr")?,
+        json_message: json_message.ok_or("missing --json error message")?,
+    })
+}
+
+fn assert_probe_channels(
+    context: &str,
+    failure: &ProbeFailure,
+    required: &[&str],
+    forbidden: &[&str],
+) {
+    for (label, text) in failure.channels() {
+        for &needle in required {
+            assert!(
+                text.contains(needle),
+                "{context} ({label}): expected {needle:?} in {text:?}"
+            );
+        }
+        for &bad in forbidden {
+            assert!(
+                !text.contains(bad),
+                "{context} ({label}): unexpected {bad:?} in {text:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -235,19 +293,24 @@ fn probe_scaleset_refuses_targets_that_can_hold_secrets() -> TestResult {
         "HTTP://127.0.0.1:1/bad/b?key=val)QUERY_CANARY",
         "a/b?key=CANARY",
     ] {
-        let stderr = failed_probe(target, 2)?;
-        assert!(stderr.contains("without credentials"), "{target}: {stderr}");
+        let failure = failed_probe(target, 2)?;
+        assert_probe_channels(target, &failure, &["without credentials"], &[]);
     }
     Ok(())
 }
 
 #[test]
 fn probe_scaleset_errors_name_a_target_without_secrets() -> TestResult {
-    let stderr = failed_probe("https://github.com/a/b/c", 2)?;
-    assert!(stderr.contains("`https://github.com/a/b/c`"), "{stderr}");
+    let failure = failed_probe("https://github.com/a/b/c", 2)?;
+    assert_probe_channels(
+        "https://github.com/a/b/c",
+        &failure,
+        &["`https://github.com/a/b/c`"],
+        &[],
+    );
     // Nothing listens at this port.
-    let stderr = failed_probe("http://127.0.0.1:1/a/b", 70)?;
-    assert!(stderr.contains("127.0.0.1"), "{stderr}");
+    let failure = failed_probe("http://127.0.0.1:1/a/b", 70)?;
+    assert_probe_channels("http://127.0.0.1:1/a/b", &failure, &["127.0.0.1"], &[]);
     Ok(())
 }
 
@@ -256,10 +319,9 @@ fn probe_scaleset_refuses_a_secret_target_before_it_connects() -> TestResult {
     let server = TcpListener::bind("127.0.0.1:0")?;
     server.set_nonblocking(true)?;
     let address = server.local_addr()?;
-    failed_probe(
-        &format!("http://user:PASS_CANARY@{address}/owner/repo?k=Q_CANARY#F_CANARY"),
-        2,
-    )?;
+    let target = format!("http://user:PASS_CANARY@{address}/owner/repo?k=Q_CANARY#F_CANARY");
+    let failure = failed_probe(&target, 2)?;
+    assert_probe_channels(&target, &failure, &["without credentials"], &[]);
     // A connection would wait here, even if its client is gone.
     let accepted = server.accept().map_err(|err| err.kind());
     assert!(
@@ -305,10 +367,13 @@ fn probe_scaleset_omits_untrusted_http_error_bodies() -> TestResult {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let target = format!("http://{}/owner/repo", server.local_addr()?);
         respond_with(server, "400 Bad Request", body);
-        let stderr = failed_probe(&target, 70)?;
-        assert!(stderr.contains("HTTP 400"), "{stderr}");
-        assert!(stderr.contains("127.0.0.1"), "{stderr}");
-        assert!(stderr.contains("response body omitted"), "{stderr}");
+        let failure = failed_probe(&target, 70)?;
+        assert_probe_channels(
+            &target,
+            &failure,
+            &["HTTP 400", "127.0.0.1", "response body omitted"],
+            &[],
+        );
     }
     Ok(())
 }
@@ -323,11 +388,18 @@ fn probe_scaleset_omits_raw_decode_payloads() -> TestResult {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let target = format!("http://{}/owner/repo", server.local_addr()?);
         respond_with(server, "200 OK", body);
-        let stderr = failed_probe(&target, 70)?;
-        assert!(stderr.contains("failed to decode JSON"), "{stderr}");
-        assert!(stderr.contains("127.0.0.1"), "{stderr}");
-        assert!(stderr.contains("line 1"), "{stderr}");
-        assert!(stderr.contains("response body omitted"), "{stderr}");
+        let failure = failed_probe(&target, 70)?;
+        assert_probe_channels(
+            &target,
+            &failure,
+            &[
+                "failed to decode JSON",
+                "127.0.0.1",
+                "line 1",
+                "response body omitted",
+            ],
+            &[],
+        );
     }
     Ok(())
 }
@@ -389,31 +461,37 @@ fn serve_nested_service(
     });
 }
 
+fn probe_nested_service(service_url: &str) -> Result<(String, ProbeFailure), Box<dyn Error>> {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let addr = server.local_addr()?.to_string();
+    let target = format!("http://{addr}/owner/repo");
+    serve_nested_service(server, service_url.to_owned(), None);
+    let failure = failed_probe(&target, 70)?;
+    Ok((addr, failure))
+}
+
 #[test]
 fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
-    for (reply, expected_phrase) in [
-        (Some(("400 Bad Request", "BODY_CANARY")), "HTTP 400"),
+    for (reply, required_extra) in [
+        (
+            Some(("400 Bad Request", "BODY_CANARY")),
+            &["HTTP 400", "response body omitted"][..],
+        ),
         (
             Some(("200 OK", r#""DECODE_CANARY""#)),
-            "failed to decode JSON",
+            &["failed to decode JSON", "response body omitted", "line 1"],
         ),
-        (None, "HTTP request to"),
+        (None, &["HTTP request to"]),
     ] {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let addr = server.local_addr()?.to_string();
         let target = format!("http://{addr}/owner/repo");
         let service_url = format!("http://{addr}/https://user:PASS_CANARY@d.example/actions");
         serve_nested_service(server, service_url, reply);
-        let stderr = failed_probe(&target, 70)?;
-        assert!(stderr.contains(expected_phrase), "{stderr}");
-        assert!(stderr.contains(&addr), "{stderr}");
-        assert!(!stderr.contains("d.example"), "{stderr}");
-        if matches!(reply, Some(("400 Bad Request" | "200 OK", _))) {
-            assert!(stderr.contains("response body omitted"), "{stderr}");
-        }
-        if matches!(reply, Some(("200 OK", _))) {
-            assert!(stderr.contains("line 1"), "{stderr}");
-        }
+        let failure = failed_probe(&target, 70)?;
+        let mut required = vec![addr.as_str()];
+        required.extend_from_slice(required_extra);
+        assert_probe_channels(&target, &failure, &required, &["d.example"]);
     }
 
     for invalid_url in [
@@ -421,19 +499,59 @@ fn probe_scaleset_redacts_nested_service_endpoint_urls() -> TestResult {
         "http://bad..invalid/actions",
         "https://-bad.invalid:8443/actions",
         "http://127.0.0.1:0/actions",
+        "http://[::1]:0/actions",
     ] {
-        let server = TcpListener::bind("127.0.0.1:0")?;
-        let addr = server.local_addr()?.to_string();
-        let target = format!("http://{addr}/owner/repo");
-        serve_nested_service(server, invalid_url.to_owned(), None);
-        let stderr = failed_probe(&target, 70)?;
-        assert!(
-            stderr.contains("HTTP request to <redacted-endpoint> failed"),
-            "{invalid_url}: {stderr}"
+        let (_, failure) = probe_nested_service(invalid_url)?;
+        assert_probe_channels(
+            invalid_url,
+            &failure,
+            &["HTTP request to <redacted-endpoint> failed"],
+            &[
+                "d.example",
+                "urn:",
+                "bad..invalid",
+                "-bad.invalid",
+                "::1",
+                ":0",
+            ],
         );
-        for forbidden in ["d.example", "urn:", "bad..invalid", "-bad.invalid", ":0"] {
-            assert!(!stderr.contains(forbidden), "{invalid_url}: {stderr}");
-        }
+    }
+
+    for (malformed_url, expected_reason) in [
+        ("http://[::1/actions", "invalid IPv6 address"),
+        ("http://[gggg::1]/actions", "invalid IPv6 address"),
+        ("http://[::1]:99999/actions", "invalid port number"),
+    ] {
+        let (addr, failure) = probe_nested_service(malformed_url)?;
+        let expected = format!(
+            "incomplete response from http://{addr}: invalid Actions service URL: {expected_reason}"
+        );
+        assert_probe_channels(
+            malformed_url,
+            &failure,
+            &[expected.as_str()],
+            &["::1", "gggg", "99999"],
+        );
+    }
+
+    for (service_url, expected_endpoint) in [
+        (
+            "http://[::1]:1/https://user:PASS_CANARY@d.example/actions",
+            "http://[::1]:1",
+        ),
+        (
+            "http://localhost:1/https://user:PASS_CANARY@d.example/actions",
+            "http://localhost:1",
+        ),
+    ] {
+        let (_, failure) = probe_nested_service(service_url)?;
+        let expected = format!("HTTP request to {expected_endpoint} failed");
+        assert_probe_channels(
+            service_url,
+            &failure,
+            &[expected.as_str()],
+            &["d.example", "PASS_CANARY"],
+        );
     }
     Ok(())
 }

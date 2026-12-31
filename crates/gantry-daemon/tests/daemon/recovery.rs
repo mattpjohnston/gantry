@@ -453,6 +453,7 @@ async fn a_vm_whose_boot_the_daemon_did_not_survive_is_destroyed_unless_unproven
         let manager = open(dir, admission).await?;
         assert_eq!(stored()?.state, LeaseState::Destroying);
         assert!(is_running(&lease) && lease.runtime_dir.join("rootfs.raw").exists());
+        assert_eq!(store.total_committed_memory_mib()?, 64);
         assert!(!dir.join("cancelled").exists());
         drop(manager);
 
@@ -470,6 +471,99 @@ async fn a_vm_whose_boot_the_daemon_did_not_survive_is_destroyed_unless_unproven
         );
         assert_eq!(runtime_files(&lease)?, NO_FILES);
     }
+    Ok(())
+}
+
+/// Intentional fail-closed recovery boundaries when a daemon crashes after persisting
+/// `Booting` + `LaunchMode::Cede` (`cede_job_id: None`) without a verifiable clean prepared
+/// marker or Cede job ID: the lease stays `Destroying`, its disk is preserved, committed memory
+/// remains accounted, and nothing is blindly released or cancelled.
+#[tokio::test]
+async fn a_cede_boot_crash_without_verifiable_marker_fails_closed_with_committed_memory()
+-> TestResult {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let (store, lease) = crash_during_cede_boot(dir).await?;
+    let stored =
+        || -> TestResult<LeaseRecord> { Ok(store.get(&lease.lease_id)?.ok_or("no lease")?) };
+    let marker_path = lease.runtime_dir.join(".instance.json");
+    let original_marker = fs::read(&marker_path)?;
+
+    let assert_failed_closed = |case: &str| -> TestResult {
+        assert_eq!(stored()?.state, LeaseState::Destroying, "{case}");
+        assert!(
+            is_running(&lease) && lease.runtime_dir.join("rootfs.raw").exists(),
+            "{case}"
+        );
+        assert_eq!(store.total_committed_memory_mib()?, 64, "{case}");
+        assert!(!dir.join("cancelled").exists(), "{case}");
+        Ok(())
+    };
+
+    // 1. Pre-boot ledger write (`Booting`, `LaunchMode::Cede`, `cede_job_id: None`) with missing
+    //    `.instance.json`: cannot prove `boot()` never reserved a Cede launch.
+    fs::remove_file(&marker_path)?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    assert_failed_closed("missing marker")?;
+    drop(manager);
+
+    // 2. Marker records `boot_id` + `launch_mode: "cede"` with no `cede_job_pending`,
+    //    `spawn_pending`, `cede_job_id`, `pid`, or `pid_start_ticks`.
+    forget_boot(&store, &stored()?)?;
+    let unconfirmed_cede_marker = json!({
+        "instance_id": lease.instance_id,
+        "boot_id": lease.boot_id,
+        "pid": null,
+        "pid_start_ticks": null,
+        "aux_pid": null,
+        "aux_pid_start_ticks": null,
+        "cede_job_id": null,
+        "launch_mode": "cede",
+    });
+    fs::write(&marker_path, unconfirmed_cede_marker.to_string())?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    assert_failed_closed("cede marker without job id")?;
+    drop(manager);
+
+    // 3. Prepared-only `.instance.json` (no `boot_id`, `launch_mode: "unknown"`, no pending
+    //    flags/pids/job) cannot clear a planned `LaunchMode::Cede` lease that lacks `boot_id`.
+    store.save(&LeaseRecord {
+        state: LeaseState::Booting,
+        boot_id: None,
+        pid: None,
+        pid_start_ticks: None,
+        cede_job_id: None,
+        ..stored()?
+    })?;
+    let prepared_only_marker = json!({
+        "instance_id": lease.instance_id,
+        "pid": null,
+        "pid_start_ticks": null,
+        "aux_pid": null,
+        "aux_pid_start_ticks": null,
+        "cede_job_id": null,
+        "launch_mode": "unknown",
+    });
+    fs::write(&marker_path, prepared_only_marker.to_string())?;
+    let manager = open(dir, AdmissionMode::Cede).await?;
+    assert_failed_closed("prepared-only marker without lease boot_id")?;
+    drop(manager);
+
+    // Restore `boot_id` and the recorded marker so the test stops its fake VMM cleanly.
+    store.save(&LeaseRecord {
+        state: LeaseState::Booting,
+        boot_id: lease.boot_id.clone(),
+        pid: None,
+        pid_start_ticks: None,
+        cede_job_id: None,
+        ..stored()?
+    })?;
+    fs::write(&marker_path, &original_marker)?;
+    open(dir, AdmissionMode::Cede).await?;
+    assert_eq!(stored()?.state, LeaseState::Released);
+    assert!(!is_running(&lease) && dir.join("stopped").exists());
+    assert_eq!(store.total_committed_memory_mib()?, 0);
+    assert_eq!(runtime_files(&lease)?, NO_FILES);
     Ok(())
 }
 

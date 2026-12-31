@@ -724,6 +724,16 @@ impl LeaseManager {
     }
 
     /// Boots the VM of a new lease and waits for its guest agent.
+    ///
+    /// Before calling `backend.boot()`, `start` persists `LeaseState::Booting`, `boot_id`, and
+    /// the planned `launch_mode` to the ledger. If the daemon crashes before the driver writes its
+    /// launch reservation while the clean prepared `.instance.json` is intact (same `instance_id`,
+    /// naming no boot, PIDs, Cede job, or pending flags) and the lease records only the planned
+    /// `boot_id`, recovery proves no VMM started and releases the lease. If that marker is missing
+    /// or unverifiable for a planned Cede launch, or once the driver records its launch
+    /// reservation without a spawned PID or Cede job ID, recovery intentionally fails closed
+    /// (`LeaseState::Destroying`, disk preserved, committed memory retained), requiring manual
+    /// verification rather than risking an orphaned VM.
     pub(crate) async fn start(
         &self,
         reservation: &mut Reservation,
@@ -1184,6 +1194,11 @@ pub(crate) fn save_receipt(receipt: &GantryReceipt) {
 
 /// Powers the guest off if it still answers, then keeps the VM's files: see
 /// [`preserve_runtime_files_for_forensics`]. Can be repeated.
+///
+/// Forensic retention uses private copies (reflink when supported by the filesystem, up to full
+/// disk size otherwise) and verifies device/inode provenance across retries. If a filesystem
+/// remount changes `dev` mid-teardown and triggers a provenance mismatch, `destroy_lease` with
+/// `force` is the intentional recovery path to discard the kept directory and release the lease.
 async fn preserve_disk(
     backend: &dyn VmBackend,
     handle: &VmHandle,

@@ -354,6 +354,49 @@ async fn a_tcp_forward_ends_after_the_caller_even_if_the_service_stays() -> Test
     Ok(())
 }
 
+/// After a late reply arrives on a half-closed forward, the stream stays open for a single
+/// `half_closed_timeout` rather than polling into a second full interval.
+#[tokio::test]
+async fn a_tcp_forward_waits_one_half_closed_timeout_after_the_last_late_byte() -> TestResult {
+    let host = Host::start_with(FakeGuest::default(), |config| {
+        config.half_closed_timeout = Duration::from_millis(800);
+    })
+    .await?;
+    let (lease, _) = host.create(json!({})).await?;
+    let service = TcpListener::bind("127.0.0.1:0").await?;
+    let port = NonZeroU16::new(service.local_addr()?.port()).ok_or("no port")?;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = service.accept().await?;
+        let mut request = String::new();
+        socket.read_to_string(&mut request).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        socket.write_all(b"late").await?;
+        socket.flush().await?;
+        std::io::Result::Ok((socket, request))
+    });
+    let mut proxy = host
+        .client
+        .tcp_forward(&lease.lease_id, OWNER, port)
+        .await?;
+    proxy.write_all(b"request").await?;
+    proxy.shutdown().await?;
+    let (socket, request) = tokio::time::timeout(Duration::from_secs(5), server).await???;
+    assert_eq!(request, "request");
+    let mut late = [0; 4];
+    tokio::time::timeout(Duration::from_secs(5), proxy.read_exact(&mut late)).await??;
+    assert_eq!(&late, b"late");
+    let after_late = Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(5), proxy.read(&mut [0; 8])).await?;
+    let elapsed = after_late.elapsed();
+    drop(socket);
+    assert_eq!(closed?, 0);
+    assert!(
+        elapsed >= Duration::from_millis(650) && elapsed < Duration::from_millis(1300),
+        "expected EOF ~800ms after the late byte, got {elapsed:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn gui_launch_errors_reveal_no_secrets() -> TestResult {
     let host = Host::start_with(FakeGuest::with_desktop().await?, |_| {}).await?;
