@@ -18,18 +18,18 @@ Gantry is built in evidence-gated milestones. Each milestone closes a real opera
   - 29 consecutive Linux Cloud Hypervisor disposable cycles including caller `kill -9`, `gantryd` `kill -9` + restart reconciliation, and concurrent `bg-compute cargo check` with zero orphaned leases or leftover overlays.
   - `dotfiles/scripts/vm` cutover (`vm list|start|stop|reset|screenshot` + `ssh linux-vm` / `ssh windows-vm` auto-start, zero `virsh`, zero `sudo`, zero external guest NICs).
 
-## Next: Hardening and verification pass (Post-M1)
+## Post-M1 hardening and verification pass (complete)
 
-Tracked in [gantry#18](https://github.com/mattpjohnston/gantry/issues/18) (M1 non-blocking review follow-ups) and [gantry#19](https://github.com/mattpjohnston/gantry/issues/19):
+Completed across PRs `#23`–`#37` (closing [gantry#18](https://github.com/mattpjohnston/gantry/issues/18) and [gantry#19](https://github.com/mattpjohnston/gantry/issues/19)):
 
-- Out-of-workspace `fuzz/` crate (`cargo-fuzz` + committed seed corpora) covering `gantry-guest-protocol` framing/codec, `workspace.rs` archive/diff extraction, VMM QMP/Cloud Hypervisor JSON parsers, and `gantry-scaleset` messages.
-- Enforced third-party runtime dependency budget (`deps-budget` check in `./scripts/check`) and per-crate `tokio` feature trimming.
-- Content-addressed `gantry template verify` rehashing template files against `manifest.json` SHA-256 digests.
-- Per-lease `panic = "unwind"` containment audit in `gantryd` so one malformed guest frame cannot abort sibling leases.
-- Defense-in-depth SSH and file confinement audit (`ForwardAgent=no`, `ClearAllForwardings=yes`, guest loopback-only `sshd`, guest-side loopback-only `TcpForward`, `openat2(RESOLVE_BENEATH)`, stripping setuid/setgid bits on extraction, decompression-bomb decoded-byte caps).
-- Interleaved benchmark harness (`boot`, `exec`, `diff`) measuring wall time, daemon + VMM + child CPU & peak RSS, and 1-min load average, feeding measured `memory.peak` numbers back to Cede.
-- Normalized declarative plan dump (`--print-plan` / `--print-configure` parity check across CLI and `gantryd`, keeping policy declarative-only with no embedded JS engine).
-- Close remaining M1 non-blocking review follow-ups in [gantry#18](https://github.com/mattpjohnston/gantry/issues/18).
+- Out-of-workspace `fuzz/` crate (`cargo-fuzz` + 35 committed seeds, 4 targets: `guest_protocol_frame`, `workspace_extract`, `vmm_parsers`, `scaleset_messages`) and 3 stable `fuzz_corpus_replay` test suites (`#32`).
+- Enforced third-party runtime dependency budget (`deps-budget.toml` + `./scripts/deps-budget` in `./scripts/check`) and per-crate `tokio` feature trimming (`#26`).
+- Content-addressed `gantry template verify` rehashing template files against `manifest.json` SHA-256 digests (`#28`, `#29`).
+- Per-lease `panic = "unwind"` containment in `gantryd` so one malformed frame or lease task panic cannot abort sibling leases (`#23`, `#25`).
+- Defense-in-depth SSH and file confinement (`gantry vm ssh-config`, atomic per-lease `known_hosts` rotation, Linux/Windows `sshd` lockdown, guest loopback-only `TcpForward`, `workspace.rs` `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, special-bit stripping, and byte caps; `#23`, `#30`, `#31`).
+- Interleaved benchmark harness (`scripts/bench` for `boot`, `exec`, `diff` measuring wall time, CPU, peak RSS, and 1-min load average, with `scripts/tests` wired into `./scripts/check`; `#34`).
+- Normalized declarative plan dump (`--print-plan` / `--print-configure` parity across CLI and `gantryd`, deduplicating daemon bootstrap; `#33`).
+- Remaining M1 review follow-ups closed across `gantry-vm` (`#35`), `gantry-daemon`/`gantry-cli` (`#36`), and Windows Session 0/1 `gantry-guest-agent` plus the `x86_64-pc-windows-gnu` Clippy CI gate (`#37`, including live Windows 11 Pro batch execution verification). OAP Orb/VM coupling marked not planned (`#27`).
 
 ## Milestone 2: Apple Silicon driver (macOS 27 and Linux arm64) and fast headless Linux
 
