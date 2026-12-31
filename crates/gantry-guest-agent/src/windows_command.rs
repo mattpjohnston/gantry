@@ -165,7 +165,7 @@ fn split_windows_path(raw: &str) -> Vec<PathBuf> {
     dirs
 }
 
-fn validate_batch_token(token: &str, label: &str) -> io::Result<()> {
+fn validate_batch_token(token: &str, label: &str, reject_delimiters: bool) -> io::Result<()> {
     for ch in token.chars() {
         let reason = match ch {
             '\0' => "NUL byte",
@@ -197,6 +197,11 @@ fn validate_batch_token(token: &str, label: &str) -> io::Result<()> {
                 '>' => "output redirect (>)",
                 '^' => "caret (^)",
                 '(' | ')' => "parenthesis",
+                // `cmd.exe` splits an unquoted command name at `=`, `,`, or `;`,
+                // which can execute a different script on disk.
+                '=' if reject_delimiters => "equals sign (=)",
+                ',' if reject_delimiters => "comma (,)",
+                ';' if reject_delimiters => "semicolon (;)",
                 _ => continue,
             };
             return Err(io::Error::new(
@@ -331,7 +336,7 @@ pub fn plan_launch(
             "batch script path must be valid UTF-8",
         ));
     };
-    validate_batch_token(script, "batch script path")?;
+    validate_batch_token(script, "batch script path", true)?;
 
     let shell = lookup_env_ci(env, secret_env, "ComSpec")
         .filter(|value| !value.is_empty())
@@ -352,9 +357,13 @@ pub fn plan_launch(
             .into_iter()
             .map(String::from),
     );
-    cmd_args.push(script.to_owned());
+    // Normalize `/` to `\` in script paths so relative paths like `./t.cmd`
+    // (with no `cwd`) do not fail in `cmd.exe` with `'.' is not recognized`.
+    cmd_args.push(script.replace('/', "\\"));
     for arg in &argv[1..] {
-        validate_batch_token(arg, "batch argument")?;
+        // `,`, `;`, and `=` remain allowed in unquoted arguments: `%*` keeps
+        // them intact while `%1`/`%2` split per standard `cmd.exe` batch rules.
+        validate_batch_token(arg, "batch argument", false)?;
         cmd_args.push(arg.clone());
     }
 
@@ -474,18 +483,17 @@ pub fn filter_session_change(
                 } else {
                     SessionChangeAction::Lock {
                         session_id: Some(sid),
-                        authoritative: !is_active_console || tracked_has_logon_ui,
+                        // Only lock authoritatively when `LogonUI.exe` is confirmed in `sid`, so
+                        // an off-console lock cannot strand a session after `tscon` return.
+                        authoritative: tracked_has_logon_ui,
                     }
                 }
             }
             WTS_SESSION_LOGON | WTS_SESSION_UNLOCK => {
-                if tracked_session.is_some() && !is_active_console {
-                    SessionChangeAction::Ignore
-                } else {
-                    // Never drop an unlock solely because LogonUI.exe is still exiting.
-                    SessionChangeAction::Unlock {
-                        session_id: Some(sid),
-                    }
+                // Never drop an unlock on lingering `LogonUI.exe` or off-console state; the helper
+                // only emits `DesktopReady` from the active console, so `UserLoggedOn` stays safe.
+                SessionChangeAction::Unlock {
+                    session_id: Some(sid),
                 }
             }
             _ => SessionChangeAction::Ignore,

@@ -140,6 +140,46 @@ fn selects_comspec_override_and_rejects_unquoted_metachar_script_path() -> Resul
     )?;
     assert_eq!(fallback_plan.program, PathBuf::from(r"C:\Fallback\cmd.exe"));
 
+    // Whitespace-containing script paths with `=`, `,`, `;` are quoted safely by `win-custody`.
+    for quoted_delim_script in [
+        r"C:\my tools\eq=dir\t.cmd",
+        r"C:\my tools\co,dir\t.cmd",
+        r"C:\my tools\se;dir\t.cmd",
+    ] {
+        let plan = plan_launch(
+            &argv(&[quoted_delim_script]),
+            None,
+            &env,
+            &secret_env,
+            None,
+            &[],
+            true,
+            |candidate| candidate == Path::new(quoted_delim_script),
+        )?;
+        assert_eq!(
+            plan.args,
+            argv(&["/d", "/e:on", "/v:off", "/c", "@", quoted_delim_script])
+        );
+    }
+
+    // Relative forward-slash batch script paths normalize `/` to `\` for `cmd.exe`.
+    for (input, expected) in [("./t.cmd", r".\t.cmd"), ("sub/t.cmd", r"sub\t.cmd")] {
+        let plan = plan_launch(
+            &argv(&[input]),
+            None,
+            &env,
+            &secret_env,
+            None,
+            &[],
+            true,
+            |candidate| candidate == Path::new(input),
+        )?;
+        assert_eq!(
+            plan.args,
+            argv(&["/d", "/e:on", "/v:off", "/c", "@", expected])
+        );
+    }
+
     let Err(err) = plan_launch(
         &argv(&[unquoted_metachar_script]),
         None,
@@ -214,6 +254,9 @@ fn rejects_unsafe_batch_characters_without_leaking_values() -> Result<()> {
         format!(r"C:\tools\{CANARY}>x.cmd"),
         format!(r"C:\tools\{CANARY}<x.cmd"),
         format!(r"C:\tools\({CANARY}).cmd"),
+        format!(r"C:\eq={CANARY}\t.cmd"),
+        format!(r"C:\co,{CANARY}\t.cmd"),
+        format!(r"C:\se;{CANARY}\t.cmd"),
     ] {
         let result = plan_launch(
             std::slice::from_ref(&bad_script),
@@ -480,7 +523,8 @@ fn filters_scm_session_changes_for_tracked_session() {
         }
     );
 
-    // Fast user switch away from tracked session locks/disconnects and blocks unlock.
+    // Fast user switch away from tracked session disconnects on logoff, locks as inferred
+    // when LogonUI.exe is absent from session 1, and never drops an unlock event.
     assert_eq!(
         filter_session_change(LOGOFF, Some(1), Some(2), Some(&helper_alive)),
         SessionChangeAction::DisconnectSession(1)
@@ -489,12 +533,14 @@ fn filters_scm_session_changes_for_tracked_session() {
         filter_session_change(LOCK, Some(1), Some(2), Some(&other_locked)),
         SessionChangeAction::Lock {
             session_id: Some(1),
-            authoritative: true,
+            authoritative: false,
         }
     );
     assert_eq!(
         filter_session_change(UNLOCK, Some(1), Some(2), Some(&helper_alive)),
-        SessionChangeAction::Ignore
+        SessionChangeAction::Unlock {
+            session_id: Some(1),
+        }
     );
 }
 
@@ -527,7 +573,9 @@ fn filters_scm_session_changes_when_untracked_or_snapshot_missing() {
     );
     assert_eq!(
         filter_session_change(UNLOCK, Some(1), Some(2), None),
-        SessionChangeAction::Ignore
+        SessionChangeAction::Unlock {
+            session_id: Some(1),
+        }
     );
 
     // Untracked session falls back to active console session when present, else global actions.
