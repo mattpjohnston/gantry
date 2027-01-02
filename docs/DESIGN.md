@@ -25,7 +25,7 @@ Keep machine JSON on stdout and human diagnostics on stderr when `--json` is set
 
 ## Future TUI, desktop, or web views
 
-If Gantry adds a TUI, desktop view, or embedded web viewer, keep healthy leases neutral and quiet. Reserve warning or error colours for deferred, timed out, orphaned, or policy-denied states, always paired with a text label. Bundle self-hosted Paper Mono and Instrument Sans with their licence files rather than relying on local font installation or external CDNs. Keep focus, keyboard flow, and selection steady during refresh, and respect reduced motion and forced colours.
+If Gantry adds a TUI, desktop view, or embedded web viewer, keep healthy leases neutral and quiet. Reserve warning or error colours for deferred, timed out, orphaned, or policy-denied states, always paired with a text label. Preserve the user's terminal font and colour ownership in raw CLI and terminal sessions; for any future TUI, desktop view, or embedded web viewer that renders its own typography, bundle self-hosted Geist Sans and Paper Mono with their licence files rather than relying on local font installation or external CDNs. Keep focus, keyboard flow, and selection steady during refresh, and respect reduced motion and forced colours.
 
 ## Unacceptable friction
 
